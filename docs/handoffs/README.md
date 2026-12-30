@@ -8,6 +8,10 @@
 
 | 事项与适用范围 | 需要继续确认的内容 | 状态主记录 |
 | --- | --- | --- |
+| 界面、出版图与 Agent 三语支持 | 英德译文复核、原生三维交互与正式安装升级 | [语言切换验收](language-switching.md) |
+| Windows 存储管理与数据迁移 | 跨账户、跨盘与正式安装升级验收 | [存储管理验收](storage-management.md) |
+| BandScope Agent 权限、并行与视图扩容 | 模型计算的独立复核与原生三维负载 | [十组双重挑战和验收记录](bandscope-agent-pressure.md) |
+| BandScope 插件、Agent 与 MCP 分阶段实施 | 桌面人工、真实模型、外部客户端及正式发行环境 | [实施主记录](../plans/bandscope-implementation-progress.md) |
 | v2.2.2 发布 | 目标机安装、曲线裁剪与四图交互、冻结包 CUDA 计算 | [v2.2.2 发布](v2.2.2-release.md) |
 | v2.2.1 发布 | 目标机安装、真实数据色带联动与冻结包 CUDA 计算 | [v2.2.1 发布](v2.2.1-release.md) |
 | v2.2.0 发布 | 目标机安装、路径与曲线交互、冻结包 CUDA 计算 | [v2.2.0 发布](v2.2.0-release.md) |

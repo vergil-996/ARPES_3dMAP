@@ -34,7 +34,6 @@ def main(tag_name: str) -> int:
     builtin = PROJECT_ROOT / "bandscope/builtin"
     product = json.loads((builtin / "product_manifest.json").read_text(encoding="utf-8"))
     iss = (PROJECT_ROOT / "packaging/windows/BandScope.iss").read_text(encoding="utf-8")
-    readme = (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
     expected = sorted((item["directory"], item["id"]) for item in product["bundled_plugins"])
     actual = sorted(
         (p.parent.name, json.loads(p.read_text(encoding="utf-8"))["id"])
@@ -50,8 +49,13 @@ def main(tag_name: str) -> int:
         "contracts_version": product["contracts_version"] == CONTRACTS_VERSION,
         "bundled_plugins": expected == actual,
         "AppVersion": f'#define AppVersion "{APP_VERSION}"' in iss,
-        "README.md": f"当前源码版本为 **v{APP_VERSION}**" in readme,
     }
+    for filename, marker in (
+        ("README.md", f"Source version **v{APP_VERSION}**"),
+        ("README.zh-CN.md", f"当前源码版本为 **v{APP_VERSION}**"),
+    ):
+        path = PROJECT_ROOT / filename
+        checks[filename] = path.is_file() and marker in path.read_text(encoding="utf-8")
     failed = [key for key, ok in checks.items() if not ok]
     if failed:
         print("发布信息不一致：" + ", ".join(failed), file=sys.stderr)

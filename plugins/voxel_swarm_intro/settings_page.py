@@ -7,6 +7,7 @@ from typing import Any, Optional
 from PyQt5.QtWidgets import QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
 from bandscope.ui import theme
+from bandscope.ui.plugin_text import PluginText
 
 from .settings_panel import SwarmSettingsPanel
 
@@ -18,6 +19,8 @@ class SwarmSettingsPage(QWidget):
     def __init__(self, parent: Optional[QWidget] = None, runtime: Any = None) -> None:
         super().__init__(parent)
         self.setObjectName(UI_PAGE_OBJECT_NAME)
+        self.setProperty("i18nScope", "voxel_swarm_intro")
+        self._text = getattr(runtime, "text", None) or PluginText()
         self._runtime = runtime
         self._disposed = False
         layout = QVBoxLayout(self)
@@ -31,7 +34,7 @@ class SwarmSettingsPage(QWidget):
             from .swarm import SwarmParams
 
             params = SwarmParams()
-        self.panel = SwarmSettingsPanel(params, parent=self)
+        self.panel = SwarmSettingsPanel(params, parent=self, text=self._text)
         self.panel.setObjectName("voxel_swarm_settings_panel")
         layout.addWidget(self.panel)
 
@@ -68,9 +71,9 @@ class SwarmSettingsPage(QWidget):
             except Exception:
                 pass
 
-    def _set_status(self, text: str) -> None:
+    def _set_status(self, text: str, **values: Any) -> None:
         try:
-            self.status_label.setText(str(text or ""))
+            self._text.bind(self.status_label, str(text or ""), **values)
         except RuntimeError:
             pass
 
@@ -93,7 +96,7 @@ class SwarmSettingsPage(QWidget):
             runtime.update_params(self.panel.params, persist=True)
             self._set_status("已保存为新建默认值。")
         except Exception as exc:
-            self._set_status(f"保存设置失败：{exc}")
+            self._set_status("保存设置失败：{error}", error=str(exc))
 
     def _revert_to_saved(self) -> None:
         runtime = self._runtime

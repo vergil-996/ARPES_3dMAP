@@ -190,6 +190,27 @@ class IntentRuleTests(unittest.TestCase):
         self.assertEqual(classify("算了", ctx).kind, INTENT_AMBIGUOUS)
         self.assertEqual(classify("进度怎么样？", ctx).kind, INTENT_NONE)
 
+    def test_arithmetic_operands_are_not_a_request_to_skip_a_step(self):
+        for active in (False, True):
+            ctx = IntentContext(task_active=active, pending_steps=("积分",) if active else ())
+            for request in (
+                "制作可继续编辑的工具，分别累加强度 P 和 N，算(P-N)/(P+N)。",
+                "先算 （左峰＋右峰）／2，然后保留原始精度。",
+                "请算 [x - min(x)] / max(x)，接着用原单位显示。",
+                "先算 -3.5 + 2 * 4，继续处理剩下的数据。",
+                "其余参数照旧，算 A 和 B 的平均值。",
+            ):
+                with self.subTest(active=active, request=request):
+                    self.assertEqual(classify(request, ctx).kind, INTENT_NONE)
+            for phrase in ("算", "算了", "算了吧"):
+                with self.subTest(active=active, phrase=phrase):
+                    self.assertEqual(classify(phrase, ctx).kind, INTENT_AMBIGUOUS)
+            self.assertEqual(classify("算(P-N)，算了不做了", ctx).kind, INTENT_STOP)
+        pending = IntentContext(task_active=True, pending_steps=("积分",))
+        for phrase in ("算，继续导出", "算了，继续导出", "取消，其他照旧"):
+            with self.subTest(phrase=phrase):
+                self.assertEqual(classify(phrase, pending).kind, INTENT_CANCEL_STEP)
+
     def test_blank_view_intent_no_longer_blocked_by_old_guard(self):
         self.assertTrue(blank_view_request("请帮我新建一个空白视图"))
         self.assertTrue(has_blank_view_intent("开一个空视图格子"))

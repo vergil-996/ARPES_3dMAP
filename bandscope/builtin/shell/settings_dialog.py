@@ -33,6 +33,7 @@ from PyQt5.QtWidgets import (
 from bandscope.contracts.services import EXT_SETTINGS_PAGES
 from bandscope.contracts.ui import SettingsPageSpec
 from bandscope.kernel.caller import caller_scope
+from bandscope.ui.i18n import display_text
 
 #: 标准设置分类锚点及其中文展示名（顺序即导航顺序）。
 CATEGORY_TITLES: Tuple[Tuple[str, str], ...] = (
@@ -88,7 +89,7 @@ class SettingsDialog(QDialog):
         self.navigation.setHeaderHidden(True)
         self.navigation.setAccessibleName("设置分类")
         self.navigation.setIndentation(14)
-        self.navigation.setFixedWidth(174)
+        self.navigation.setMinimumWidth(174)
         self.navigation.setSelectionMode(QAbstractItemView.SingleSelection)
         self.stack = QStackedWidget(self)
         self.stack.setObjectName("SettingsStack")
@@ -256,6 +257,8 @@ class SettingsDialog(QDialog):
             widget = QLabel(f"设置页加载失败：{spec.title}（{spec.page_id}）\n{exc}", self.stack)
             widget.setWordWrap(True)
             widget.setProperty("settingsPageError", True)
+        if not widget.property("i18nScope"):
+            widget.setProperty("i18nScope", getattr(ctx, "plugin_id", ""))
         if bool(widget.property("noOuterScroll")):
             return widget
         scroll = QScrollArea(self.stack)
@@ -334,7 +337,22 @@ class SettingsDialog(QDialog):
             self._select_page_item(target)
         else:
             self._current_page_id = ""
+        self.retranslate_ui()
         return True
+
+    def retranslate_ui(self):
+        for anchor, item in self._category_items.items():
+            item.setText(0, display_text(_category_title(anchor)))
+        for page_id, item in self._page_items.items():
+            source = self._specs[page_id].title
+            scope = page_id.split(":", 1)[0]
+            if page_id == "builtin.shell:language":
+                title = display_text("语言")
+                item.setText(0, title if title == "Language" else title + " / Language")
+            else:
+                item.setText(0, display_text(source, scope) if ":" in page_id else display_text(source))
+        width = self.navigation.sizeHintForColumn(0) + 32
+        self.navigation.setFixedWidth(max(174, min(340, width)))
 
     @staticmethod
     def _unwrap_page_widget(container: QWidget) -> QWidget:

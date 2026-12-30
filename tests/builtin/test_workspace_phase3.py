@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """第 3 阶段 builtin.workspace 验收：切换器唯一入口、网格宿主胶水、放大、当前页、
-删除事务、根页关闭数据源、每源导航、同页单视图、第 7 视图反馈与数据源摘要卡。"""
+删除事务、根页关闭数据源、每源导航、同页单视图、动态视图与数据源摘要卡。"""
 from __future__ import annotations
 
 import os
@@ -159,7 +159,7 @@ class WorkspacePhase3Fixture(unittest.TestCase):
     def setUp(self):
         self.providers = default_providers()
         self.provider_by_kind = {p.page_kind: p for p in self.providers}
-        self.canvas = LocatorFakeCanvas()
+        self.canvas = LocatorFakeCanvas(use_widgets=True)
         self.env = make_workspace(self.providers, canvas=self.canvas)
         self.service = self.env.service
         self.ws = self.env.proxy
@@ -381,6 +381,10 @@ class GridHostGlueTests(WorkspacePhase3Fixture):
 
     def test_pending_is_released_by_canvas_render_event_or_fallback(self):
         panel, grid = self.mount()
+        # 显式模拟网格仍有格子依赖快照，画布挂载本身必须返回有效控件。
+        snapshot_mode = patch.object(grid, "has_surfaces", return_value=False)
+        snapshot_mode.start()
+        self.addCleanup(snapshot_mode.stop)
         self.service.register_source(source_id="A", display_name="甲")
         p1 = self.create("test:source", title="一", open_view=True, activate=True)
         self.process()
@@ -413,6 +417,25 @@ class GridHostGlueTests(WorkspacePhase3Fixture):
 
 
 class ZoomAndReturn3DTests(WorkspacePhase3Fixture):
+    def test_explicit_seventh_zoom_keeps_first_view_focused(self):
+        _, grid = self.mount()
+        self.service.register_source(source_id="A", display_name="甲")
+        ids = [
+            self.create(title=f"视图{index + 1}", open_view=True, activate=index == 0).view_id
+            for index in range(7)
+        ]
+        self.assertTrue(self.ws.set_view_zoomed(ids[-1], True).ok)
+        self.process()
+        self.assertEqual(self.ws.active_view().view_id, ids[0])
+        self.assertEqual(grid.active_view_id, ids[0])
+        self.assertEqual([v.view_id for v in self.ws.list_views() if v.is_zoomed], [ids[-1]])
+        self.assertEqual(grid.visible_view_ids(), [ids[-1]])
+        self.assertTrue(grid._surfaces[ids[-1]].isVisible())
+        self.assertFalse(grid._surfaces[ids[0]].isVisible())
+        self.assertTrue(self.ws.set_view_zoomed(ids[-1], False).ok)
+        self.process()
+        self.assertEqual(grid.visible_view_ids(), ids)
+
     def test_zoom_follows_active_view_and_exits_below_two_views(self):
         panel, grid = self.mount()
         self.service.register_source(source_id="A", display_name="甲")
@@ -432,12 +455,12 @@ class ZoomAndReturn3DTests(WorkspacePhase3Fixture):
         self.assertEqual({v.view_id: v.is_zoomed for v in self.service.list_views()}, {v1: True, v2: False, v3: False})
         self.assertTrue(zoom_events and zoom_events[-1]["zoomed"] is True)
 
-        # 直接 API 切换活动视图（持久化恢复路径）：放大目标保持显式指定的视图，
-        # 网格级放大仍跟随活动视图显示。
+        # 直接 API 切换焦点时，记录和网格仍放大显式指定的视图。
         self.assertTrue(self.service.activate_view(v2).ok)
         self.process()
         self.assertTrue(grid.is_zoomed())
-        self.assertEqual(grid.visible_view_ids(), [v2])
+        self.assertEqual(grid.active_view_id, v2)
+        self.assertEqual(grid.visible_view_ids(), [v1])
         self.assertEqual(
             {v.view_id: v.is_zoomed for v in self.service.list_views()},
             {v1: True, v2: False, v3: False},
@@ -928,7 +951,7 @@ class PerSourceNavigationTests(WorkspacePhase3Fixture):
 
 
 class ViewLimitAndSummaryTests(WorkspacePhase3Fixture):
-    def test_seventh_view_shows_actionable_warning_for_created_pages(self):
+    def test_resource_denial_shows_actionable_warning_for_created_pages(self):
         panel, grid = self.mount()
         self.service.register_source(source_id="A", display_name="甲")
         pages = []
@@ -943,7 +966,9 @@ class ViewLimitAndSummaryTests(WorkspacePhase3Fixture):
                 )
             )
         self.assertEqual(len(self.service.list_views()), MAX_VIEWS)
-        with patch.object(self.service, "_show_message") as show:
+        with patch.object(self.service, "_view_admission", return_value=False), patch.object(
+            self.service, "_show_message"
+        ) as show:
             receipt = self.service.create_page(
                 "test:child",
                 source_id="A",
@@ -960,7 +985,7 @@ class ViewLimitAndSummaryTests(WorkspacePhase3Fixture):
         show.assert_called_once()
         args = show.call_args[0]
         self.assertEqual(args[0], LIMIT_TITLE)
-        self.assertIn("最多 6 个视图", args[1])
+        self.assertIn("内存不足", args[1])
         self.assertIn("第七页", args[1])
         self.assertIn("已生成但未打开", args[1])
         self.assertIn("请先关闭一个视图", args[1])
@@ -968,13 +993,19 @@ class ViewLimitAndSummaryTests(WorkspacePhase3Fixture):
         self.assertEqual(notice["title"], LIMIT_TITLE)
         self.assertEqual(notice["page_id"], receipt.page_id)
 
-        # 拖入 / 打开第 7 个页面的结果页同样弹警告（不是裸 toast）
-        with patch.object(self.service, "_show_message") as show:
+        # 资源仍不足时，拖入或重新打开结果页同样弹警告。
+        with patch.object(self.service, "_view_admission", return_value=False), patch.object(
+            self.service, "_show_message"
+        ) as show:
             opened = self.service.open_page_in_new_view(receipt.page_id, activate=True)
         self.assertFalse(opened.ok)
         self.assertEqual(opened.code, "view_limit")
         show.assert_called_once()
         self.assertIn("第七页", show.call_args[0][1])
+        retry = self.service.open_page_in_new_view(receipt.page_id, activate=True)
+        self.assertTrue(retry.ok, retry.message)
+        self.assertEqual(len(grid.view_ids()), MAX_VIEWS + 1)
+        self.assertTrue(grid.has_surfaces())
 
     def test_summary_card_fields_and_refresh_after_in_place_axis_change(self):
         panel, grid = self.mount()

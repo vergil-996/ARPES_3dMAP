@@ -13,6 +13,8 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from packaging.version import InvalidVersion, Version
 
+from bandscope.contracts.agent import ACTION_ACCESS_MIN_APP, ACTION_ACCESS_VERSION, ACTION_SCOPES
+
 from bandscope.contracts.errors import ErrorCode, LegacyPluginRejected, ManifestError
 from bandscope.contracts.plugin import (
     API_VERSION,
@@ -589,6 +591,35 @@ def validate_manifest_payload(
                     f"{compat_module.PRE_EXTENSIONS_APP_VERSION} 及更早版本（例如 >=2.0.6,<3.0.0），当前为 {requires_app!r}"
                 )
 
+    access: Dict[str, str] = {}
+    access_version = 0
+    if "action_access" in payload:
+        declaration = payload["action_access"]
+        if not isinstance(declaration, Mapping):
+            problems.append("action_access 必须是对象")
+        else:
+            if set(declaration) - {"version", "actions"}:
+                problems.append("action_access 含未知字段")
+            version_number = declaration.get("version")
+            if type(version_number) is not int or version_number != ACTION_ACCESS_VERSION:
+                problems.append("不支持的 action_access.version")
+            access_version = ACTION_ACCESS_VERSION
+            actions = declaration.get("actions", {})
+            if not isinstance(actions, Mapping):
+                problems.append("action_access.actions 必须是动作 ID 到使用范围的映射")
+            else:
+                declared = set(contributions.agent_tools) | set(contributions.canvas_tools)
+                declared.update(item.id for item in extensions.contributes)
+                for key, scope in actions.items():
+                    if key not in declared or scope not in ACTION_SCOPES:
+                        problems.append(f"未声明的动作或无效的使用范围：{key!r} / {scope!r}")
+                    else:
+                        access[key] = scope
+        if origin is not PluginOrigin.BUNDLED and not compat_module.requires_app_at_least(
+            requires_app, ACTION_ACCESS_MIN_APP
+        ):
+            problems.append(f"action_access 要求 requires_app 的下限至少为 {ACTION_ACCESS_MIN_APP}")
+
     permissions_raw = payload.get("permissions", [])
     permissions: List[str] = []
     if permissions_raw is None:
@@ -628,6 +659,8 @@ def validate_manifest_payload(
         permissions=tuple(permissions),
         selftest=selftest,
         origin=origin,
+        action_access_version=access_version,
+        action_access=access,
     )
     return ManifestLoadResult(
         ok=True,

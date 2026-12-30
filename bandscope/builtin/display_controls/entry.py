@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
-"""``builtin.display_controls`` 插件入口：主页页型 + 六个显示控制锚点贡献。"""
+"""显示控制插件入口，提供数据主页、独立三维场景页与显示控件。"""
 from __future__ import annotations
 
 from typing import Any, Dict, Mapping, Optional
 
 from bandscope.builtin.display_controls.home_page import HomePageProvider
 from bandscope.builtin.display_controls.interval_binder import IntervalBinder
+from bandscope.builtin.display_controls.scene3d_page import Scene3DPageProvider
 from bandscope.builtin.display_controls.state import DisplayControlsService
 from bandscope.contracts.agent import AgentToolContribution, AuthorizationClass
 from bandscope.contracts.plugin import BandScopePlugin, PluginContext
@@ -238,7 +239,7 @@ def build_slot_contributions():
     )
 
 
-def build_agent_tools(ctx: PluginContext, state: DisplayControlsService):
+def build_agent_tools(ctx: PluginContext, state: DisplayControlsService, scenes: Optional[Scene3DPageProvider] = None):
     """构造显示控制与相机视角 Agent 工具（按指定 view_id/page_id 隔离生效）。"""
 
     def _resolve_target(payload: Optional[Mapping[str, Any]]):
@@ -251,7 +252,7 @@ def build_agent_tools(ctx: PluginContext, state: DisplayControlsService):
                 if str(getattr(view, "page_id", "") or "") == page_id:
                     view_id = str(getattr(view, "view_id", "") or "")
                     break
-        if not view_id:
+        if not view_id and not page_id:
             view_id = str(getattr(state, "active_view_id", "") or "")
             if not view_id and workspace is not None:
                 active = workspace.active_view()
@@ -267,15 +268,28 @@ def build_agent_tools(ctx: PluginContext, state: DisplayControlsService):
                 page_id = str(getattr(view, "page_id", "") or "")
         return view_id, page_id
 
+    def _scene_page(page_id):
+        if not page_id or scenes is None:
+            return None
+        workspace = ctx.get_service(CORE_WORKSPACE, required=False)
+        page = workspace.get_page(page_id) if workspace is not None else None
+        return page if getattr(page, "page_kind", None) == scenes.page_kind else None
+
     def get_view_state_handler(payload=None):
         view_id, page_id = _resolve_target(payload)
         if not view_id and not page_id:
             return {"ok": False, "code": "no_source_page", "message": "找不到目标视图或页面。"}
+        scene_page = _scene_page(page_id)
+        if scene_page is not None:
+            return scenes.camera_action(scene_page, view_id)
         pose = state.camera_pose(view_id) if view_id else None
         style = state.display_style(page_id) if page_id and hasattr(state, "display_style") else {}
         cmap = state.colormap(page_id) if page_id else ""
         flipped = state.e_flipped(page_id=page_id, view_id=view_id) if hasattr(state, "e_flipped") else False
         smoothing = state.display_smoothing(page_id=page_id, view_id=view_id) if hasattr(state, "display_smoothing") else "off"
+        workspace = ctx.get_service(CORE_WORKSPACE, required=False)
+        page = workspace.get_page(page_id) if workspace is not None and page_id else None
+        params = (getattr(page, "provenance", {}) or {}).get("params") or {}
         return {
             "ok": True,
             "code": "ok",
@@ -285,6 +299,7 @@ def build_agent_tools(ctx: PluginContext, state: DisplayControlsService):
             "colormap": cmap,
             "e_flipped": bool(flipped),
             "display_smoothing": str(smoothing),
+            "rotation_deg": params.get("rotation_deg", 0.0) if getattr(page, "page_kind", None) == HomePageProvider.page_kind else None,
             "display_style": dict(style) if isinstance(style, Mapping) else {},
         }
 
@@ -292,6 +307,9 @@ def build_agent_tools(ctx: PluginContext, state: DisplayControlsService):
         body = payload if isinstance(payload, Mapping) else {}
         preset = str(body.get("preset") or "").strip().lower()
         view_id, page_id = _resolve_target(body)
+        scene_page = _scene_page(page_id)
+        if scene_page is not None:
+            return scenes.camera_action(scene_page, view_id, preset=preset)
         if not view_id:
             return {"ok": False, "code": "no_source_page", "message": "找不到目标视图，无法切换视角预设。"}
         pose = state.apply_camera_preset(view_id, preset)
@@ -309,11 +327,14 @@ def build_agent_tools(ctx: PluginContext, state: DisplayControlsService):
     def set_camera_pose_handler(payload=None):
         body = payload if isinstance(payload, Mapping) else {}
         view_id, page_id = _resolve_target(body)
-        if not view_id:
-            return {"ok": False, "code": "no_source_page", "message": "找不到目标视图。"}
         pose_patch = {k: float(body[k]) for k in ("azimuth", "elevation", "roll", "distance") if k in body and body[k] is not None}
         if not pose_patch:
             return {"ok": False, "code": "invalid_params", "message": "请提供至少一个相机姿态字段（azimuth/elevation/roll/distance）。"}
+        scene_page = _scene_page(page_id)
+        if scene_page is not None:
+            return scenes.camera_action(scene_page, view_id, patch=pose_patch)
+        if not view_id:
+            return {"ok": False, "code": "no_source_page", "message": "找不到目标视图。"}
         pose = state.set_camera_pose(view_id, pose_patch)
         return {"ok": True, "code": "ok", "view_id": view_id, "page_id": page_id or None, "camera_pose": dict(pose)}
 
@@ -322,6 +343,24 @@ def build_agent_tools(ctx: PluginContext, state: DisplayControlsService):
         view_id, page_id = _resolve_target(body)
         if not page_id:
             return {"ok": False, "code": "no_source_page", "message": "找不到目标页面。"}
+        if _scene_page(page_id) is not None:
+            return {"ok": False, "code": "unsupported_page_kind", "message": "独立三维场景无数据色阶，请修改 scene 参数或使用相机工具。"}
+        if "rotation_deg" in body:
+            if set(body) - {"view_id", "page_id", "rotation_deg"}:
+                return {"ok": False, "code": "invalid_params", "message": "旋转请单独提交，其他显示样式另行设置。"}
+            workspace = ctx.get_service(CORE_WORKSPACE, required=False)
+            page = workspace.get_page(page_id) if workspace is not None else None
+            if getattr(page, "page_kind", None) != HomePageProvider.page_kind or not page.source_id:
+                return {"ok": False, "code": "unsupported_page_kind", "message": "页面旋转需要有来源的三维主页。"}
+            if not view_id or not any(v.view_id == view_id and v.page_id == page_id for v in workspace.list_views()):
+                return {"ok": False, "code": "view_not_found", "message": "请先打开指定主页，核对其视图后重试。"}
+            request = state.commit_rotation(view_id, body["rotation_deg"])
+            if request is None:
+                return {"ok": False, "code": "invalid_params", "message": "当前 X、Y 单位或绘制比例不支持旋转。"}
+            updated = get_view_state_handler({"view_id": view_id, "page_id": page_id})
+            if updated.get("rotation_deg") != request.angle:
+                return {"ok": False, "code": "write_unknown", "message": "旋转后页面角度不匹配，请重新核对目标页。"}
+            return updated
         if "levels" in body and body["levels"] is not None:
             lv = body["levels"]
             if not isinstance(lv, (list, tuple)) or len(lv) != 3:
@@ -369,7 +408,7 @@ def build_agent_tools(ctx: PluginContext, state: DisplayControlsService):
         AgentToolContribution(
             tool_id="builtin.display_controls:set_camera_pose",
             title="设置指定视图相机姿态",
-            description_plain="调整指定三维视图的 azimuth/elevation/roll/distance，不影响其他视图。",
+            description_plain="只调整观察相机的 azimuth/elevation/roll/distance。旋转页面数据请用 set_display_style 的 rotation_deg。",
             handler=set_camera_pose_handler,
             parameters_schema={
                 "type": "object",
@@ -389,12 +428,14 @@ def build_agent_tools(ctx: PluginContext, state: DisplayControlsService):
         AgentToolContribution(
             tool_id="builtin.display_controls:set_display_style",
             title="调整页面显示样式",
-            description_plain="修改指定页面的色阶（levels）、色带（colormap）或 E 轴翻转状态。",
+            description_plain="修改页面色阶、色带或 E 轴翻转。旋转三维主页的 XY 数据请单独传 rotation_deg 和已打开的目标页 ID，原始数组与相机保持不变。",
             handler=set_display_style_handler,
             parameters_schema={
                 "type": "object",
                 "properties": {
                     **target_props,
+                    "rotation_deg": {"type": "number", "minimum": -360, "maximum": 360,
+                                     "description": "页面 XY 平面绝对旋转角（度），与其他样式分开提交"},
                     "levels": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
                     "colormap": {"type": "string"},
                     "e_flipped": {"type": "boolean"},
@@ -410,7 +451,7 @@ def build_agent_tools(ctx: PluginContext, state: DisplayControlsService):
 
 
 class DisplayControlsPlugin(BandScopePlugin):
-    """随附显示控制插件：注册 ``builtin:home`` 与六个标准锚点卡片/工具。"""
+    """随附显示控制插件，提供数据主页、独立三维场景页和显示工具。"""
 
     def __init__(self) -> None:
         self._ctx: Optional[PluginContext] = None
@@ -425,7 +466,8 @@ class DisplayControlsPlugin(BandScopePlugin):
         return self._state
 
     def activate(self, ctx: PluginContext) -> None:
-        state = DisplayControlsService(ctx, plugin_id=ctx.plugin_id)
+        scenes = Scene3DPageProvider()
+        state = DisplayControlsService(ctx, plugin_id=ctx.plugin_id, scene_provider=scenes)
         self._state = state
         self._ctx = ctx
         state.set_preview_scheduler(self._schedule_preview_refresh)
@@ -433,9 +475,10 @@ class DisplayControlsPlugin(BandScopePlugin):
         ctx.register_service(STATE_SERVICE_ID, state, version="2.0")
         ctx.subscribe(EVENT_KERNEL_EXTENSIONS_CHANGED, self._on_extensions_changed)
         ctx.contribute(EXT_PAGE_TYPES, HomePageProvider(ctx=ctx))
+        ctx.contribute(EXT_PAGE_TYPES, scenes)
         for contribution in build_slot_contributions():
             ctx.contribute(EXT_UI_SLOTS, contribution)
-        for tool in build_agent_tools(ctx, state):
+        for tool in build_agent_tools(ctx, state, scenes):
             ctx.contribute(EXT_AGENT_TOOLS, tool)
         ctx.subscribe(EVENT_DATA_SOURCE_LOADED, self._on_data_source_loaded)
         ctx.subscribe(EVENT_WORKSPACE_SOURCE_CHANGED, self._on_workspace_source_changed)

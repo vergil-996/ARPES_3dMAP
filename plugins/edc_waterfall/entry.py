@@ -32,6 +32,7 @@ from bandscope.contracts.services import (
     EXT_UI_SLOTS,
 )
 from bandscope.contracts.ui import AnchorSpec, SettingsPageSpec, SlotContribution, VisibilityPredicate
+from bandscope.ui.plugin_text import PluginText
 
 from . import edc
 from .edc import (
@@ -49,7 +50,7 @@ from .waterfall_page import (
 )
 
 PLUGIN_ID = "edc_waterfall"
-PLUGIN_VERSION = "2.0.2"
+PLUGIN_VERSION = "2.0.4"
 ACTION_CREATE = "create"
 ACTION_LABEL = "EDC瀑布图"
 ACTION_ORDER = 20.0
@@ -156,9 +157,11 @@ def _runtime_for(ctx: Any) -> Optional["EdcWaterfallRuntime"]:
 def edc_waterfall_action_factory(ctx: PluginContext):
     """模块级动作工厂：``canvas.context_menu · after(anchor:ctx.analysis_submenu)``。"""
     runtime = _runtime_for(ctx)
-    action = QAction(ACTION_LABEL)
+    action = QAction()
+    action.setProperty("i18nScope", PLUGIN_ID)
     action.setObjectName(SLOT_CREATE_ACTION)
-    action.setToolTip("从当前 X/Y 积分二维结果页生成 EDC 瀑布图")
+    text = runtime.text if runtime is not None else PluginText()
+    text.bind(action, ACTION_LABEL, tooltip="从当前 X/Y 积分二维结果页生成 EDC 瀑布图")
     action.triggered.connect(lambda _checked=False, rt=runtime: rt.create_waterfall() if rt is not None else None)
     return action
 
@@ -408,6 +411,7 @@ class EdcWaterfallRuntime:
         canvas: Any = None,
     ) -> None:
         self.ctx = ctx
+        self.text = PluginText(ctx)
         self.plugin_id = str(getattr(ctx, "plugin_id", PLUGIN_ID))
         self.shell = shell
         self.workspace = workspace
@@ -467,12 +471,12 @@ class EdcWaterfallRuntime:
     def unregister_settings_page(self, page: Any) -> None:
         self._settings_pages.discard(page)
 
-    def _notify(self, message: str, level: str = "info") -> None:
+    def _notify(self, message: str, level: str = "info", **values: Any) -> None:
         shell = self.shell
         if shell is None:
             return
         try:
-            shell.show_toast(level, message)
+            shell.show_toast(level, self.text.tr(message, **values))
         except Exception:
             pass
 
@@ -589,11 +593,11 @@ class EdcWaterfallRuntime:
             result = compute_waterfall(input2d)
             new_params = result_to_page_params(result, input2d)
         except ValueError as exc:
-            message = f"无法按新设置重算 EDC 瀑布图：{exc}"
+            message = self.text.tr("无法按新设置重算 EDC 瀑布图：{error}", error=self.text.tr(str(exc)))
             self._notify(message, "warning")
             return {"ok": False, "code": ErrorCode.INVALID_PARAMS.value, "message": message}
         except Exception as exc:
-            message = f"无法按新设置重算 EDC 瀑布图：{exc}"
+            message = self.text.tr("无法按新设置重算 EDC 瀑布图：{error}", error=self.text.tr(str(exc)))
             self._notify(message, "warning")
             return {"ok": False, "code": ErrorCode.INPUT_UNAVAILABLE.value, "message": message}
         try:
@@ -605,11 +609,11 @@ class EdcWaterfallRuntime:
         try:
             receipt = self.workspace.update_page_params(page_id, new_params, recompute=True)
         except BandScopeError as exc:
-            message = f"更新 EDC 瀑布图页面失败：{exc.message}"
+            message = self.text.tr("更新 EDC 瀑布图页面失败：{error}", error=self.text.tr(exc.message))
             self._notify(message, "warning")
             return {"ok": False, "code": exc.code.value, "message": message}
         except Exception as exc:
-            message = f"更新 EDC 瀑布图页面失败：{exc}"
+            message = self.text.tr("更新 EDC 瀑布图页面失败：{error}", error=self.text.tr(str(exc)))
             self._notify(message, "warning")
             return {"ok": False, "code": ErrorCode.ACTIVATION_FAILED.value, "message": message}
         if not bool(getattr(receipt, "ok", False)):
@@ -649,10 +653,10 @@ class EdcWaterfallRuntime:
             result = compute_waterfall(input2d)
             params = result_to_page_params(result, input2d)
         except ValueError as exc:
-            self._notify(f"无法生成 EDC 瀑布图：{exc}", "warning")
+            self._notify("无法生成 EDC 瀑布图：{error}", "warning", error=self.text.tr(str(exc)))
             return {"ok": False, "code": ErrorCode.INVALID_PARAMS.value, "message": str(exc)}
         except Exception as exc:
-            self._notify(f"无法生成 EDC 瀑布图：{exc}", "warning")
+            self._notify("无法生成 EDC 瀑布图：{error}", "warning", error=self.text.tr(str(exc)))
             return {"ok": False, "code": ErrorCode.INPUT_UNAVAILABLE.value, "message": str(exc)}
         if self.workspace is None:
             return {"ok": False, "code": ErrorCode.INPUT_UNAVAILABLE.value, "message": "工作区服务不可用。"}
@@ -669,10 +673,10 @@ class EdcWaterfallRuntime:
                 activate=True,
             )
         except BandScopeError as exc:
-            self._notify(f"无法登记 EDC 瀑布图页面：{exc.message}", "warning")
+            self._notify("无法登记 EDC 瀑布图页面：{error}", "warning", error=self.text.tr(exc.message))
             return {"ok": False, "code": exc.code.value, "message": exc.message}
         except Exception as exc:
-            self._notify(f"无法登记 EDC 瀑布图页面：{exc}", "warning")
+            self._notify("无法登记 EDC 瀑布图页面：{error}", "warning", error=self.text.tr(str(exc)))
             return {"ok": False, "code": ErrorCode.ACTIVATION_FAILED.value, "message": str(exc)}
         if receipt is None:
             return {"ok": False, "code": ErrorCode.ACTIVATION_FAILED.value, "message": "建页没有返回回执。"}
@@ -714,6 +718,7 @@ class EdcWaterfallRuntime:
         if self._closed:
             return
         self._closed = True
+        self.text.close()
         self._settings_pages.clear()
 
 

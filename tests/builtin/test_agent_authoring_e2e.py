@@ -100,11 +100,73 @@ class AuthoringClosedLoopTests(unittest.TestCase):
         self.assertTrue(updated["ok"], updated)
         return updated["project_digest"]
 
+    def _allow_internal_probe(self, project_id: str, digest: str) -> str:
+        service = self.agent_runtime.projects
+        access = self.instance.context.get_service("kernel.action_access")
+        before = service.card_summary(project_id, access=access)
+        self.assertEqual(before["action_scopes"]["probe.run"]["selected"], "manual")
+        changed = service.set_action_scope(project_id, "probe.run", "internal", baseline=digest, access=access)
+        self.assertTrue(changed["ok"], changed)
+        return changed["project"]["digest"]
+
+    def test_card_scope_requires_reload_to_expand_and_closes_both_channels_immediately(self):
+        pid = "probe.local"
+        ar = self.agent_runtime
+        ar.set_authorization_level("ask")
+        write_probe_project(ar, project_id=pid, include_selftest=False)
+        access = self.instance.context.get_service("kernel.action_access")
+        projects = ar.projects
+        self.assertTrue(ar.execute_tool("load_project", {"project_id": pid})["ok"])
+
+        sequence = 0
+
+        def check_visibility(internal, external):
+            nonlocal sequence
+            sequence += 1
+            self.assertEqual("probe.run" in ar.catalog(), internal)
+            self.assertEqual("probe.run" in ar.catalog_for_mcp(), external)
+            direct = ar.execute_tool("probe.run", {})
+            wrapped = ar.execute_tool(
+                "run_plugin_action", {"tool_id": "probe.run", "params": {}, "request_id": f"scope-{sequence}"}
+            )
+            for receipt in (direct, wrapped):
+                self.assertEqual(receipt["ok"], internal, receipt)
+                self.assertNotEqual(receipt.get("error_code"), "invalid_arguments", receipt)
+
+        def choose(scope):
+            card = projects.card_summary(pid, access=access)
+            result = projects.set_action_scope(
+                pid, "probe.run", scope, baseline=card["digest"], access=access
+            )
+            self.assertTrue(result["ok"], result)
+            return result["project"]["action_scopes"]["probe.run"]
+
+        check_visibility(False, False)
+        self.assertTrue(choose("internal")["pending"])
+        check_visibility(False, False)
+        self.assertTrue(ar.execute_tool("reload_project", {"project_id": pid})["ok"])
+        check_visibility(True, False)
+        self.assertTrue(choose("external")["pending"])
+        check_visibility(True, False)
+        self.assertTrue(ar.execute_tool("reload_project", {"project_id": pid})["ok"])
+        check_visibility(True, True)
+        self.assertEqual(choose("manual")["scope"], "manual")
+        check_visibility(False, False)
+        self.assertTrue(ar.execute_tool("reload_project", {"project_id": pid})["ok"])
+        check_visibility(False, False)
+        # 旧副本被收窄到仅手动后，恢复旧实现不能恢复原来的外部许可。
+        self.assertTrue(ar.execute_tool("rollback_project", {"project_id": pid})["ok"])
+        check_visibility(False, False)
+        self.assertTrue(choose("internal")["pending"])
+        check_visibility(False, False)
+        self.assertTrue(ar.execute_tool("reload_project", {"project_id": pid})["ok"])
+        check_visibility(True, False)
+
     def test_authoring_closed_loop_static_selftest_trial_reload_rollback_and_placeholder(self):
         self.agent_runtime.set_authorization_level("auto")
         project_id = "probe.interactive"
         created = write_probe_project(self.agent_runtime, project_id=project_id, marker="initial-v1")
-        digest = created["digest"]
+        digest = self._allow_internal_probe(project_id, created["digest"])
 
         check = self.agent_runtime.execute_tool("check_project", {"project_id": project_id})
         self.assertTrue(check["ok"], check)
@@ -163,6 +225,7 @@ class AuthoringClosedLoopTests(unittest.TestCase):
         tool_result = self.agent_runtime.execute_tool("probe.run", {})
         self.assertTrue(tool_result["ok"], tool_result)
         self.assertEqual(tool_result["marker"], "initial-v1")
+        self.assertNotIn("probe.run", self.agent_runtime.catalog_for_mcp())
 
         # 在试用实例里创建自定义交互页并导出（页型声明支持 csv）。
         page_created = self.agent_runtime.execute_tool(
@@ -256,6 +319,7 @@ class AuthoringClosedLoopTests(unittest.TestCase):
     def test_ask_mode_user_confirmation_and_failed_reload_rolls_back(self):
         project_id = "probe.rollback"
         created = write_probe_project(self.agent_runtime, project_id=project_id, include_selftest=False, marker="v1")
+        self._allow_internal_probe(project_id, created["digest"])
         self.agent_runtime.set_authorization_level("ask")
         self.confirm_prompts.clear()
         loaded = self.agent_runtime.execute_tool("load_project", {"project_id": project_id})

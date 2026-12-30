@@ -11,12 +11,17 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
+import uuid
 from pathlib import Path
-from typing import Any, Callable, Dict, Mapping, Optional, Sequence
+from tempfile import TemporaryDirectory
+from typing import Any, Callable, Dict, Mapping, NamedTuple, Optional, Sequence
 
-from bandscope.contracts.agent import AuthorizationClass, SelfTestReport
-from bandscope.contracts.errors import ErrorCode
+from bandscope.contracts.agent import (
+    ACTION_ACCESS_MIN_APP, ACTION_ACCESS_VERSION, ACTION_SCOPES, AuthorizationClass, SelfTestReport,
+)
+from bandscope.contracts.errors import BandScopeError, ErrorCode
 from bandscope.contracts.plugin import PluginOrigin
 from bandscope.kernel import compat as compat_module
 from bandscope.kernel import manifest as manifest_module
@@ -47,6 +52,155 @@ def _error(code: str, message: str, **details: Any) -> Dict[str, Any]:
     payload = {"ok": False, "error_code": code, "message": message}
     payload.update(details)
     return payload
+
+
+def _action_ids(payload: Mapping[str, Any]) -> Dict[str, str]:
+    """同名但换了贡献类型也应重新选择。"""
+    items = {}
+    classic = payload.get("contributes")
+    if isinstance(classic, dict):
+        for kind in ("agent_tools", "canvas_tools"):
+            ids = classic.get(kind)
+            if isinstance(ids, list):
+                items.update((key, kind) for key in ids if isinstance(key, str))
+    extensions = payload.get("extensions")
+    rows = extensions.get("contributes") if isinstance(extensions, dict) else None
+    if isinstance(rows, list):
+        for row in rows:
+            if isinstance(row, dict) and isinstance(row.get("id"), str):
+                items[row["id"]] = str(row.get("point") or "")
+    return items
+
+
+def _manifest_payload(raw: bytes | str) -> dict:
+    try:
+        value = json.loads(raw)
+    except (ValueError, TypeError) as exc:
+        raise projects_module.ProjectError("manifest_invalid", f"plugin.json 不是有效 JSON：{exc}") from exc
+    if not isinstance(value, dict):
+        raise projects_module.ProjectError("manifest_invalid", "plugin.json 顶层必须是对象。")
+    return value
+
+
+def _apply_access(payload: dict, scopes: Mapping[str, str]) -> None:
+    payload["action_access"] = {"version": ACTION_ACCESS_VERSION, "actions": dict(scopes)}
+    requirement = payload.get("requires_app")
+    if not compat_module.requires_app_at_least(requirement, ACTION_ACCESS_MIN_APP):
+        parsed = compat_module.parse_requires_app(requirement)
+        if parsed.valid and not parsed.exact:
+            floor = f">={ACTION_ACCESS_MIN_APP}"
+            if requirement in (">=2.0.0,<3.0.0", ">=2.0.6,<3.0.0"):
+                payload["requires_app"] = f"{floor},<3.0.0"
+            else:
+                payload["requires_app"] = f"{floor},{requirement}"
+
+
+def _authoring_manifest(pid: str, content: str, previous: Optional[bytes] = None) -> str:
+    """模型可以改业务，不可借整写、局部替换或重放旧清单更改作者选择。"""
+    payload = _manifest_payload(content)
+    if payload.get("id") != pid:
+        raise projects_module.ProjectError("manifest_invalid", f"plugin.json 的 id 必须等于 {pid!r}。")
+    old = _manifest_payload(previous) if previous is not None else {}
+    old_ids, new_ids = _action_ids(old), _action_ids(payload)
+    prior = old.get("action_access")
+    declared = prior.get("actions") if isinstance(prior, dict) else {}
+    if not isinstance(declared, dict):
+        declared = {}
+    preserved = {
+        key: scope for key, scope in declared.items()
+        if key in old_ids and new_ids.get(key) == old_ids[key] and scope in ACTION_SCOPES
+    }
+    supplied = payload.get("action_access", {})
+    if not isinstance(supplied, dict) or not isinstance(supplied.get("actions", {}), dict):
+        raise projects_module.ProjectError("manifest_invalid", "动作范围声明格式错误。")
+    if supplied and (type(supplied.get("version")) is not int
+                     or supplied.get("version") != ACTION_ACCESS_VERSION or set(supplied) - {"version", "actions"}):
+        raise projects_module.ProjectError("manifest_invalid", "动作范围声明版本或字段不受支持。")
+    for key, scope in supplied.get("actions", {}).items():
+        if key not in new_ids or scope != preserved.get(key, "manual"):
+            raise projects_module.ProjectError(
+                "not_authorized", "请由制作者在插件卡中选择谁可以使用这项功能，助手不能更改该选择。",
+                details={
+                    "reason": "author_scope_required", "field": "action_access.actions",
+                    "next_action": (
+                        "仅调整使用范围时请用户操作插件卡。已有工程先重读 plugin.json，保留本工程的使用范围。"
+                        "不要复制其他工程的 action_access。新建工程的 actions 留空，新增或更名动作默认手动。"
+                    ),
+                },
+            )
+        preserved[key] = scope
+    original = dict(payload)
+    _apply_access(payload, preserved)
+    return content if original == payload else json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+
+
+def _is_manifest(path: str) -> bool:
+    return path.rstrip(". ").casefold() == "plugin.json"
+
+
+def _text_format(raw: bytes) -> Dict[str, Any]:
+    crlf = raw.count(b"\r\n")
+    styles = [label for label, present in (
+        ("CRLF", crlf), ("LF", raw.count(b"\n") - crlf), ("CR", raw.count(b"\r") - crlf),
+    ) if present]
+    return {
+        "utf8_bom": raw.startswith(b"\xef\xbb\xbf"),
+        "newline": "mixed" if len(styles) > 1 else next(iter(styles), "none"),
+        "final_newline": raw.endswith((b"\r", b"\n")),
+    }
+
+
+def _edit_text(
+    raw: bytes, edits: Sequence[Mapping[str, Any]], append_lines: Sequence[str],
+) -> tuple[bytes, int]:
+    if not append_lines:
+        return apply_literal_edits(raw, edits, max_bytes=projects_module.MAX_TEXT_FILE_BYTES)
+    if edits or any(not line.strip() or any(c in line for c in "\r\n\x00") for line in append_lines):
+        raise projects_module.ProjectError("invalid_arguments", "追加只接受不含换行符的非空行。")
+    text, _ = projects_module.decode_strict_utf8(raw)
+    lines = split_lines_keepends(text)
+    if [strip_line_ending(line) for line in lines[-len(append_lines):]] == list(append_lines):
+        raise projects_module.ProjectError(
+            "invalid_arguments", "文件末尾已有相同内容，未重复写入。",
+            details={"reason": "already_present", "next_action": "请回读并核对文件末尾，无需重复提交。"},
+        )
+    terminated = text.endswith(("\n", "\r"))
+    newline = "\n"
+    for line in reversed(lines):
+        ending = line[len(strip_line_ending(line)):]
+        if ending:
+            newline = ending
+            break
+    addition = (newline if text and not terminated else "") + newline.join(append_lines)
+    if terminated or not text:
+        addition += newline
+    updated = raw + addition.encode("utf-8")
+    if len(updated) > projects_module.MAX_TEXT_FILE_BYTES:
+        raise projects_module.ProjectError("limit", "追加后文件超过文本大小上限。")
+    return updated, len(append_lines)
+
+
+def project_activity(runtime: Any, project_id: str) -> Dict[str, Any]:
+    """Report verified installation and trial status for one bound project only."""
+    state = {"installed": None, "install_status": "未核实", "trial_active": None, "trial_status": "未核实"}
+    try:
+        info = runtime.installed_project_info(project_id, require_verified=True)
+    except (AttributeError, TypeError, RuntimeError):
+        info = {}
+    if isinstance(info, Mapping) and info.get("plugin_id") == project_id:
+        if info.get("installed") is True:
+            state.update(installed=True, install_status=f"已安装 {info.get('version') or ''}，启用情况未核实")
+        elif info.get("installed") is False:
+            state.update(installed=False, install_status="未查到安装记录")
+    host = getattr(runtime.projects, "trial", None)
+    status = host.status(project_id) if host is not None else None
+    if isinstance(status, Mapping) and status.get("plugin_id") == project_id:
+        if status.get("active") is True:
+            state.update(trial_active=True, trial_status="当前窗口正在试用",
+                         trial_version=status.get("version"), trial_digest=status.get("content_sha256"))
+        elif status.get("active") is False:
+            state.update(trial_active=False, trial_status="当前窗口无试用实例")
+    return state
 
 
 class TrialHost:
@@ -82,7 +236,7 @@ class TrialHost:
     def load(self, project_dir: Path, *, content_sha256: str, plugin_id: str) -> Dict[str, Any]:
         if self._manager is None:
             return _error("host_trial_unavailable",
-                          "当前进程没有接入内核试用宿主，无法热加载插件；工程已保存并通过自测。")
+                          "当前窗口没有接入试用功能。工程已保留，仍可继续修改和检查。")
         try:
             result = self._manager.load(
                 project_dir,
@@ -96,7 +250,7 @@ class TrialHost:
     def reload(self, plugin_id: str, *, content_sha256: str) -> Dict[str, Any]:
         if self._manager is None:
             return _error("host_trial_unavailable",
-                          "当前进程没有接入内核试用宿主，无法热重载插件。")
+                          "当前窗口没有接入试用功能，无法更新运行版本。工程已保留，仍可继续修改和检查。")
         try:
             result = self._manager.reload(plugin_id, confirmed_content_sha256=content_sha256)
         except Exception as exc:  # noqa: BLE001
@@ -138,6 +292,13 @@ def _receipt(result: Any, plugin_id: str) -> Dict[str, Any]:
     return payload
 
 
+class TrialOwner(NamedTuple):
+    session_id: str
+    caller_id: str
+    working_copy: str
+    external: bool
+
+
 class ProjectService:
     """Authoring-mode backend: project files, static check, selftest, gated trial load."""
 
@@ -153,8 +314,10 @@ class ProjectService:
         product_manifest_path: Optional[Path] = None,
         memory_mb: int = 2048,
         max_processes: int = 8,
+        check_data: Optional[Callable[[], None]] = None,
     ) -> None:
         self.root = Path(data_dir) / "projects"
+        self._check_data = check_data
         self.store = projects_module.ProjectStore(self.root, app_version=app_version)
         self.auth = authorization
         self.trial = trial_host if trial_host is not None else TrialHost(None)
@@ -165,7 +328,20 @@ class ProjectService:
         self.memory_mb = int(memory_mb)
         self.max_processes = int(max_processes)
         self.reports: Dict[str, SelfTestReport] = {}
+        self._stale_reports: Dict[str, SelfTestReport] = {}
+        self.draft_lock = threading.RLock()
+        self.trial_owners: Dict[str, TrialOwner] = {}
+        self.pending_trial_switches: Dict[str, tuple] = {}
         self.pending_confirmations: list = []
+
+    def _check_write_location(self) -> None:
+        if self._check_data:
+            try:
+                self._check_data()
+            except (OSError, ValueError) as exc:
+                raise projects_module.ProjectError(
+                    "input_unavailable", "制作工程所在的用户数据目录不可用，请重新定位。"
+                ) from exc
 
     # ------------------------------------------------------------------ 只读查询
     def list_projects(self) -> Dict[str, Any]:
@@ -185,6 +361,141 @@ class ProjectService:
         matches = [self._info_dict(info) for info in self.store.find(str(name or ""))]
         return {"ok": True, "matches": matches, "count": len(matches)}
 
+    def card_summary(self, project_id: str, *, access: Any = None) -> Dict[str, Any]:
+        """仅供本地插件卡。工程、测试报告和当前窗口中的实例可以是三份不同内容。"""
+        try:
+            info = self.store.get(project_id)
+        except (projects_module.ProjectError, OSError):
+            return {"project_id": project_id, "missing": True, "trial_version": ""}
+        data = self._info_dict(info)
+        status = self.trial.status(project_id) or {}
+        running = bool(status.get("active"))
+        data["trial_version"] = status.get("version", "") if running else ""
+        data["trial_digest"] = status.get("content_sha256", "") if running else ""
+        data["rollback_available"] = bool(status.get("rollback_available"))
+        report = self.reports.get(project_id) or self._stale_reports.get(project_id)
+        state = "not_run"
+        if report is not None:
+            if not info.digest or report.content_sha256 != info.digest or project_id not in self.reports:
+                state = "stale"
+            else:
+                state = "passed" if report.passed else "failed"
+        data["test"] = {"state": state, "content_sha256": getattr(report, "content_sha256", "")}
+        data["selftest"] = report.to_dict() if hasattr(report, "to_dict") else {}
+        try:
+            live = access.describe(project_id) if access is not None else {}
+        except Exception:
+            # 授权服务重载中，不能把清单的期望范围当成已生效的权限。
+            live = {}
+            access = None
+        manifest = info.manifest
+        actions = {}
+        permissions = set()
+        if manifest:
+            permissions = set(manifest.permissions)
+            ids = (*manifest.contributes.agent_tools, *manifest.contributes.canvas_tools)
+            actions.update((key, key) for key in ids)
+            actions.update((item.id, item.description or item.id) for item in manifest.extensions.contributes)
+        scopes = {}
+        for key in dict.fromkeys((*actions, *live)):
+            row = dict(live.get(key, {}))
+            selected = "manual"
+            if manifest and manifest.action_access_version:
+                selected = manifest.action_access.get(key, "manual")
+            elif row.get("legacy") and key in actions:
+                selected = row.get("declared", "manual")
+            scopes[key] = {
+                **row, "title": row.get("title") or actions.get(key, key),
+                "selected": selected, "active": key in live, "editable": key in actions and access is not None,
+                "pending": key in live and key in actions and selected != row.get("declared"),
+            }
+        data["action_scopes"] = scopes
+        data["scope_unavailable"] = access is None
+        usage = []
+        if manifest:
+            contributions = manifest.contributes
+            if contributions.ui_slots:
+                usage.append("界面按钮或面板")
+            if contributions.canvas_tools:
+                usage.append("画布工具")
+            if contributions.page_types:
+                usage.append("自定义结果页")
+            dims = {"2d": "二维图", "3d": "三维数据", "4d_per_frame": "逐帧数据", "4d": "四维数据"}
+            for item in manifest.extensions.contributes:
+                usage.extend(dims[dim] for dim in item.applicable_dims if dim in dims)
+        data["applicability"] = "、".join(dict.fromkeys(usage)) or "适用页面待确认"
+        risk = [
+            "读取科研数据" if "read_data" in permissions else "未声明读取科研数据",
+            "可以更改工作区页面" if "workspace_write" in permissions else "未声明更改工作区页面",
+            "可以写出文件" if permissions & {"export", "write_files", "file_write"} else "未声明写出文件",
+        ]
+        data["risk"] = "根据插件清单，" + "，".join(risk) + "。这些声明不限制试用代码的实际权限。"
+        data["changes"] = (
+            "当前编辑的内容与试用版不同。" if running and info.digest != data["trial_digest"]
+            else "当前修改已在试用中。" if running else "当前窗口尚未试用此工程。"
+        )
+        if not info.complete:
+            data["next_step"] = "请让助手修正未通过的工程检查。"
+        elif state != "passed":
+            data["next_step"] = "请让助手用已知结果重新检查计算和界面。"
+        elif not running or info.digest != data["trial_digest"]:
+            data["next_step"] = "确认后在当前窗口试用本次修改。"
+        else:
+            data["next_step"] = "可继续描述修改，或结束试用。"
+        return data
+
+    def set_action_scope(
+        self, project_id: str, action_id: str, scope: str, *, baseline: str, access: Any,
+    ) -> Dict[str, Any]:
+        """本地制作者确认入口，不注册为 Agent 或 MCP 工具。"""
+        if scope not in ACTION_SCOPES or not action_id or not baseline:
+            return _error("invalid_params", "请在最新的插件卡上选择功能和使用范围。")
+        try:
+            if access is None or access.channel() != "manual":
+                return _error("not_authorized", "只有本机制作者能在插件卡上调整使用范围。")
+            live = access.describe(project_id)
+            _, raw, digest = self.store.read_file_bytes_checked(project_id, "plugin.json")
+            payload = _manifest_payload(raw)
+            keys = _action_ids(payload)
+            if action_id not in keys or payload.get("id") != project_id:
+                return _error("not_found", "功能已经变更，请刷新插件卡。")
+            declared = payload.get("action_access")
+            if declared is None:
+                choices = {key: row["declared"] for key, row in live.items() if key in keys and row.get("legacy")}
+            else:
+                choices = dict(declared.get("actions", {}))
+            choices[action_id] = scope
+            _apply_access(payload, choices)
+            check = manifest_module.validate_manifest_payload(
+                payload, origin=PluginOrigin.LOCAL_UNSIGNED, app_version=self.app_version
+            )
+            if not check.ok:
+                return _error("manifest_invalid", check.message)
+            updated = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+
+            def change(_old: bytes) -> bytes:
+                if self.store.digest(project_id) != baseline:
+                    raise projects_module.ProjectError("conflict", "工程已经变更，请重新核对插件卡。")
+                current = access.describe(project_id).get(action_id, {}).get("scope", "manual")
+                if ACTION_SCOPES.index(scope) < ACTION_SCOPES.index(current):
+                    # 先收窄生效范围。若随后写入失败，仍保留较窄的本机限制。
+                    access.restrict(project_id, action_id, scope)
+                return updated
+
+            self._check_write_location()
+            result = self.store.replace_file_with_baseline(
+                project_id, "plugin.json", expected_baseline=digest, transform=change, summary="action-scope"
+            )
+        except projects_module.ProjectError as exc:
+            return _error(exc.code, exc.message, **exc.details)
+        except (BandScopeError, ValueError, TypeError, KeyError, OSError, RuntimeError) as exc:
+            return _error("not_authorized", f"范围未确认，请刷新插件卡后重试。{exc}")
+        self._invalidate_report(project_id, result.project_digest)
+        return {
+            "ok": True, "message": "选择已保存。请重新检查并试用，实际范围还受本机授权限制。",
+            "project": self.card_summary(project_id, access=access),
+        }
+
     def _info_dict(self, info: Any) -> Dict[str, Any]:
         if hasattr(info, "to_dict"):
             data = dict(info.to_dict())
@@ -201,12 +512,144 @@ class ProjectService:
                 data[name] = value
         data.setdefault("id", getattr(info, "plugin_id", ""))
         data.setdefault("plugin_id", getattr(info, "plugin_id", ""))
+        data["project_id"] = data["plugin_id"]
+        revisions = self.store.revisions(data["plugin_id"])
+        first = revisions[0].summary if revisions else ""
+        data["source_label"] = {"import": "从文件夹导入", "create": "助手制作"}.get(first, "本地制作工程")
+        if "_draft_" in data["plugin_id"]:
+            source = self._draft_source(data["plugin_id"])
+            if source:
+                data.update(source)
+                data["source_label"] = f"来自「{source['source_name']}」的独立草稿"
+        data["preview"] = " ".join(str(data.get("description") or "").split())[:160]
         data["status"] = "complete" if data.get("complete") else ("error" if data.get("error") else "incomplete")
         return data
 
     def project_dir(self, project_id: str) -> Path:
         pid = str(project_id or "").strip()
         return self.root / pid
+
+    def _draft_source(self, pid: str) -> Dict[str, str]:
+        # 来源说明只保存在制作目录中，不随插件打包，也不能作为权限凭据。
+        try:
+            path = self.root / ".drafts" / (pid + ".json")
+            if (path.parent.resolve() != self.root.resolve() / ".drafts"
+                    or not path.is_file() or path.is_symlink() or path.stat().st_size > 4096):
+                return {}
+            info = json.loads(path.read_text(encoding="utf-8"))
+            return {k: str(info[k]) for k in ("source_project_id", "source_digest", "source_name")}
+        except (OSError, ValueError, KeyError, TypeError):
+            return {}
+
+    def _remember_trial_owner(self, pid: str, status: Mapping[str, Any]) -> None:
+        from .tool_dispatch import current_call_context
+
+        call = current_call_context()
+        if call is not None and status.get("active"):
+            self.trial_owners[pid] = TrialOwner(
+                call.session_id, call.caller_id, status.get("working_copy"), call.mcp_grant is not None,
+            )
+        else:
+            self.trial_owners.pop(pid, None)
+
+    def fork_draft(
+        self, name: str, args: Mapping[str, Any], *, check_authority: Callable[[], None],
+    ) -> Dict[str, Any]:
+        """在内存快照中应用首个修改，确认来源未变后原子导入。绝不调用原工程的写接口。"""
+        pid = args["project_id"]
+        check_authority()
+        files, source_digest = self.store.scan_files(pid)
+        rel, _ = projects_module.resolve_safe_relative_path(
+            self.project_dir(pid), args["path"], allow_missing=name == "write_project_file"
+        )
+        if any(part != part.rstrip(" .") for part in rel.split("/")):
+            raise projects_module.ProjectError("invalid", "工程路径含歧义，请使用实际文件名。")
+        if rel not in files and any(key.casefold() == rel.casefold() for key in files):
+            raise projects_module.ProjectError("conflict", "文件名大小写不一致，请重新读取再修改。")
+        previous = files.get(rel)
+        baseline = args.get("baseline")
+        allowed = {source_digest} if name != "edit_project_file" else set()
+        if previous is not None:
+            allowed.add(projects_module.file_sha256(previous))
+        if not baseline or baseline not in allowed:
+            raise projects_module.ProjectError("conflict", "原工程或文件已变化，请重新读取内容后再制作草稿。")
+        if "plugin.json" not in files:
+            raise projects_module.ProjectError("manifest_invalid", "原工程缺少清单，无法确认草稿来源。")
+        source = _manifest_payload(files["plugin.json"])
+        if source.get("id") != pid:
+            raise projects_module.ProjectError("manifest_invalid", "原工程的清单与目录不符。")
+        replaced = 0
+        if name == "delete_project_file":
+            if _is_manifest(rel):
+                raise projects_module.ProjectError("not_authorized", "不能删除插件清单。")
+            files.pop(rel)
+        elif name == "edit_project_file":
+            files[rel], replaced = _edit_text(previous, args.get("edits", ()), args.get("append_lines", ()))
+        elif name == "write_project_file":
+            files[rel] = args["content"].encode("utf-8")
+        else:
+            raise projects_module.ProjectError("invalid", "只有工程文件修改可以另存草稿。")
+        if rel == "plugin.json":
+            files[rel] = _authoring_manifest(pid, files[rel].decode("utf-8-sig"), previous).encode("utf-8")
+        manifest = _manifest_payload(files["plugin.json"])
+        suffix = uuid.uuid4().hex[:12]
+        draft = f"{pid[:44]}_draft_{suffix}"
+        source_name = str(source.get("name") or pid)[:160]
+        manifest["id"] = draft
+        manifest["name"] = f"{str(manifest.get('name') or source_name)[:64]} · 草稿 {suffix[:4]}"
+        # 只重写清单里归本工程所有的命名空间，不全局替换源码中的同名字符串。
+        # 草稿不继承原版的任何助手调用许可，也不复用原版自测或试用句柄。
+        extensions = manifest.get("extensions") or {}
+        for section in ("defines", "contributes"):
+            for item in extensions.get(section, ()):
+                for key in ("id", "point"):
+                    value = item.get(key)
+                    if isinstance(value, str) and value.startswith(pid + ":"):
+                        item[key] = draft + value[len(pid):]
+        _apply_access(manifest, {})
+        files["plugin.json"] = (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        expected = projects_module.files_digest(files)
+
+        def revalidate() -> None:
+            self._check_write_location()
+            if self.store.scan_files(pid)[1] != source_digest:
+                raise projects_module.ProjectError("conflict", "制作草稿期间原工程已变化，未保存本次修改。")
+            check_authority()
+
+        provenance = {"source_project_id": pid, "source_name": source_name, "source_digest": source_digest}
+        marker = self.root / ".drafts" / (draft + ".json")
+        self._check_write_location()
+        with TemporaryDirectory(dir=self.root, prefix=".fork-") as staging:
+            for relative, data in files.items():
+                dest = Path(staging) / relative
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                with dest.open("xb") as stream:
+                    stream.write(data)
+            marker.parent.mkdir(exist_ok=True)
+            if marker.parent.resolve() != self.root.resolve() / ".drafts":
+                raise projects_module.ProjectError("invalid", "草稿记录目录不可用。")
+            with marker.open("x", encoding="utf-8") as stream:
+                json.dump(provenance, stream, ensure_ascii=False)
+            try:
+                imported = self.store.import_folder(
+                    staging, plugin_id=draft, expected_digest=expected, before_publish=revalidate
+                )
+            except BaseException:
+                marker.unlink(missing_ok=True)
+                raise
+        return {
+            "ok": True, "forked_draft": True, "executed": True, "project_id": draft,
+            "name": imported.manifest.name, "path": rel, "created": previous is None,
+            "file_digest": projects_module.file_sha256(files[rel]) if rel in files else "",
+            "project_digest": imported.digest, "digest": imported.digest, **provenance,
+            "request_id": str(args.get("request_id") or ""), "replaced_count": replaced,
+            "message": f"修改已另存到「{imported.manifest.name}」。原工程和运行版本保持不变，草稿仅供手动使用。",
+            "next_action": (
+                "本会话已改绑草稿。请读取草稿的清单和新摘要，核对清单、源码和自测里的标识。"
+                "使用范围按草稿自身的 action_access 保留，不要从原版复制。"
+                "新编号可用 load_project 单独试用，与原编号实例并存。先检查并自测，试用时仍需相应授权。"
+            ),
+        }
 
     def exists(self, project_id: str) -> bool:
         return self.project_dir(project_id).is_dir()
@@ -267,6 +710,7 @@ class ProjectService:
                 "project_id": project_id,
                 "path": requested_path or rel,
                 "content": text,
+                **_text_format(raw if isinstance(raw, (bytes, bytearray)) else text.encode("utf-8")),
                 "baseline": digest,
                 "file_digest": digest,
                 "project_digest": project_digest,
@@ -303,6 +747,7 @@ class ProjectService:
             "total_lines": total_lines,
             "truncated": False,
             "next_line": None,
+            **_text_format(raw),
         }
         kept: list = []
         for idx in range(start_line - 1, req_end):
@@ -521,6 +966,36 @@ class ProjectService:
             "next_offset": next_offset,
         }
 
+    def check_append_layout(self, args: Mapping[str, Any], line: str) -> Optional[Dict[str, Any]]:
+        """Reject only a known literal append that would change surrounding newlines."""
+        if not line or args.get("append_lines"):
+            return None
+        try:
+            _, raw, digest = self.store.read_file_bytes_checked(
+                args["project_id"], args["path"], max_bytes=projects_module.MAX_TEXT_FILE_BYTES,
+            )
+            if args.get("baseline") != digest:
+                return None  # The normal write path reports stale or missing baselines.
+            expected, _ = _edit_text(raw, (), (line,))
+            if "content" in args:
+                candidate = args["content"].encode("utf8")
+            else:
+                candidate, _ = _edit_text(raw, args["edits"], ())
+            if candidate == expected:
+                return None
+            body = raw.decode("utf-8-sig").rstrip("\r\n")
+            actual = candidate.decode("utf-8-sig")
+            if actual.startswith(body) and actual[len(body):].strip("\r\n") == line:
+                return _error(
+                    "invalid_arguments", "本次只在文件末尾追加原文，拟写内容还会改变空行或文件换行方式。",
+                    reason="append_layout_changed", field="content" if "content" in args else "edits",
+                    executed=False, next_action="保持当前基线，用 edit_project_file 的 append_lines 追加指定行。",
+                )
+        except (OSError, UnicodeError, projects_module.ProjectError):
+            # Invalid file paths, edits and encodings retain their normal diagnostics.
+            return None
+        return None
+
     def edit_file(
         self,
         project_id: str,
@@ -528,6 +1003,7 @@ class ProjectService:
         baseline: str,
         edits: Sequence[Mapping[str, Any]],
         *,
+        append_lines: Sequence[str] = (),
         request_id: str = "",
         before_commit: Optional[Callable[[str, str, str], None]] = None,
     ) -> Dict[str, Any]:
@@ -538,13 +1014,14 @@ class ProjectService:
         replaced_box = [0]
 
         def _transform(old_bytes: bytes) -> bytes:
-            new_bytes, count = apply_literal_edits(
-                old_bytes, edits, max_bytes=projects_module.MAX_TEXT_FILE_BYTES
-            )
+            new_bytes, count = _edit_text(old_bytes, edits, append_lines)
+            if _is_manifest(rel):
+                new_bytes = _authoring_manifest(pid, new_bytes.decode("utf-8-sig"), old_bytes).encode("utf-8")
             replaced_box[0] = count
             return new_bytes
 
         try:
+            self._check_write_location()
             result = self.store.replace_file_with_baseline(
                 pid,
                 rel,
@@ -564,9 +1041,7 @@ class ProjectService:
                 }
                 return _error("write_unknown", exc.message, **details)
             return _error(exc.code, exc.message, executed=False, **exc.details)
-        old_report = self.reports.get(pid)
-        if old_report is not None and str(old_report.content_sha256 or "") != result.project_digest:
-            self.reports.pop(pid, None)
+        self._invalidate_report(pid, result.project_digest)
         return {
             "ok": True,
             "project_id": pid,
@@ -618,6 +1093,12 @@ class ProjectService:
                               executed=False)
             return self._create_project(pid, content)
         try:
+            if _is_manifest(rel):
+                rel = "plugin.json"
+                _, previous, digest = self.store.read_file_bytes_checked(pid, rel)
+                content = _authoring_manifest(pid, content, previous)
+                baseline = baseline or digest
+            self._check_write_location()
             result = self.store.write_file(
                 pid, rel, content, baseline_digest=baseline if baseline else None,
                 summary=("fix:" + str(fix_of)) if fix_of else "write",
@@ -626,6 +1107,7 @@ class ProjectService:
             if exc.code == "write_unknown":
                 return _error("write_unknown", exc.message, **exc.details)
             return _error(exc.code, exc.message, executed=False, **exc.details)
+        self._invalidate_report(pid, result.project_digest)
         return {
             "ok": True,
             "project_id": pid,
@@ -639,47 +1121,10 @@ class ProjectService:
 
     def _create_project(self, project_id: str, content: str) -> Dict[str, Any]:
         try:
-            payload = json.loads(str(content or ""))
-        except (TypeError, ValueError) as exc:
-            return _error(ErrorCode.MANIFEST_INVALID.value, f"plugin.json 不是有效 JSON：{exc}", executed=False)
-        if isinstance(payload, Mapping) and payload.get("id") != project_id:
-            return _error(ErrorCode.MANIFEST_INVALID.value,
-                          f"plugin.json 的 id 必须等于 {project_id!r}。",
-                          executed=False)
-        validated = manifest_module.validate_manifest_payload(
-            payload, origin=PluginOrigin.LOCAL_UNSIGNED, app_version=self.app_version
-        )
-        if not validated.ok or validated.manifest is None:
-            problems = list(validated.problems or ()) or [validated.message]
-            return _error(ErrorCode.MANIFEST_INVALID.value,
-                          "插件清单未通过静态校验：" + "；".join(problems[:4]),
-                          problems=problems[:8],
-                          executed=False,
-                          next_action="请根据 problems 修正 plugin.json 后重新写入，当前尚未创建工程或写入文件。")
-        try:
-            self.store.create(project_id, name=str(payload.get("name") or project_id))
-            base_digest = self.store.digest(project_id)
-            written = self.store.write_file(
-                project_id, "plugin.json", content, baseline_digest=base_digest, summary="create"
-            )
-            manifest = validated.manifest
-            module_part, symbol_part = manifest_module.split_entry_point(manifest)
-            entry_rel = module_part.replace(".", "/") + ".py"
-            entry_path = self.project_dir(project_id) / entry_rel
-            if not entry_path.is_file():
-                entry_path.parent.mkdir(parents=True, exist_ok=True)
-                entry_source = (
-                    "# -*- coding: utf-8 -*-\n"
-                    "from bandscope.contracts.plugin import BandScopePlugin\n\n\n"
-                    "class " + symbol_part + "(BandScopePlugin):\n"
-                    "    def activate(self, ctx):\n"
-                    "        pass\n"
-                )
-                entry_path.write_text(entry_source, encoding="utf-8", newline="\n")
-                written = self.store.write_file(
-                    project_id, entry_rel, entry_source,
-                    baseline_digest=self.store.digest(project_id), summary="create-entry",
-                )
+            content = _authoring_manifest(project_id, content)
+            payload = json.loads(content)
+            self._check_write_location()
+            written = self.store.create_from_manifest(project_id, content)
         except projects_module.ProjectError as exc:
             if exc.code == "write_unknown":
                 return _error("write_unknown", exc.message, **exc.details)
@@ -689,7 +1134,7 @@ class ProjectService:
             "project_id": project_id,
             "path": "plugin.json",
             "created": True,
-            "version": manifest.version,
+            "version": payload["version"],
             "file_digest": written.digest,
             "digest": written.project_digest,
             "project_digest": written.project_digest,
@@ -697,12 +1142,16 @@ class ProjectService:
         }
 
     def delete_file(self, project_id: str, path: str, baseline: str = "", *, request_id: str = "") -> Dict[str, Any]:
+        if _is_manifest(path):
+            return _error("not_authorized", "不能删除清单。请直接修改插件说明或功能。", executed=False)
         try:
+            self._check_write_location()
             result = self.store.delete_file(project_id, path, baseline_digest=baseline if baseline else None)
         except projects_module.ProjectError as exc:
             if exc.code == "write_unknown":
                 return _error("write_unknown", exc.message, **exc.details)
             return _error(exc.code, exc.message, executed=False, **exc.details)
+        self._invalidate_report(project_id, result.project_digest)
         return {
             "ok": True,
             "project_id": project_id,
@@ -713,6 +1162,11 @@ class ProjectService:
         }
 
     # ------------------------------------------------------------------ 自测
+    def _invalidate_report(self, pid: str, digest: str) -> None:
+        report = self.reports.get(pid)
+        if report is not None and report.content_sha256 != digest:
+            self._stale_reports[pid] = self.reports.pop(pid)
+
     def run_selftest(self, project_id: str, *, timeout: float = 45.0) -> SelfTestReport:
         pid = str(project_id or "").strip()
         project_dir = self.project_dir(pid)
@@ -751,6 +1205,7 @@ class ProjectService:
                 static_check_passed=bool(getattr(report, "static_check_passed", False)),
             )
         self.reports[pid] = report
+        self._stale_reports.pop(pid, None)
         self.auth.record_selftest(report)
         return report
 
@@ -837,6 +1292,7 @@ class ProjectService:
         confirmed_content_sha256: str = "",
         *,
         confirm_callback: Optional[Callable[[Mapping[str, Any]], bool]] = None,
+        before_trial: Optional[Callable[[], None]] = None,
     ) -> Dict[str, Any]:
         pid = str(project_id or "").strip()
         if not self.exists(pid):
@@ -845,9 +1301,12 @@ class ProjectService:
                           confirm_callback=confirm_callback)
         if not gate.get("ok"):
             return gate
+        if before_trial is not None:
+            before_trial()
         result = self.trial.load(self.project_dir(pid), content_sha256=gate["digest"], plugin_id=pid)
         if result.get("ok"):
             status = result.get("status") or {}
+            self._remember_trial_owner(pid, status)
             version = str(status.get("version") or gate["check"].get("version") or "") if isinstance(status, Mapping) else ""
             banner = self.auth.note_loaded(
                 pid, version, gate["digest"],
@@ -858,7 +1317,7 @@ class ProjectService:
             result["decision"] = gate["decision"]
             result["content_sha256"] = gate["digest"]
             return result
-        self.auth.note_failed(pid, str(result.get("message") or "试用加载失败"))
+        self._refresh_trial_after_failure(pid, result, "试用加载失败")
         result["decision"] = gate["decision"]
         return result
 
@@ -868,6 +1327,7 @@ class ProjectService:
         confirmed_content_sha256: str = "",
         *,
         confirm_callback: Optional[Callable[[Mapping[str, Any]], bool]] = None,
+        before_trial: Optional[Callable[[], None]] = None,
     ) -> Dict[str, Any]:
         pid = str(project_id or "").strip()
         if not self.exists(pid):
@@ -876,9 +1336,12 @@ class ProjectService:
                           confirm_callback=confirm_callback)
         if not gate.get("ok"):
             return gate
+        if before_trial is not None:
+            before_trial()
         result = self.trial.reload(pid, content_sha256=gate["digest"])
         if result.get("ok"):
             status = result.get("status") or {}
+            self._remember_trial_owner(pid, status)
             version = str(status.get("version") or gate["check"].get("version") or "") if isinstance(status, Mapping) else ""
             banner = self.auth.note_loaded(
                 pid, version, gate["digest"],
@@ -889,26 +1352,59 @@ class ProjectService:
             result["decision"] = gate["decision"]
             result["content_sha256"] = gate["digest"]
             return result
-        # 重载失败时内核保留旧实例；再尝试恢复上一份成功副本（若可用）。
-        rolled = self.trial.restore_previous(pid)
-        if rolled.get("ok"):
-            result["restored_previous"] = True
-        self.auth.note_failed(pid, str(result.get("message") or "热重载失败"),
-                              rolled_back=bool(rolled.get("ok")))
+        self._refresh_trial_after_failure(pid, result, "热重载失败")
         result["decision"] = gate["decision"]
         return result
+
+    def _refresh_trial_after_failure(self, pid: str, result: Dict[str, Any], fallback: str) -> None:
+        # 内核已完成本次失败恢复。previous_copy 留给用户主动撤回一次成功的修改。
+        status = self.trial.status(pid)
+        if isinstance(status, Mapping):
+            result["status"] = dict(status)
+        else:
+            status = result.get("status") or {}
+        active = bool(status.get("active"))
+        version = str(status.get("version") or "") if active else ""
+        digest = str(status.get("content_sha256") or "") if active else ""
+        message = str(result.get("message") or fallback)
+        if active:
+            message += f" 当前仍在试用 v{version}，制作工程中的修改已保留。"
+        elif status:
+            message += " 当前没有运行中的试用版本，制作工程已保留。"
+        result["message"] = message
+        result["content_sha256"] = digest
+        gate = self.auth.gate_for(pid)
+        gate.version = version
+        gate.content_sha256 = digest
+        gate.rollback_available = bool(status.get("rollback_available"))
+        result["banner"] = self.auth.note_failed(
+            pid, message, rolled_back=bool(active and result.get("restored_previous"))
+        )
+        gate.loaded = active
 
     def rollback_project(self, project_id: str) -> Dict[str, Any]:
         pid = str(project_id or "").strip()
         result = self.trial.restore_previous(pid)
         if result.get("ok"):
+            status = self.trial.status(pid) or result.get("status") or {}
+            self._remember_trial_owner(pid, status)
+            if status.get("active"):
+                result["status"] = dict(status)
+                result["content_sha256"] = status["content_sha256"]
+                self.auth.note_loaded(
+                    pid, status["version"], status["content_sha256"],
+                    rollback_available=bool(status.get("rollback_available")),
+                )
             result["banner"] = self.auth.note_rolled_back(pid)
+        else:
+            self._refresh_trial_after_failure(pid, result, "回退试用版本失败")
         return result
 
     def end_project(self, project_id: str) -> Dict[str, Any]:
         pid = str(project_id or "").strip()
         result = self.trial.end(pid)
         if result.get("ok"):
+            self.trial_owners.pop(pid, None)
             self.auth.note_ended(pid)
         return result
 
@@ -925,6 +1421,7 @@ class ProjectService:
             return False
         result = self.trial.end(pid)
         if result.get("ok"):
+            self.trial_owners.pop(pid, None)
             self.auth.note_ended(pid)
             return True
         return False
@@ -939,12 +1436,20 @@ class ProjectService:
             return _error("invalid", "工程 ID 不能为空。")
         self.end_trial_if_active(pid)
         try:
+            self._check_write_location()
             self.store.remove(pid)
         except projects_module.ProjectError as exc:
             return _error(exc.code, exc.message)
         except OSError as exc:
             return _error(ErrorCode.INPUT_UNAVAILABLE.value, f"删除插件工程目录失败：{exc}")
         self.reports.pop(pid, None)
+        self._stale_reports.pop(pid, None)
+        if "_draft_" in pid and self._draft_source(pid):
+            try:
+                (self.root / ".drafts" / (pid + ".json")).unlink(missing_ok=True)
+            except OSError as exc:
+                return _error("write_unknown", f"工程已删除，但草稿来源记录未能清理：{exc}",
+                              partial=True, executed=True, project_id=pid)
         self.auth.note_ended(pid)
         return {"ok": True, "project_id": pid}
 

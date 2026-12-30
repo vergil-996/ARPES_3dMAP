@@ -334,11 +334,13 @@ class Flow2SlicesViewsTests(unittest.TestCase):
         self.assertTrue(empty.ok, empty.message)
         check_tools(None)
         self.assertTrue(workspace.activate_view(page_view(workspace, xz.page_id).view_id).ok)
-        with mock.patch.object(workspace, "_show_message") as notice:
+        with mock.patch.object(workspace, "_view_admission", return_value=False), mock.patch.object(
+            workspace, "_show_message"
+        ) as notice:
             check_tools(derivative).click()
         self.assertEqual(len(workspace.list_views()), 6)
         self.assertEqual(workspace.active_page().page_id, xz.page_id)
-        self.assertIn("最多 6 个视图", notice.call_args[0][1])
+        self.assertIn("内存不足", notice.call_args[0][1])
         siblings = [p for p in workspace.list_pages()
                     if p.parent_page_id == xz.page_id and p.page_kind == "builtin:second_derivative"]
         self.assertEqual(len(siblings), 2)
@@ -707,7 +709,7 @@ class Flow2SlicesViewsTests(unittest.TestCase):
         )
 
     # ------------------------------------------------------------------ 2c
-    def test_single_side_by_side_six_cells_and_seventh_view_rejected(self):
+    def test_growth_beyond_six_cells_and_resource_denial(self):
         window, _shell, workspace, canvas, _fixture, source_id, home = self.boot()
         host = window.slot_host("canvas.floating_toolbar")
         self.assertEqual(len(workspace.list_views()), 1)
@@ -727,46 +729,60 @@ class Flow2SlicesViewsTests(unittest.TestCase):
         self.assertTrue(host.entry_enabled("anchor:tool.focus"))
         self.assertTrue(window.floating_toolbar_overlay._should_show)
 
-        # fill to six cells
-        made = []
-        for index in range(5):
-            if len(workspace.list_views()) >= 6:
-                break
+        # Keep the original bindings and verify all nine first frames.
+        initial_views = [(v.view_id, v.page_id) for v in workspace.list_views()]
+        for index in range(7):
             receipt = workspace.create_page(
                 "builtin:home", source_id=source_id, params={"frame_index": index % 4},
                 title=f"视图{len(workspace.list_views()) + 1}", open_view=True, activate=True,
             )
             self.assertTrue(receipt.ok, receipt.message)
-            made.append(receipt)
+            self.assertTrue(receipt.view_opened)
             process_events(self.app, rounds=2)
-        self.assertEqual(len(workspace.list_views()), 6)
+        views = tuple(workspace.list_views())
+        self.assertEqual(len(views), 9)
+        self.assertEqual(initial_views, [(v.view_id, v.page_id) for v in views[:2]])
+        self.assertEqual(set(canvas.attached_views()), {v.view_id for v in views})
+        for view in views:
+            snapshot, _, actual = wait_view_snapshot(canvas, view.page_id, app=self.app)
+            self.assertIsNotNone(snapshot)
+            self.assertEqual(actual, view.view_id)
+        self.assertTrue(workspace.health_check())
         pages_before = len(list(workspace.list_pages(source_id)))
 
-        # seventh view rejected with actionable feedback and no extra view
-        with mock.patch.object(workspace, "_show_message") as show:
+        # Simulated pressure, independent of the current number of cells.
+        with mock.patch.object(workspace, "_view_admission", return_value=False), mock.patch.object(
+            workspace, "_show_message"
+        ) as show:
             rejected = workspace.create_page(
                 "builtin:home", source_id=source_id, params={"frame_index": 0},
-                title="第七视图", open_view=True, activate=True,
+                title="暂缓挂载", open_view=True, activate=True,
             )
         self.assertFalse(rejected.ok)
         self.assertEqual(rejected.code, "view_limit")
         self.assertTrue(rejected.page_registered)
         self.assertIsNotNone(workspace.get_page(rejected.page_id))
-        self.assertEqual(len(workspace.list_views()), 6)
+        self.assertEqual(tuple(workspace.list_views()), views)
         self.assertEqual(len(list(workspace.list_pages(source_id))), pages_before + 1)
         self.assertTrue(show.called)
-        self.assertIn("最多 6 个视图", show.call_args[0][1])
+        self.assertIn("内存不足", show.call_args[0][1])
         notice = workspace.last_limit_notice()
         self.assertEqual(notice["page_id"], rejected.page_id)
         self.assertEqual(notice["title"], show.call_args[0][0])
 
-        # opening the seventh page in a new view is rejected the same way
-        with mock.patch.object(workspace, "_show_message") as show2:
+        with mock.patch.object(workspace, "_view_admission", return_value=False), mock.patch.object(
+            workspace, "_show_message"
+        ) as show2:
             opened = workspace.open_page_in_new_view(rejected.page_id, activate=True)
         self.assertFalse(opened.ok)
         self.assertEqual(opened.code, "view_limit")
-        self.assertEqual(len(workspace.list_views()), 6)
+        self.assertEqual(tuple(workspace.list_views()), views)
         self.assertTrue(show2.called)
+        retry = workspace.open_page_in_new_view(rejected.page_id, activate=True)
+        self.assertTrue(retry.ok, retry.message)
+        self.assertEqual(len(workspace.list_views()), 10)
+        self.assertIn(retry.view_id, canvas.attached_views())
+        self.assertIsNotNone(wait_view_snapshot(canvas, rejected.page_id, app=self.app)[0])
 
         # single cell again -> focus tool hidden
         for view in list(workspace.list_views())[1:]:
@@ -779,6 +795,43 @@ class Flow2SlicesViewsTests(unittest.TestCase):
             wait_until(lambda: not host.entry_visible("anchor:tool.focus"), timeout=8.0, app=self.app)
         )
         self.assertTrue(remaining[0].page_id)
+
+    def test_first_frame_failure_preserves_existing_canvas_and_retryable_page(self):
+        _window, _shell, workspace, canvas, _fixture, source_id, home = self.boot()
+        views = tuple(workspace.list_views())
+        attached = tuple(canvas.attached_views())
+        with mock.patch.object(canvas, "_render_builtin_model", return_value=False):
+            receipt = workspace.create_page(
+                "builtin:home", source_id=source_id, open_view=True, activate=True,
+            )
+        self.assertFalse(receipt.ok)
+        self.assertEqual(receipt.code, "surface_unavailable")
+        self.assertIn("首帧", receipt.message)
+        self.assertTrue(receipt.page_registered)
+        self.assertFalse(receipt.view_opened)
+        self.assertIsNone(receipt.view_id)
+        self.assertEqual(tuple(workspace.list_views()), views)
+        self.assertEqual(tuple(canvas.attached_views()), attached)
+        self.assertEqual(workspace.active_page().page_id, home.page_id)
+        render = canvas._render_builtin_model
+
+        def selective_failure(target, **kwargs):
+            if target.page.page_id == receipt.page_id:
+                return False
+            return render(target, **kwargs)
+
+        with mock.patch.object(canvas, "_render_builtin_model", side_effect=selective_failure):
+            failed = workspace.activate_page(receipt.page_id)
+        self.assertFalse(failed.ok)
+        self.assertEqual(failed.code, "surface_unavailable")
+        self.assertEqual(tuple(workspace.list_views()), views)
+        self.assertEqual(tuple(canvas.attached_views()), attached)
+        self.assertEqual(workspace.active_page().page_id, home.page_id)
+        self.assertIsNotNone(wait_view_snapshot(canvas, home.page_id, app=self.app)[0])
+        retry = workspace.open_page_in_new_view(receipt.page_id, activate=False)
+        self.assertTrue(retry.ok, retry.message)
+        self.assertIsNotNone(wait_view_snapshot(canvas, receipt.page_id, app=self.app)[0])
+        self.assertEqual(workspace.active_page().page_id, home.page_id)
 
     # ------------------------------------------------------------------ 2d
     def test_home_single_layer_slice_pages_use_2d_surface_and_crops_stay_3d(self):

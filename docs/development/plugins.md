@@ -22,7 +22,7 @@ from bandscope.contracts.ui import AnchorSpec, SlotContribution, VisibilityPredi
 
 ## 清单 `plugin.json`（`manifest_version: 2`）
 
-清单模型定义在 `bandscope/contracts/plugin.py` 的 `PluginManifestV2`，静态解析与校验在 `bandscope/kernel/manifest.py`（发现阶段从不导入插件 Python 源码）。官方插件的共同声明是 `manifest_version: 2`、`api_version: "2.0"`、`requires_app: ">=2.0.0,<3.0.0"`。
+清单模型定义在 `bandscope/contracts/plugin.py` 的 `PluginManifestV2`，静态解析与校验在 `bandscope/kernel/manifest.py`。发现阶段不导入插件源码。独立官方包使用 `manifest_version: 2`、`api_version: "2.0"`、`requires_app: ">=2.3.0,<3.0.0"`。随附插件随宿主整体交付，不能从新版源码中单独取出安装到旧宿主。
 
 | 字段 | 约束 |
 |---|---|
@@ -35,9 +35,10 @@ from bandscope.contracts.ui import AnchorSpec, SlotContribution, VisibilityPredi
 | `entry_point` | 形如 `module:Symbol`；相对插件目录的入口模块文件必须存在。 |
 | `description` / `author` | 可选字符串。 |
 | `provides_services` / `consumes_services` | 数组；每项含 `service_id`、`version`、可选 `role`（`extension` / `core_provider`，默认 `extension`）、可选 `optional`（布尔，默认 `false`）。`provides_services` 中的 `core.*` 必须以 `role: "core_provider"` 声明，且版本满足 `SERVICE_CONTRACT_VERSION = "2.0"`。 |
-| `contributes` | 可选对象，只允许 `ui_slots`、`page_types`、`canvas_tools`、`exporters`、`agent_tools`、`settings_pages`、`volume_display_hooks`、`shell_regions`、`canvas_test_surfaces`、`source_transforms` 十个键，值为字符串数组。外部插件使用 `source_transforms` 时 `requires_app` 必须排除 `2.0.5`（如 `>=2.0.6,<3.0.0`）。 |
-| `extensions` | 可选对象（自宿主 `2.0.6` 起支持；外部插件使用时 `requires_app` 必须排除 `2.0.5`）：`defines`（自定义扩展点，须归属 `<plugin_id>:*` 或随附 `ext.*`）、`contributes`（目标点、稳定 ID、版本、接受范围）、`dependencies`（默认 `required: false` 的可选依赖，可指向 `plugin` / `service` / `extension_point`）。 |
+| `contributes` | 可选对象，只允许 `ui_slots`、`page_types`、`canvas_tools`、`exporters`、`agent_tools`、`settings_pages`、`volume_display_hooks`、`shell_regions`、`canvas_test_surfaces`、`source_transforms` 十个键，值为字符串数组。外部插件使用 `source_transforms` 时，`requires_app` 的下限至少为 `2.0.6`（如 `>=2.0.6,<3.0.0`）。 |
+| `extensions` | 可选对象。外部插件使用时，`requires_app` 的下限至少为 `2.0.6`。可声明 `defines`（自定义扩展点，须归属 `<plugin_id>:*` 或随附 `ext.*`）、`contributes`（目标点、稳定 ID、版本、接受范围）、`dependencies`（默认 `required: false` 的可选依赖，可指向 `plugin` / `service` / `extension_point`）。 |
 | `permissions` | 字符串数组（声明式权限标签）。 |
+| `action_access` | 版本 1。按动作 ID 选择 `manual`、`internal` 或 `external`，遗漏的动作只供手动使用。外部包须指定最低宿主 2.3.0。 |
 | `selftest` | 可选对象 `{ "numeric": "tests/selftest.json", "interaction": "tests/ui_selftest.py" }`；只接受这两个白名单相对路径，文件必须存在。 |
 
 `origin`（`bundled` / `official_signed` / `local_unsigned` / `trial`）由内核按发现路径与验签结果赋值，不取自 `plugin.json`。`plugins/flat_band_opacity/plugin.json` 的完整结构可作为官方 2.0 清单示例：
@@ -47,9 +48,13 @@ from bandscope.contracts.ui import AnchorSpec, SlotContribution, VisibilityPredi
   "manifest_version": 2,
   "id": "flat_band_opacity",
   "name": "平带增强",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "api_version": "2.0",
-  "requires_app": ">=2.0.0,<3.0.0",
+  "requires_app": ">=2.3.0,<3.0.0",
+  "action_access": {
+    "version": 1,
+    "actions": {"flat_band_opacity:set_state": "external", "flat_band_opacity:clear": "external"}
+  },
   "entry_point": "entry:FlatBandOpacityPlugin",
   "description": "只改变显示用不透明度，不改动原始强度、颜色映射、色条或数据导出数值。",
   "provides_services": [],
@@ -79,10 +84,24 @@ from bandscope.contracts.ui import AnchorSpec, SlotContribution, VisibilityPredi
 
 兼容判定统一由 `bandscope/kernel/compat.py` 提供，安装、启动发现、打包与目录筛选共用同一套规则：
 
-- `KERNEL_APP_VERSION = "2.1.0"`，`EXTENSIONS_MIN_APP_VERSION = "2.0.6"`，`SUPPORTED_API_VERSIONS = ("2.0",)`，`LEGACY_API_VERSIONS = (1, 2, 3, 4, 5, 6, 7)`。
-- 旧 1.x 清单（缺少 `manifest_version: 2`、`api_version` 为整数 1–7 或等价数字字符串、`requires_app` 不接受 2.0.0）由 `check_legacy` / `evaluate_compatibility` 返回 `LegacyPluginRejected`，错误码为 `legacy_api_unsupported`，文案统一为「该插件面向 BandScope 1.x 旧接口（API X），BandScope 2.0 需要 2.0 协议的新版插件。」；绝不尝试加载旧插件源码。
+- `KERNEL_APP_VERSION = "2.3.0"`，`EXTENSIONS_MIN_APP_VERSION = "2.0.6"`，`SUPPORTED_API_VERSIONS = ("2.0",)`。仅消费新操作也应写明其最低版本。对于可选能力，请分别探测服务、命令和可用性，并在缺失时禁用对应操作。
+- `check_legacy` 在导入源码前拒绝缺少 `manifest_version: 2` 或使用旧版 `api_version`（整数 1–7 或等价数字字符串）的清单。`requires_app` 的有效版本范围必须包含当前宿主版本。范围不符时，宿主报告所需范围和当前版本。这两类拒绝均使用错误码 `legacy_api_unsupported`。
 - 2.0 不提供 1.x 插件协议兼容层；根目录旧兼容导入模块已删除。旧 `.bsplugin` 包在 `bandscope.kernel.packaging.verify_archive` 与安装事务中同样被 `legacy_api_unsupported` 拦截；`scripts/release/build_plugin.py` 只构建 `manifest_version >= 2` 的清单。
 - 同一 `id/version` 的内容一经安装或发布不可替换：`bandscope.kernel.plugin_store` 按内容摘要不可变保存，同 id/version 不同摘要会被拒绝；插件代码、资源、入口或兼容声明有任何变化都要提升 `version`。
+
+### 谁能使用一项功能
+
+给新作品写入 `"action_access": {"version": 1, "actions": {}}` 就能保持仅手动使用。键须是清单声明的 `agent_tools`、`canvas_tools` 或托管贡献 ID。对同一个业务动作，界面和普通插件可共用已有命令。要允许助手调用，再用 `AgentToolContribution` 绑定命令或处理函数，二选一。算法由对应业务入口承接，无需另造一个模型工具。
+
+| 生效范围 | 手动 | 内置助手 | 本机 MCP |
+|---|---|---|---|
+| `manual` | 可用 | 拒绝 | 拒绝 |
+| `internal` | 可用 | 依授权 | 拒绝 |
+| `external` | 可用 | 依授权 | 依连接和用户授权 |
+
+范围只给出上限。实际执行还要满足页面、来源、工程、目录、会话和操作类别的要求。通用能谱与定标入口还要核对所选算法。授权收窄后，即使持有旧工具名、控制项、任务或请求编号，也不能继续调用已撤权的动作。安装者可从「插件管理 → 已安装 → 助手权限」收紧范围。试用不会清除用户限制。变更显示名保留原 ID，新 ID 需重新选择。
+
+已有未标记的 2.x 包按首次核实的清单和实际登记交集保留旧入口。升级前仅有命令、页面或求解器的功能没有助手调用权。新版声明覆盖兼容推断，旧声明日后新增的 ID 不继承授权。重新构建未标记的动作包时，现行打包器为包内清单写入手动默认值和最低版本。要保留旧动作对外可用，请像上面的例子一样明确列出。包内容改变须升插件版本。
 
 ## 插件基类与上下文
 
@@ -109,7 +128,25 @@ class Plugin(BandScopePlugin):
 - 所有注册返回 `Disposable`（`bandscope.contracts.plugin.Disposable`，`release()` 幂等）并由上下文自动追踪；`activate()` 抛异常时内核逆序释放本次已注册的全部句柄，保证零半残留。
 - `get_service` 返回带 `instance_token` 校验的服务代理；实例进入 `deactivating` / `inactive` 后，滞后回调会立即收到 `StalePluginInstanceError`（错误码 `stale_instance`），不得再修改宿主状态。
 - `ctx.settings_store()` 按 `plugin_id` 隔离；内核实现把纯 JSON 值原子写入 `data_root/settings/<plugin_id>.json`。插件自有运行数据写入 `data_dir`（内核默认 `data_root/plugin-data/<plugin_id>/`）或设置存储。
+- 插件通过 `ctx.data_dir` 获取当前用户数据位置，跨重启的内部引用宜保存相对路径。避免在插件内拼接 `%LOCALAPPDATA%` 或从可执行文件推断目录。外部工程、来源文件与用户选择的导出位置保持原引用。内核的 `kernel.storage_paths` 按随附插件和用途授权，`kernel.storage_admin` 仅供外壳使用，均未向外部插件开放。
 - 插件停用、卸载或替换时必须释放定时器、叠加层、信号与后台任务，不遗留全局引用或线程。
+
+## 语言服务与实时刷新
+
+2.3.0 起，插件可用 `ctx.get_service("kernel.i18n", required=False)` 获取只读语言服务。契约见 [ILanguageService](../../bandscope/contracts/services.py)。未提供该服务的旧宿主可沿用插件原文。需要兼容旧宿主的代码应在导入 2.3.0 辅助类前检查能力。
+
+| 调用 | 作用 |
+| --- | --- |
+| `service.current_language()` | 返回当前解析后的 `zh`、`en` 或 `de`。跟随系统时也返回具体语言。 |
+| `service.publication_language()` | 返回新建出版图的默认语言。已有图的覆盖值和复现语言由导出流程处理。 |
+| `service.tr(source, scope=ctx.plugin_id, **values)` | 以稳定键或中文源文案查找译文，替换具名参数。缺译先使用英语，再回退原文。 |
+| `ctx.subscribe("shell.language_changed", handler)` | 接收 `language`、`previous` 和 `preference`。只在实际界面语言改变时发送。插件激活后先主动读取当前语言。 |
+
+插件根目录下的 `i18n/zh.json`、`en.json`、`de.json` 是扁平字符串映射。清单继续提供 `name` 和 `description`。独立官方包通过 `plugin.name` 与 `plugin.description` 提供多语言元数据，构建目录时生成 `localized`，在签名验证后用于下载前展示。已安装但停用的插件可以从本地资源取得译名。
+
+使用 [PluginText](../../bandscope/ui/plugin_text.py) 绑定按钮、标签和动作。每次激活创建一个实例，停用时调用 `close()`。复杂页面只更新原控件，保留选择、输入草稿、任务和计算结果。用 `itemData` 或动作 ID 判断行为。不要用译文作为参数值。示例见[插件开发指南](../../插件开发指南.md#让插件跟随界面语言)和 [EDC 瀑布图](../../plugins/edc_waterfall/entry.py)。
+
+测试时从每种语言冷启动，在未保存步长时连续切换，再停用和重载。另用缺德语或没有词典的样例验证回退。运行 `python -m unittest tests.architecture.test_language_resources tests.ui.test_i18n tests.integration.test_language_switch tests.plugins.test_official_plugin_i18n`。新增界面文案应同步更新三语词典。可通过 `python -m scripts.diagnostics.language_inventory --out .local/outputs/language-inventory.json` 查找候选项，人工区分界面、协议和开发日志。按 [测试约定](testing.md) 隔离临时目录。
 
 ## 核心服务、扩展点与事件
 
@@ -120,7 +157,7 @@ class Plugin(BandScopePlugin):
 | 服务 ID | 默认提供者（`product_manifest.json`） | Protocol 与职责摘要 |
 |---|---|---|
 | `core.shell` | `builtin.shell` | `IShellService`：槽位/区域贡献、`register_command` / `execute_command`、`show_toast`、主题、`open_settings`。 |
-| `core.workspace` | `builtin.workspace` | `IWorkspaceService`：数据源、页面、视图、页面参数更新、层级与焦点；`MAX_VIEWS = 6`。 |
+| `core.workspace` | `builtin.workspace` | `IWorkspaceService` 管理数据源、页面、视图、页面参数、层级与焦点。2.3.0 起视图按需扩容。`MAX_VIEWS = 6` 仅供旧插件兼容导入。 |
 | `core.data` | `builtin.data` | `IDataService`：只读快照抓取 `capture_view_data`、轴列表、派生体登记。 |
 | `core.compute` | `builtin.data` | `IComputeService`：后台任务 `submit_task`、后端与 CUDA 可用性查询。 |
 | `core.canvas` | `builtin.canvas` | `ICanvasService`：叠加层 `acquire_overlay_layer`、2D/3D 坐标映射、射线拾取、工具仲裁、视图挂载与快照。 |
@@ -202,7 +239,7 @@ ctx.extensions.register(
 
 ### 事件主题
 
-`bandscope/contracts/services.py` 冻结的事件主题：`shell.theme_changed`；`workspace.source_changed`、`workspace.page_created`、`workspace.page_updated`、`workspace.page_deleted`、`workspace.view_opened`、`workspace.view_closed`、`workspace.focus_changed`；`canvas.volume_loaded`、`canvas.volume_transition`、`canvas.volume_migration`；`data.source_loaded`、`data.source_unloaded`；`kernel.plugin_deactivated`、`kernel.plugin_reloaded`、`kernel.plugin_activated`。插件用 `ctx.subscribe(topic, handler)` 监听、`ctx.publish(topic, payload)` 发布自有主题。
+`bandscope/contracts/services.py` 中的事件包括 `shell.theme_changed`、`shell.language_changed`、`workspace.source_changed`、`workspace.page_created`、`workspace.page_updated`、`workspace.page_deleted`、`workspace.view_opened`、`workspace.view_closed`、`workspace.focus_changed`、`canvas.volume_loaded`、`canvas.volume_transition`、`canvas.volume_migration`、`data.source_loaded`、`data.source_unloaded`、`kernel.plugin_deactivated`、`kernel.plugin_reloaded`、`kernel.plugin_activated`。插件用 `ctx.subscribe(topic, handler)` 监听，用 `ctx.publish(topic, payload)` 发布自有主题。
 
 ### 主要数据与结果契约
 
@@ -212,6 +249,52 @@ ctx.extensions.register(
 - 持久化与导出：`bandscope.contracts.persistence` 的 `RECIPE_SCHEMA_VERSION = 8`、`PageStateEnvelope`、`RecipeSchema8`、`MissingPluginPlaceholder`、`ExporterProvider`、`ExportPayload`、`ExportReceipt`。未注册的 `page_kind` 由 `builtin.persistence` 接管为只读占位页，原始 `payload` / `display_state` / `provenance` 逐字节保留并无损写回，对该页导出返回 `plugin_provider_missing`。
 - Agent：`bandscope.contracts.agent` 的 `AuthorizationClass`、`AuthorizationLevel`、`AUTHORIZATION_MATRIX`、`AgentToolContribution`、`SelfTestReport`、`TestHarnessDriver`。
 - 错误码：所有回执与异常使用 `bandscope.contracts.errors.ErrorCode`（如 `legacy_api_unsupported`、`manifest_invalid`、`reserved_plugin_id`、`signature_invalid`、`stale_instance`、`invalid_params`、`unsupported_format`、`plugin_provider_missing`、`selftest_failed`、`ok`）。
+
+## 普通插件的八类能力
+
+下表的版本指需要依赖所列行为时建议声明的最低宿主版本。旧的托管扩展点自 2.0.6 提供，点本身沿用 1.0。依赖本轮完整流程、范围限制或数据校验的消费方也应要求 2.3.0。未验证的旧环境请按功能探测，不依据版本号假定提供者已启用。以下入口均通过 `ctx` 调用。AI 列还须满足前述连接、来源和用户授权。
+
+| 责任方和最低版本 | 输入、公开入口与返回 | 副作用和 AI 条件 | 正例与拒绝对照 |
+|---|---|---|---|
+| 数据与读取器 · data，2.3.0 | `core.data.probe_file`、`list_datasets`、`load_datasets`，按路径、读取器、数据集和参数返回逐组结果。用 `source_provenance` 取来源 | 加载登记成功组。读取器不自动成为 AI 工具 | [多组读取](../../tests/integration/test_data_export_reader.py)涵盖部分失败、选择和取消。[配方](../../tests/integration/test_stage4a_extensibility.py)对照同文件不同增益 |
+| 工作区与选区 · workspace、crop_selection，2.3.0 | `core.workspace.get_page` 和 `describe_page_semantics` 按页 ID 查目标。由 `builtin.crop_selection.service.get_selection_snapshot` 取选区修订 | 改参传 `expected_params_revision`，改框传 `expected_revision`。助手只用获准的动作 | [显式目标](../../tests/integration/test_a_targets_public.py)对照失效父页、后台框、旧修订和一次提交事件 |
+| 计算与预处理 · data、denoise，2.3.0 | `core.compute.active_backend` 查询后端。`submit_task` 返回任务句柄，使用 `progress`、`cancel`、`result`。原源快照可 `blocks(axis, size, overlap)` | 使用自身插件 ID 登记任务。任务本身不获得写页权限，继承发起者限制 | [预算和资源](../../tests/builtin/test_data_compute_lifecycle.py)、[任务参与者](../../tests/integration/test_compute_participants.py)对照取消、热换和过期结果 |
+| 科研扩展 · 对应业务提供者，2.0.6，完整流程 2.3.0 | `ctx.extensions.register/list/resolve` 接读取器、同形去噪、色带、路径采样、能谱与定标。通过有效句柄调用 | 计算或产生候选。助手需同时获准使用通用动作和选中的贡献 | [色带、去噪](../../tests/integration/test_stage4b_extensibility.py)、[能谱、路径、定标](../../tests/integration/test_stage4c_extensibility.py)检查参数和失效 |
+| 页面与交互 · canvas，2.3.0 | `ext.page_types`、`ext.canvas_tools`、`core.canvas.viewport_snapshot`、坐标换算、射线、覆盖层和时间绑定 | 仅改变所属视图。控件转发同样按动作限权 | [倍率与通知](../../tests/builtin/test_canvas_curve_zoom_runtime.py)检查只读、复位、切焦和卸载。[三维几何](../../tests/builtin/test_canvas_3d_geometry.py)核对口径和掩膜 |
+| 结果与复现 · workspace、data、spectral_analysis、export、persistence，2.3.0 | `core.workspace.create_page` 建曲线、曲线组或图页。用 `core.data.register_derived_volume` 将派生体登记为独立数据源。`core.export.describe_formats/pre_export_summary/export_page` 写出。`core.persistence.save_recipe/load_recipe` 恢复 | 建页、登记源、写文件和重开均需对应授权。导出要检查目标文件 | [结果与双源](../../tests/integration/test_c_results_curves.py)、[页面导出](../../tests/integration/test_stage4d_export_persistence_updates_agent.py)覆盖网格和单位不符、缺测与错源 |
+| 协作与生命周期 · kernel，2.0.6，参与任务校验 2.3.0 | `define_point` 定义有命名空间的点，用 `list(..., available_only=False)` 读取不可用原因。版本相容时解析句柄 | 注册随实例撤销。协作不会增加 AI 调用范围 | [双包](../../tests/integration/test_a_composition.py)核对两方互相消费，任一方停用后独立入口仍可用 |
+| 动作与 AI · shell、agent、kernel，2.3.0 | `core.shell.register_command/execute_command` 与 `agent.tools` 共用业务回执 | 读写按具体操作判定。默认手动，受限动作不可用别名重放 | [旧包](../../tests/integration/test_action_access_migration.py)、[四入口](../../tests/integration/test_action_access_cross_entry.py)对照未授权、撤销、嵌套与缓存 |
+
+### 快照和目标
+
+读整源原始强度时，用 `capture_view_data(page_id=pid, scope="source_raw", include_source_transforms=False)`。只需要当前页面的数值或显示结果时，分别用 `page_raw` 或 `displayed_current`。派生页没有可解析的载荷会明确失败。整源请求不能借用其他页面的来源。原图与结果页同形也要分别核对数值、坐标、单位和元数据。重开配方后使用重映射的父页 ID。
+
+`array_axis_order` 按数组维列出坐标轴下标。二维图的轴为横、纵，图像通常按行、列存储，对应 `(1, 0)`。源切片可为 `(0, 1)`，不能从方阵的形状推断。有效掩膜以 True 表示可用点，与数值同序。三维射线采样当前只支持 `displayed_current`，原始口径不可用时拒绝。后台写入前按原来源、页面参数修订、选区修订和贡献句柄逐项复查。只切换焦点不会把结果转交给其他页面。
+
+### 能谱分析与重算
+
+在 `ext.spectral_analyses` 登记一次。输入为 [SpectralAnalysisRequest](../../bandscope/contracts/data.py)，按属性读 `snapshot`、`selection`、`params`。在贡献 metadata 里声明 `required_data_kinds`、`required_axes`、`required_units`、`requires_selection`、`schema` 和 `result_kind`。参数采用 `ParameterSchema`。曲线返回一维 `x/y` 和标签、单位。二维结果以 `x/y` 为坐标，`data` 按横、纵排列，另附 `value_label/value_unit`。详见[完整作者和消费方示例](../../tests/integration/test_c_spectral_public.py)。
+
+普通插件用 `ctx.get_service("core.shell").execute_command(...)`。下列后缀的命令前缀是 `builtin.spectral_analysis:`，绑定的工具前缀是 `builtin.spectral_analysis.`。画布右键菜单也由同一个提供者执行。
+
+1. 用 `discover_external_analyses(page_id=pid)` 读可见算法、版本、参数、当前适用条件和不可用原因。
+2. 用 `run_external_analysis(analysis_id=aid, page_id=pid, params=values)` 提交，可指定 `open_view` 和 `activate`。检查外层 `ok` 和内层 `result`。受理后保存 `task_id`。
+3. 从同一发起会话用 `get_analysis_task(task_id=tid)` 查询，或用 `cancel_analysis_task` 取消。只有 `succeeded` 且能读回对应的结果页才表明成功。`failed`、`cancelled` 和不可访问须分别处理。任务历史只保存最近 128 项轻量回执。
+4. 调用 `recompute_external_analysis(result_page_id=rid, params_override=values, mode="original")` 重现原选区和处理条件。原输入、版本或坐标不可用时拒绝。`mode="current"` 采用当前条件并更新来源记录。两种方式均执行与首次相同的参数及输出校验。
+
+独立使用计算服务时，`params["__involved_plugins__"]=(handle,)` 可绑定同一个实例句柄。无源页面须在 `inputs["snapshot"]` 传无来源且代次为 0 的匹配快照，并在 `params["__sourceless_page_id__"]` 指定其页面。释放调用方的句柄后，大数组可回收。曲线缺测可用 NaN 或 JSON null 保留空位。曲线组用 `x_match_policy="per_curve"` 保存各自横轴，通过 `builtin.spectral_analysis.curve_pages` 服务的 `read_curve_axes` 读回。不同网格不共用一列横坐标。
+
+### 定标预览与确认
+
+在 `ext.calibration_solvers` 登记求解器。收到的映射包含来源、页面、数据代次、只读轴、单位和参数。返回 `axes` 中的 X、Y、E 候选，可附 `units` 和 `evidence`。下列命令与工具均以 `builtin.calibration:` 开头。
+
+- `list_calibration_solvers` 返回可见求解器。`preview_calibration` 用 `solver_id`、目标和 `params` 创建候选，返回 `candidate_id`、影响页面及轴变化。只预览不写入。助手除列表外须显式传入 `source_id` 或 `page_id`。
+- 同一发起方可用 `cancel_calibration` 放弃，或用 `request_calibration_commit` 请求宿主向用户确认。两者均传候选编号。调用方不能传入 `confirmed` 或代替用户批准。遇到 `pending_confirmation` 仍未提交。请核对 `committed` 和实际坐标。
+- 每个实例最多保留 32 个未决候选。助手按会话、MCP 按连接区分发起方，本地手动调用共享 `manual` 身份。取消、过期、重复、换实例、换发起方或撤权均不能写入。批准后数据服务仅在原源提交一次，选区也仅重映射一次。[定标委托测试](../../tests/integration/test_calibration_delegation.py)覆盖单轴、全轴和切焦。
+
+### 自绘页接入倍率工具
+
+控制器可按需实现 [四个可选协议](../../bandscope/contracts/canvas.py)。`curve_zoom_snapshot` 回报可用性、请求倍率、有效倍率和当前范围。`set_curve_zoom_ratio(x, y)` 后由宿主回读。`reset_curve_zoom` 恢复基线，设定值可以保留。`set_curve_zoom_listener` 接收首帧、清空与变化通知，用 None 解绑。缺少写入或复位时对应按钮禁用。各视图独立，控制器仍能处理自己的滚轮。普通插件没有因此获得控制其他页面倍率的服务方法。
 
 ## 按能力开发（4 个官方插件示例）
 
@@ -259,7 +342,7 @@ class FlatBandOpacityPlugin(BandScopePlugin):
 `plugins/integral_demo/entry.py` 演示最小分析链路：
 
 - 经 `ui.slot` 贡献 `sidebar.right.cards` 卡片，`when=VisibilityPredicate(view_kinds=("2d",))`。
-- 优先调用 `core.canvas.capture_view_snapshot(view_id)` 取得当前显示快照；未渲染时回退 `core.data.capture_view_data(view_id=..., page_id=..., scope="displayed_current")`。二维快照 `kind is DataKind.MAP_2D`，数组形状 `(ny, nx)`、`axes=(x_axis, y_axis)`。
+- 优先调用 `core.canvas.capture_view_snapshot(view_id)` 取得当前显示快照。未渲染时回退 `core.data.capture_view_data(view_id=..., page_id=..., scope="displayed_current")`。二维快照 `kind is DataKind.MAP_2D`，`axes=(x_axis, y_axis)`。按 `metadata["array_axis_order"]` 将数组和掩膜的维度映射到轴。`(1, 0)` 对应 `(ny, nx)`，`(0, 1)` 对应 `(nx, ny)`。旧快照沿用示例中的源切片和 `image_order` 判断。
 - 在 `core.compute.submit_task` 提交后台积分，传入取消令牌与进度回调；任务完成时核对来源 `data_generation` 未过期，丢弃过期/取消的迟到结果。
 - 通过 `core.workspace.create_page("builtin:generic_curve", source_id=..., parent_page_id=..., params=..., open_view=False, activate=False)` 登记一维曲线结果页，绝不抢焦点；参数包含来源、积分轴与数值元数据。
 - 注册 `integral_demo:analyze` / `integral_demo:cancel` 命令与同名 `agent.tools` 工具，订阅内核激活/重载事件补注册命令。
@@ -382,6 +465,7 @@ class MyPageProvider:
 - `editable=False` 或返回 `None` 时底栏整条隐藏（没有只读展示态），所以只带冻结快照、不能按时间重算的页不要声明可编辑绑定。
 - 写回通路唯一：宿主把 `write()` 返回的 params 交给 `core.workspace.update_page_params(page_id, params, recompute=...)`——拖动预览 `recompute=False`，松手提交 `recompute=True`；随后在 `compute_render_model` 里按新参数重算即可。
 - 冻结快照通用页（`builtin:generic_map2d` / `builtin:generic_curve` / `builtin:generic_curves`）只携带结果快照、没有重算通路，不显示时间轴；需要时间轴控制的结果页请自建页型。官方插件 `edc_waterfall` 目前未实现该协议，瀑布页因此没有时间轴。
+- 接受助手实测曲线组的页型可在提供者上声明 `accepts_measured_series = True`。助手的 `list_page_types` 会列出此能力。创建页时宿主先核验同一来源页上的测量编号、会话、修订和数据代次，再把 `params.curves.series` 中的引用展开为曲线坐标和值，并记录 `measured_series` 来源。提供者仍需在 `create_initial_params` 校验曲线快照。未声明此能力的页型不能接收测量引用，原有手填坐标的使用方式不变。
 
 #### 切片和二阶导的独立重算
 
@@ -403,6 +487,10 @@ class MyPageProvider:
 
 ### 5. 导出器、画布工具与 Agent 工具
 
+数组参数按维声明 `items`。有缺测的数值样本可声明为 `{"type":["number","null"]}`。只声明 `number` 时，传入 `null` 会被拒绝。未指定元素类型的数组仍须满足宿主对 JSON 深度、长度和有限值的约束。
+
+后台生成页面时可选择 `open_view=False, activate=False`。请根据回执的 `page_registered`、`view_opened` 判断是哪一步完成。资源不足时已登记页面可以直接按 `page_id` 重开。若希望复制前先核对显示资源，使用 `duplicate_page(..., fail_on_view_limit=True)`。
+
 - **导出器**（`ext.exporters`）：实现 `ExporterProvider` 的 `exporter_id`、`display_name`、`supported_formats` 与 `export(page, format_id, data, target_path, *, overwrite=False) -> ExportReceipt`。目标由 `ExportPayload` 描述；不支持格式返回 `unsupported_format`，不得静默降级。
 - **画布工具**（`ext.canvas_tools`）：贡献 `CanvasToolProvider(tool_id, title, tool, anchor_id)`；`CanvasTool` 实现 `on_activate(view_id)`、`on_deactivate(view_id, reason="preempted")`（`reason` 取值含 `preempted`、`esc`、`view_closed`、`page_switched`、`plugin_unloaded`、`rotation_preview`）、`on_pointer_event(event) -> EventAction`；工具只读输入并通过叠加层/页面参数表达交互，不直接改原始强度。
 - **Agent 工具**（`agent.tools`）：贡献 `AgentToolContribution(tool_id, title, description_plain, handler 或 command_id, parameters_schema, unit_constraints, applicable_page_kinds, op_class, examples)`；`handler` 与 `command_id` 必须且只能提供一个，`tool_id` 建议使用 `<plugin_id>:<action>`（官方示例：`flat_band_opacity:set_state`、`integral_demo:analyze`、`edc_waterfall:create`、`voxel_swarm_intro:set_params`）。工具目录、离线契约参考与 MCP 列表都由实时注册表动态生成。
@@ -421,6 +509,8 @@ class MyPageProvider:
 
 可信源码（手写或 Agent 制作）与随附插件走同一套 2.0 清单、协议与自测规则。源码在 BandScope 进程内执行，拥有当前用户权限；首次加载与重载都按 `bandscope.kernel.policy` 的统一三档授权裁决。
 
+新工程在插件卡上显示正在试用的版本以及待验证的修改。设置中的「从文件夹导入」先复制到管理器的制作目录。选中作品，点击「交给助手」并确认，宿主核对所选副本的内容摘要后再复制。相同 ID 和相同内容可直接复用，同 ID 不同内容会拒绝覆盖。
+
 ### 工程与修订
 
 - `bandscope.kernel.projects.ProjectStore` 管理可编辑插件工程：默认根由 `default_project_root()` 给出（`%LOCALAPPDATA%\BandScope\plugin-projects`，可用环境变量 `BANDSCOPE_PROJECT_ROOT` 覆盖）；运行中的内核 `PluginManager` 把工程放在 `<data_root>/projects`，`builtin.agent` 制作模式放在其插件数据目录 `projects/` 下。
@@ -438,7 +528,7 @@ class MyPageProvider:
 
 清单可选声明 `selftest.numeric`（`tests/selftest.json`）与 `selftest.interaction`（`tests/ui_selftest.py`）；这两条路径是打包白名单中 `tests/` 下唯一允许的文件。`bandscope.kernel.selftest_runner.run_selftest(project_dir, ...)` 统一执行：
 
-1. **静态检查**：`projects.check_project_directory`，失败不运行后续测试。
+1. **静态检查**由 `projects.check_project_directory` 完成，失败不运行后续测试。交付包应把数值实现置于插件根目录，并在 `tests/selftest.json` 中明确指定 `"entry": "numeric_selftest.py"`。源码自测的旧默认路径 `tests/selftest.py` 不在包内允许列表，入口缺失时无法打包。
 2. **数值自测**：解析 `tests/selftest.json`（schema 1：`entry` 默认 `tests/selftest.py`、`function` 默认 `run`、`timeout` 1–30 秒默认 20、`tests` 含 1–16 个互异名称用例；每个用例含 `name`、`inputs`、`params`、`expected` 与可选 `rtol`/`atol`，默认 `1e-6`/`1e-9`）。子进程只加载工程临时副本，`run(inputs, params)` 返回与 `expected` 同名键的 float64 数值数组：字段集合与形状必须一致、拒绝无穷、与期望 `allclose(..., equal_nan=True)`。
 3. **离屏交互自测**：`tests/ui_selftest.py` 提供 `run(driver)`，`driver` 实现 `bandscope.contracts.agent.TestHarnessDriver`：`load_synthetic_data("2d" | "3d" | "4d_scan")`、`find_slot_widgets(slot_id, anchor_id=?)`、`click_widget(name_or_text)`、`set_control_value(object_name, value)`、`dispatch_2d_pointer(...)`、`dispatch_3d_pointer(...)`、`workspace()`、`overlays(view_id)`、`trigger_hot_reload()`、`unload_plugin()`。
 
@@ -491,12 +581,12 @@ python scripts/release/build_plugin.py voxel_swarm_intro --output-dir release
 
 内核 `bandscope.kernel.plugin_manager.PluginManager` 的安装事务顺序：用户界面确认（`INSTALL` 在任何档位都强制界面点击）→ 读取签名来源（有签名但无效/未知密钥返回 `signature_invalid`；无签名按 `local_unsigned`）→ `packaging.verify_archive` 重开验包（旧包返回 `legacy_api_unsupported`，清单/路径/依赖问题返回 `manifest_invalid`）→ 重复 ID 与依赖检查（`file_exists` / `missing_dependency`）→ 原子解包到 `staging/` → 以不可变内容目录 `installed/<plugin_id>/<version>/<digest>/` 落盘并原子替换登记表 → 按策略激活（激活失败返回 `activation_failed` 并保留已安装记录、回写停用状态）。`set_enabled` 与 `uninstall` 立即生效；卸载会停止实例、删除安装内容、登记记录、插件数据目录 `data_root/plugin-data/<plugin_id>/` 与设置文件 `data_root/settings/<plugin_id>.json`。
 
-磁盘布局（默认 `data_root` 为 `%LOCALAPPDATA%\BandScope`）：
+**磁盘布局**　以下路径相对于当前 `data_root`。安装版首次新装默认为可执行文件旁的 `UserData`，可以在[存储管理](../user-guide.md#存储管理)更改。源码默认沿用 `%LOCALAPPDATA%\BandScope`，显式传入的 `--data-root` 优先。
 
 - `plugins/registry.json`：登记表 `version: 1`，顶层含 `version`、`revision` 与 `plugins` 映射（每项含 `plugin_id`、`version`、`digest`、`path`、`enabled`、`origin`、`key_id`、`package_sha256`、`source`、`installed_at`、`previous_good`）；读改写经根锁 `plugins/lock` 串行化，写入使用同目录临时文件加原子替换；登记表损坏或 schema 未知时保留原文件并报告诊断，绝不以空表覆盖。
 - `plugins/installed/<plugin_id>/<version>/<digest>/`：不可变安装内容；内容摘要由相对路径、长度与字节按路径排序计算并跳过字节码缓存。
 - `plugins/staging/`：安装/升级暂存目录。
-- `plugins/plugins-index.json`、`.sig`、`.meta`：官方目录缓存（`catalog_cache_dir()`，受 `BANDSCOPE_EXTENSION_ROOT` 隔离影响）。
+- `plugins/plugins-index.json`、`.sig`、`.meta` 保存已验签的官方目录及其校验信息，随已安装插件迁移。应用内自动下载的插件包及签名暂存在单独缓存目录的 `downloads/`，安装成功后按任务核对并清理。用户自行选择的本地包保留原位。
 - `settings/<plugin_id>.json`：插件设置；`plugin-data/<plugin_id>/`：插件 `data_dir`；`trials/`：窗口内试用副本；`projects/`：内核插件管理的制作工程根；`kernel/`：`boot_sentinel.json`、`quarantine.json` 与核心提供者覆盖配置 `config.json`。
 
 启动时内核按 `bandscope/builtin/product_manifest.json` 发现随附插件，再从 `data_root/plugins` 与显式 `--plugin-dir` 发现外部插件；按依赖 DAG 拓扑激活，每个插件实例经封口上下文注册服务/扩展点/订阅，失败或异常按 LIFO 释放并记录恢复通知，核心提供者异常由 `bandscope.kernel.recovery` 的启动哨兵、隔离表与默认回退处理。

@@ -133,6 +133,7 @@ class TrialManager:
     def _cleanup_copy(self, path: Optional[Path]) -> None:
         if path is None:
             return
+        self.kernel.action_access._forget_trial(path)
         try:
             shutil.rmtree(path, ignore_errors=True)
         except OSError:
@@ -141,11 +142,16 @@ class TrialManager:
     def _status_for(self, record: Optional[_TrialRecord], plugin_id: str) -> TrialStatus:
         if record is None:
             return TrialStatus(plugin_id=plugin_id, active=False, failure=self._last_errors.get(plugin_id, ""))
+        running = self.kernel.active_instance(record.plugin_id)
+        active = bool(
+            record.active and running is not None and running.is_trial
+            and running.directory == record.working_copy and running.version == record.version
+        )
         return TrialStatus(
             plugin_id=record.plugin_id,
-            active=record.active and self.kernel.active_instance(record.plugin_id) is not None,
-            version=record.version,
-            content_sha256=record.content_sha256,
+            active=active,
+            version=running.version if active else "",
+            content_sha256=record.content_sha256 if active else "",
             project_dir=record.project_dir,
             working_copy=record.working_copy,
             failure=record.last_error or self._last_errors.get(plugin_id, ""),
@@ -166,13 +172,18 @@ class TrialManager:
         pid_hint = str(plugin_id or source_dir.name)
         problem = self._static_check(source_dir)
         if problem is not None:
-            problem = TrialResult(problem.ok, problem.code, problem.message, pid_hint)
             self._last_errors[pid_hint] = problem.message
-            return problem
+            return TrialResult(False, problem.code, problem.message, pid_hint,
+                               status=self.status(pid_hint), reloaded=reloaded)
         check = projects_module.check_project_directory(source_dir, app_version=self.app_version)
-        assert check.manifest is not None
+        if not check.ok or check.manifest is None:
+            return TrialResult(False, "content_changed", "检查期间工程已改变。", pid_hint,
+                               status=self.status(pid_hint), reloaded=reloaded)
         manifest = check.manifest
         pid = str(plugin_id or manifest.id)
+        if manifest.id != pid:
+            return TrialResult(False, "conflict", "确认的插件与工程清单不符。", pid,
+                               status=self.status(pid), reloaded=reloaded)
         digest = check.digest
         if confirmed_content_sha256 is not None and str(confirmed_content_sha256) != digest:
             message = "工程内容在确认之后发生变化，试用加载已取消，旧实例保持运行。"
@@ -205,34 +216,30 @@ class TrialManager:
             # 试用替换当前窗口已运行的安装版实例：记住来源用于结束试用时恢复。
             installed_source = self.kernel._sources.get(pid)
 
-        state_snapshot: Optional[Dict[str, Any]] = None
         if existing is not None:
-            state_snapshot, _warn = self.kernel._capture_plugin_state(existing)
-            reload_receipt = self.kernel.reload_plugin(pid, manifest=manifest, directory=copy_dir)
+            # reload_plugin 负责迁移状态，失败时已重建本次被替换的实例。
+            # previous_copy 仅用于用户主动撤回上一轮成功的修改。
+            reload_receipt = self.kernel.reload_plugin(pid, manifest=manifest, directory=copy_dir, is_trial=True)
             if not reload_receipt.ok:
                 self._cleanup_copy(copy_dir)
                 message = reload_receipt.message
                 self._last_errors[pid] = message
                 if record is not None:
                     record.last_error = message
+                status = self._status_for(record, pid)
                 return TrialResult(
                     ok=False,
                     code=reload_receipt.code,
                     message=message,
                     plugin_id=pid,
-                    status=self._status_for(record, pid),
+                    status=status,
                     reloaded=reloaded,
+                    restored_previous=bool(status.active and reload_receipt.rolled_back
+                                           and reload_receipt.new_instance_token != existing.instance_token),
                 )
-            new_instance = self.kernel.active_instance(pid)
-            # reload_plugin 沿用旧 is_trial；试用实例必须标记为 trial。
-            if new_instance is not None:
-                new_instance.is_trial = True
-                new_instance.origin = PluginOrigin.TRIAL
-            if state_snapshot is not None and new_instance is not None:
-                self.kernel._apply_restored_state(new_instance, state_snapshot)
         else:
             try:
-                new_instance = self.kernel.activate_manifest(
+                self.kernel.activate_manifest(
                     manifest, copy_dir, origin=PluginOrigin.TRIAL, is_trial=True
                 )
             except Exception as exc:  # noqa: BLE001
@@ -274,8 +281,6 @@ class TrialManager:
         )
         if record is not None:
             new_record.installed_source = record.installed_source
-            if previous_copy is None and record.working_copy != copy_dir:
-                pass
         self._records[pid] = new_record
         self._last_errors.pop(pid, None)
         # 试用实例登记到目录，便于核心回退与状态查询。
@@ -324,11 +329,14 @@ class TrialManager:
         except projects_module.ProjectError as exc:
             self._cleanup_copy(copy_dir)
             return TrialResult(False, exc.code, exc.message, plugin_id)
+        if restore_sha != record.previous_sha256:
+            self._cleanup_copy(copy_dir)
+            return TrialResult(False, "content_changed", "上一份试用副本已改变，未恢复。", plugin_id,
+                               status=self.status(plugin_id))
+        self.kernel.action_access._prepare_restore(plugin_id, restore_source, copy_dir, restore_manifest)
         existing = self.kernel.active_instance(plugin_id)
-        state_snapshot = None
         if existing is not None:
-            state_snapshot, _warn = self.kernel._capture_plugin_state(existing)
-            receipt = self.kernel.reload_plugin(plugin_id, manifest=restore_manifest, directory=copy_dir)
+            receipt = self.kernel.reload_plugin(plugin_id, manifest=restore_manifest, directory=copy_dir, is_trial=True)
             if not receipt.ok:
                 self._cleanup_copy(copy_dir)
                 record.last_error = receipt.message
@@ -339,15 +347,9 @@ class TrialManager:
                     plugin_id,
                     status=self._status_for(record, plugin_id),
                 )
-            new_instance = self.kernel.active_instance(plugin_id)
-            if new_instance is not None:
-                new_instance.is_trial = True
-                new_instance.origin = PluginOrigin.TRIAL
-            if state_snapshot is not None and new_instance is not None:
-                self.kernel._apply_restored_state(new_instance, state_snapshot)
         else:
             try:
-                new_instance = self.kernel.activate_manifest(
+                self.kernel.activate_manifest(
                     restore_manifest, copy_dir, origin=PluginOrigin.TRIAL, is_trial=True
                 )
             except Exception as exc:  # noqa: BLE001
@@ -362,6 +364,8 @@ class TrialManager:
                 )
         old_copy = record.working_copy
         self._cleanup_copy(old_copy)
+        self._cleanup_copy(restore_source)
+        self._last_errors.pop(plugin_id, None)
         record.previous_copy = None
         record.previous_manifest = None
         record.previous_sha256 = ""

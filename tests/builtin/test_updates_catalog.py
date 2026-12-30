@@ -45,6 +45,27 @@ class CatalogParseTests(unittest.TestCase):
     def setUp(self):
         self.key, self.keys = make_keys()
 
+    def test_localized_catalog_metadata_prefers_language_then_english_then_original(self):
+        record = make_entry(name="演示插件")
+        record["notes"] = "原始说明"
+        legacy = parse_catalog(make_catalog_payload([record])).entries[0]
+        self.assertEqual(legacy.localized_name("de"), legacy.name)
+        self.assertEqual(legacy.localized_notes("de"), legacy.notes)
+        record["localized"] = {
+            "de": {"name": "Beispiel", "notes": " "},
+            "en": {"name": "Demo", "notes": "Usage"},
+            "zh": {"name": "演示插件", "notes": "说明"},
+        }
+        entry = parse_catalog(make_catalog_payload([record])).entries[0]
+        self.assertEqual(entry.localized_name("de"), "Beispiel")
+        self.assertEqual(entry.localized_notes("de"), "Usage")
+        self.assertEqual(entry.localized_notes("zh"), "说明")
+        self.assertEqual(entry.localized_name("it"), "Demo")
+        self.assertEqual((entry.name, entry.notes), ("演示插件", "原始说明"))
+        record["localized"] = {"de": None, "en": {"name": 123}}
+        invalid = parse_catalog(make_catalog_payload([record])).entries[0]
+        self.assertEqual(invalid.localized_name("de"), legacy.name)
+
     def test_parses_well_formed_2_0_catalog(self):
         payload = make_catalog_payload(
             [
@@ -320,6 +341,26 @@ class CatalogCacheTests(unittest.TestCase):
         self.assertEqual(loaded.revision, 3)
         self.assertEqual(cached_verified_at(self.directory), "2026-12-16T01:02:03+00:00")
 
+    def test_hardlink_in_any_catalog_file_blocks_read_overwrite_and_source_change(self):
+        from bandscope.builtin.updates.service import UpdateService
+        from bandscope.builtin.updates.sources import SOURCE_MATELAB
+
+        self._store(5)
+        service = UpdateService(cache_dir=self.directory, trusted_keys=self.keys)
+        files = catalog.checked_cache_files(self.directory)
+        before = [path.read_bytes() for path in files]
+        for path in files:
+            with self.subTest(path=path.name):
+                alias = self.directory / "unexpected"
+                alias.hardlink_to(path)
+                self.assertIsNone(read_cached_catalog(self.directory, trusted_keys=self.keys))
+                self.assertEqual(cached_verified_at(self.directory), "")
+                with self.assertRaises(OSError):
+                    self._store(6)
+                self.assertFalse(service.set_source_receipt(SOURCE_MATELAB).ok)
+                self.assertEqual([item.read_bytes() for item in files], before)
+                alias.unlink()
+
     def test_lower_revision_does_not_replace_the_cache(self):
         self.assertTrue(self._store(5)[0])
         stored_lower, _ = self._store(4)
@@ -398,6 +439,29 @@ class CatalogDownloadTests(unittest.TestCase):
         self.assertEqual(fetched.signature, self.signature)
         self.assertTrue(fetched.verified_at)
         self.assertEqual(len(opener.calls), 2)
+
+    def test_catalog_is_persisted_in_data_but_staging_is_released_on_all_paths(self):
+        from types import SimpleNamespace
+        from bandscope.builtin.updates.service import UpdateService
+        from bandscope.kernel.storage_paths import StoragePaths
+
+        root = Path(self.tmp.name)
+        storage = StoragePaths(root / "data", root / "cache")
+        opener = FakeOpener({
+            GITHUB_ASSET_BASE + "plugins-index.json": self.payload,
+            GITHUB_ASSET_BASE + "plugins-index.json.sig": self.signature,
+        })
+        release = make_release_for_catalog(self.payload, self.signature)
+        service = UpdateService(SimpleNamespace(get_service=lambda *a, **kw: storage),
+                                github_client=FakeReleaseClient(release), trusted_keys=self.keys, opener=opener)
+        self.assertTrue(service.fetch_official_catalog()["ok"])
+        self.assertEqual(list((storage.cache / "tmp").iterdir()), [])
+        target = storage.data / "plugins" / "plugins-index.json"
+        self.assertEqual(target.read_bytes(), self.payload)
+        opener.mapping[GITHUB_ASSET_BASE + "plugins-index.json.sig"] = b"bad"
+        self.assertEqual(service.fetch_official_catalog()["origin"], "cache")
+        self.assertEqual(list((storage.cache / "tmp").iterdir()), [])
+        self.assertEqual(target.read_bytes(), self.payload)
 
     def test_tampered_catalog_signature_is_refused(self):
         index_url = GITHUB_ASSET_BASE + "plugins-index.json"

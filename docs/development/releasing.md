@@ -18,7 +18,7 @@
 
 ### 所有版本的本机检查
 
-Windows 上用项目解释器 `.\.venv\Scripts\python.exe`。运行前按 [AGENTS.md](../../AGENTS.md#测试临时目录) 隔离临时目录，完整日志写入 `.local/logs/`。将示例标签 `v2.0.0` 换成待发布标签。
+Windows 上用项目解释器 `.\.venv\Scripts\python.exe`。运行前在 `.local/outputs/` 下新建独立临时目录，将当前进程的 `TMPDIR`、`TEMP` 和 `TMP` 指向它并核对 `tempfile.gettempdir()`，结束后仅清理本次临时目录，完整日志写入 `.local/logs/`。将示例标签 `v2.0.0` 换成待发布标签。
 
 ```powershell
 $env:QT_QPA_PLATFORM = 'offscreen'
@@ -48,7 +48,11 @@ Get-ChildItem tests -Directory | Where-Object { $_.Name -ne '__pycache__' -and $
 
 新版预检在临时目录用测试密钥打包并验签全部四个官方插件，检查跨版本目录、MatElab 文件集、客户端模拟下载、插件双自测、生命周期与核心服务回退。预检不联网，不写正式产物。正式签名密钥核对见下文「插件签名密钥」第 4 步。`scripts/validation/verify_plugin_release_flow.py` 依赖已删除的 1.x 扩展模块，属于 1.x 历史遗留、已失效（未删除，清单见 [Wave 5 失效脚本清单](../handoffs/wave5-legacy-scripts.md)），不再作为发布前检查。
 
-版本引用点（改版本号时逐一核对）：`bandscope/app_metadata.py` 的 `APP_VERSION` 是主版本号，标签校验与构建脚本都以它为准；`bandscope/kernel/compat.py` 的 `KERNEL_APP_VERSION` 是插件清单与打包默认核对的主程序版本；`bandscope/builtin/product_manifest.json` 的 `target_app_version` 与 `contracts_version` 声明 2.0 目标版本与契约版本；`packaging/windows/BandScope.iss` 的默认 `AppVersion` 同步到当前版本；`README.md` 顶部“当前源码版本”与更新段落同步更新。`bandscope/contracts/__init__.py` 的 `CONTRACTS_VERSION`（当前 `2.0-rc1`）只在契约发版时变更。`.github/workflows/release.yml` 动态读取 `APP_VERSION` 校验标签并传给安装器，不写死版本。人工视觉验收见 [测试指南](testing.md)，不要将自动化通过等同于全部界面验收完成。
+版本引用点（改版本号时逐一核对）：`bandscope/app_metadata.py` 的 `APP_VERSION` 是主版本号，标签校验与构建脚本都以它为准；`bandscope/kernel/compat.py` 的 `KERNEL_APP_VERSION` 是插件清单与打包默认核对的主程序版本；`bandscope/builtin/product_manifest.json` 的 `target_app_version` 与 `contracts_version` 声明 2.0 目标版本与契约版本；`packaging/windows/BandScope.iss` 的默认 `AppVersion` 同步到当前版本。`bandscope/contracts/__init__.py` 的 `CONTRACTS_VERSION`（当前 `2.0-rc1`）只在契约发版时变更。`.github/workflows/release.yml` 动态读取 `APP_VERSION` 校验标签并传给安装器，不写死版本。人工视觉验收见 [测试指南](testing.md)，不要将自动化通过等同于全部界面验收完成。
+
+同步更新英文首页 `README.md` 的 `Source version **vX.Y.Z**` 和中文首页 `README.zh-CN.md` 的 `当前源码版本为 **vX.Y.Z**`。正式发版时去掉两个首页的开发中提示。首页的发布说明入口指向 [GitHub Releases](https://github.com/vergil-996/ARPES_3dMAP/releases)，不逐版列出变更。
+
+在[发布说明目录](../archive/releases/)按版本维护详细变更。开发中的草稿命名为 `vX.Y.Z.draft.md`。推送标签前核对内容，移除草稿标记并定稿为 `vX.Y.Z.md`。标签 CI 用标签名查找同名 Markdown 文件，通过 `gh release create --notes-file` 将正文加入 GitHub Release。
 
 **本机全绿不能替代 CI，标签 CI 仍会再跑一遍完整回归**：CI 按 `requirements.txt` 解析最新版依赖，本机可能落后（历史上 v1.23.0 的依赖版本断言、v1.24.0 的像素容差、v1.27.0 首次标签的 `test_stdio` 都是本机全绿而在标签上失败）；CI runner 没有可用 OpenGL，真实 VTK 渲染与迟到的 Qt 回调会以访问违例带走整个测试进程（v2.0.0 首发即如此，只能靠 `requires_opengl` 守卫与 `sip.isdeleted` 守卫）；本机高 DPI 也会让按屏幕像素取样的断言与 CI 的 100% 结果不同。本机全量回归的作用是把本机就能发现的问题挡在推标签之前，避免「推标签 → CI 失败 → 移标签重跑」的往返。测试作业失败时不会创建 Release，按下文「CI 与正式发布」移动标签重跑即可。
 
@@ -91,6 +95,15 @@ PyInstaller 产物在 `dist/`，安装器与插件包在 `release/`。图标来�
 
 **本地 `release/` 清理（2026-10-20 约定）**：发布结束后只保留历次上传状态/审计记录 `.matelab-publish-*.json`；安装包、`.sha256`、`.bsplugin`、`.sig`、`plugins-index.json`、`release-notes-*.txt` 等其余产物都可以删除。正式产物在 GitHub Release，CI 可重新下载，不要用 `release/` 充当长期归档；该目录本身也不提交。
 
+### 安装与存储验收
+
+以下为验收步骤。每种构型分别记录安装器来源、版本、安装目录、用户数据与缓存的实际位置及结果。使用独立测试账户和合成资料，不操作维护者日常数据。
+
+1. 打包前检查冻结目录。排除运行时生成的 `UserData`、`Cache` 和 `.bandscope-*` 工作文件。Inno Setup 只清理清单列明的程序文件和 `_internal`，禁止对安装根目录做递归清理。确认 CPU 和 NVIDIA 均通过静态审计及断网空目录启动。
+2. 在交互桌面首次安装到当前用户可写的非系统盘，核对安装路径可选。启动时不传 `--data-root`，确认默认用户数据和缓存目录都在程序旁。再覆盖升级、互换 CPU 与 NVIDIA 构型、卸载和重装。核对程序文件更新，用户设置、插件、会话、定标派生 NPZ 和缓存仍保留。记录账户下 `%LOCALAPPDATA%\BandScopeStorage\locations.json` 的选址结果。
+3. 用独立的旧版配置分别验收迁移、继续使用原位置和稍后处理。迁移时核对另一个实例在用、目标空间不足、外置盘断开与复制中断的提示和恢复操作。新位置正常启动后，先保留旧副本，核对仅旧版存在和已修改的文件可另存且不会被移除。再单独验证移除已核实副本。更改缓存目录时检查新任务写入新位置、原缓存保留供核对。
+4. 从应用内下载并启动安装器。成功安装后核对 `%LOCALAPPDATA%\BandScope\installation-receipts\<下载编号>.ini`，检查任务编号、版本、构型、来源路径、安装目录以及安装器和新程序摘要与运行实例一致。新程序正常启动并完成迁移验证后才回收匹配的自动下载包。取消安装、缺失回执、文件被替换或从外部手动安装时应保留没有充分依据的下载文件。
+
 ## 发布环境与代理切换
 
 GitHub 与 MatElab 的网络路径相反，发布流程必须按顺序等待维护者切换代理，不能假定一次配置能同时完成两步。
@@ -132,11 +145,12 @@ GitHub 与 MatElab 的网络路径相反，发布流程必须按顺序等待维�
 - 插件任务按顺序执行：用 `scripts/release/build_plugin.py`（→ `bandscope.kernel.packaging`）打包 4 个官方插件（`flat_band_opacity`、`edc_waterfall`、`integral_demo`、`voxel_swarm_intro`）→ 校验签名密钥与内置公钥匹配（`scripts/release/sign_plugin.py --check-only`，使用 `bandscope.kernel.trust`）→ 签名插件包 → 用 `scripts/release/build_plugin_catalog.py` 验签上一版目录并生成 `plugins-index.json`（→ `bandscope.builtin.updates.catalog`、`bandscope.kernel.packaging.inspect_package`、`bandscope.kernel.trust`）→ 签名目录 → 用 `publish_matelab.py --plugins-only --dry-run` 离线核对文件集、签名、大小与摘要。任一环节失败都不发布。构建脚本会打印本次针对的宿主版本与支持接口集合（`SUPPORTED_API_VERSIONS=("2.0",)`）；旧 1.x 包不再构建、不再进入目录。
 - 打包**必须可复现**：`.bsplugin` 的 zip 条目使用固定时间戳，摘要只由文件内容决定。历史版本沿用源文件 mtime，CI 的 checkout 又把它设成运行时刻，同一份源码每次发布会得到不同摘要，聚合上一版目录时会被「同 id/version 内容必须一致」判成内容被替换而失败——发生在标签推上去之后，只能再发一个补丁版本。插件源码没变时不要顺手改包内文件的编码或行尾，行尾差异同样会改变摘要。
 - **本机与线上的摘要口径**（v1.13.0 实测）：`.bsplugin` 的压缩字节取决于打包环境的 zlib/Python 版本。同一份源码，CI（Python 3.12，CRLF checkout）与本机（Python 3.14）打出的包**逐条目内容一致**（CRC、解压尺寸、行尾、条目顺序相同），但压缩后字节不同，sha256 因此不同。跨版本聚合依赖的是 CI 每次重建摘要稳定（例如 `flat_band_opacity 1.2.2` 在 v1.12.5 与 v1.13.0 两次 CI 打包中摘要相同，聚合通过）；本机重建的摘要**不能**与线上目录逐字比对，只能用来核对内容（条目 CRC/大小）与本地回归。
-- Windows 构建由 `packaging/pyinstaller/ARPES_3dMAP.spec`（CPU）与 `packaging/pyinstaller/ARPES_3dMAP_gpu.spec`（NVIDIA）收集 `bandscope.builtin` / `bandscope.contracts` / `bandscope.kernel` 子模块与随附插件数据文件，并验证基础包不含外部 `plugins/` 源码；`packaging/windows/BandScope.iss` 默认 `AppVersion` 为 2.2.2。
+- Windows 构建由 `packaging/pyinstaller/ARPES_3dMAP.spec`（CPU）与 `packaging/pyinstaller/ARPES_3dMAP_gpu.spec`（NVIDIA）收集 `bandscope.builtin` / `bandscope.contracts` / `bandscope.kernel` 子模块与随附插件数据文件，并验证基础包不含外部 `plugins/` 源码。`packaging/windows/BandScope.iss` 的默认 `AppVersion` 与源码版本保持同步。
 - Windows 安装器签名脚本位于 `scripts/release/sign_windows.ps1`；所需 Secrets 为 `WINDOWS_SIGNING_PFX_BASE64`、`WINDOWS_SIGNING_PFX_PASSWORD`，可选 `WINDOWS_SIGNING_ROOT_CERT_BASE64`（自签证书的公开根证书），时间戳变量为 `WINDOWS_TIMESTAMP_URL`。脚本在缺 `WINDOWS_SIGNING_PFX_BASE64` 时**直接失败**，不再静默产出未签名安装器；确需发布未签名版本时显式设置仓库变量 `WINDOWS_SIGNING_ALLOW_UNSIGNED=1`。自签证书链在本机不受信任时 `signtool verify /pa` 必然失败，脚本会先把公开根证书装进本机信任库再验签、验签后移除；同一份公开证书以 `BandScope-Code-Signing-Cert.cer` 作为 Release 资产发布，供用户导入「受信任的根证书颁发机构」后让 Windows 显示可信发布者。客户端 `bandscope/app_metadata.py` 的 `TRUSTED_SIGNER_CERT_SHA256` 目前仍为空：钉扎要求安装包签名状态为 `Valid`，自签证书在未导入根证书的机器上不满足该条件，贸然钉扎会让这些用户无法通过应用内更新；换成公共 CA 证书后再启用钉扎。
 - GitHub Release 包含两个安装器、4 个官方插件包及对应 `.sha256`、`.bsplugin.sig`，以及目录 `plugins-index.json` 与 `.sig`。发布动作仍由维护者推送标签触发，文档整理不创建或推送标签。
 - 标签 CI 必须下载上一版稳定 Release 的 `plugins-index.json` 和 `.sig`。保留 `--merge` 参数名，用已验签目录核对同一插件不能降级、同版不能换内容，默认修订号为上一版加一。缺文件、验签失败或修订号未递增均阻断发布。新目录只列本次四个包，每个 ID 一个版本，1.x 和旧版 2.x 资产仍在原 Release。这样两个源都能只用本次文件完成发布。不要绕过目录检查重试。
 - 两种构型在 Inno Setup 前分别执行 `scripts/validation/qa_wave6/qa6/frozen_static_check.py`，检查 15 个随附插件、清单、资源、外部插件泄漏及 CUDA 运行库。CI 对冻结程序临时阻断出站连接，在空目录执行 `--smoke --data-root`，超时或非零退出均失败。离屏首启不能证明真实显示器上的渲染效果或 CUDA 计算正确。
+- CPU 和 NVIDIA 构型均排除 CPython 可选的 `_wmi` 扩展，静态审计发现该扩展时失败。冻结程序可能在进入应用主函数之前就查询平台信息，Windows 管理服务无响应会阻塞启动。冻结包使用标准库内置的 Windows 本机查询回退。空目录首启时清除开发环境的 `PYTHONPATH` 和 `PYTHONHOME`，避免启动依赖开发环境。
 - **Wave 5 收口未执行项**：NVIDIA 构建、冻结包与断网首启、真实 `deepseek-flash` 模型联调、真实 Blender `.blend` 导出回读、真实 Illustrator `.ai` 转换由 R0 在 Merge Gate 5 验收，本文档不记为已通过。
 
 ## GitHub 发布后与 2.0 首发验收

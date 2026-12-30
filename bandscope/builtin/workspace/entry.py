@@ -3,7 +3,7 @@
 
 - 服务：``PluginContext.register_service("core.workspace", ...)``；
 - 结构区域：向 ``ext.shell_regions`` 贡献 ``region.left.pages``（页面树 + 数据源切换）
-  与 ``region.center.views``（6 格视图网格）；
+  与 ``region.center.views``（动态视图网格）；
 - 主题：订阅 ``shell.theme_changed``，把主题切换转发给自建区域控件。
 
 所有注册句柄由 ``PluginContext`` 追踪；插件停用时先调用 :meth:`WorkspaceService.dispose`

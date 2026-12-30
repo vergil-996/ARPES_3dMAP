@@ -1,6 +1,6 @@
 # 体素蜂群入场（voxel_swarm_intro）2.0
 
-BandScope 官方外部插件（`manifest_version: 2`、`api_version: "2.0"`、`requires_app: ">=2.0.0,<3.0.0"`）。
+BandScope 官方外部插件（`manifest_version: 2`、`api_version: "2.0"`、`requires_app: ">=2.3.0,<3.0.0"`）。
 
 ## 行为
 

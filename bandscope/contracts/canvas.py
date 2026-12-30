@@ -17,6 +17,7 @@ from enum import Enum
 from typing import (
     TYPE_CHECKING,
     Any,
+    Callable,
     Dict,
     FrozenSet,
     List,
@@ -381,6 +382,32 @@ class CanvasToolProvider(Protocol):
     tool: CanvasTool
     #: 工具在悬浮工具条上的锚点 ID（如 ``anchor:tool.crop``），由插件自行贡献 UI。
     anchor_id: Optional[str]
+
+
+class CurveZoomReader(Protocol):
+    """可选的宿主回读接口。requested/effective 为 (x,y)，window 为 (x0,x1,y0,y1)。"""
+
+    def curve_zoom_snapshot(self) -> Mapping[str, Any]:
+        """未就绪时 available=False。可附带 baseline、aspect_ratio。"""
+        ...
+
+
+class CurveZoomWriter(Protocol):
+    def set_curve_zoom_ratio(self, ratio_x: float, ratio_y: float) -> bool:
+        """接受请求后由宿主回读实际视窗。"""
+        ...
+
+
+class CurveZoomReset(Protocol):
+    def reset_curve_zoom(self) -> bool: ...
+
+
+class CurveZoomNotifier(Protocol):
+    def set_curve_zoom_listener(
+        self, listener: Optional[Callable[[Mapping[str, Any]], None]]
+    ) -> None:
+        """首帧、清空及变化后推送，传 None 解绑。"""
+        ...
 
 
 class PageViewController(Protocol):

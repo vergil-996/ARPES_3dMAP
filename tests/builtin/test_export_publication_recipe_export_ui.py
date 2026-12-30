@@ -9,6 +9,7 @@ from PyQt5.QtCore import QSettings
 from PyQt5.QtWidgets import QApplication, QMessageBox, QWidget
 
 from bandscope.builtin.export.publication_dialog import PublicationExportDialog
+from bandscope.core.i18n import publication_language, set_publication_language
 from bandscope.exporting.publication_models import OutputOptions, resolve_style
 from bandscope.exporting.recipe_export import publication_record
 from tests.support.publication import _make_2d_snapshot
@@ -44,7 +45,7 @@ class RecipeExportUiTests(unittest.TestCase):
     def test_restored_layout_is_page_local_and_does_not_write_global_preferences(self):
         snapshot = _make_2d_snapshot()
         style = resolve_style("2d", "2d_boxed")
-        options = OutputOptions(width_mm=183, height_mm=97, dpi=300, fmt="pdf", transparent=True)
+        options = OutputOptions(width_mm=183, height_mm=97, dpi=300, fmt="pdf", transparent=True, language="de")
         pub = publication_record(style, {"title_text": "Restored title"}, options)
         pub["style_params"]["tick_label_size"] = 12
         self.dialog.set_restored_publication({snapshot.source_page_id: pub})
@@ -55,6 +56,62 @@ class RecipeExportUiTests(unittest.TestCase):
         self.assertEqual(self.dialog._draft_overrides["title_text"], "Restored title")
         self.assertEqual(self.dialog._current_style().params["tick_label_size"], 12)
         self.assertEqual(self.window.settings.allKeys(), before)
+
+    def test_language_is_per_figure_preserves_manual_text_and_keys_the_preview(self):
+        self.addCleanup(set_publication_language, publication_language())
+        set_publication_language("de")
+        dialog = self.dialog
+        a, b = _make_2d_snapshot(), _make_2d_snapshot()
+        a.source_page_id, b.source_page_id = "a", "b"
+        a.payload.update(automatic_labels=("title", "ylabel"), ylabel="Energy (eV)")
+        a.restored_publication = publication_record(
+            resolve_style("2d", "2d_boxed"), {"xlabel_text": "", "panel_label": "原文"},
+            OutputOptions(language="zh"),
+        )
+        before = self.window.settings.allKeys()
+        with patch.object(dialog, "_regenerate_previews"):
+            dialog._adopt_snapshot(a)
+            self.assertEqual(dialog.combo_language.currentData(), "zh")
+            self.assertEqual(dialog.edit_axis_y.text(), "能量 (eV)")
+            self.assertEqual(dialog.edit_title.text(), "X-积分 (40~60)")
+            keys = [dialog._preview_key("2d_boxed", dpi) for dpi in (80, 150)]
+            dialog._big_ready = True
+            dialog.combo_language.setCurrentIndex(dialog.combo_language.findData("de"))
+            self.assertFalse(dialog._big_ready)
+            self.assertEqual(dialog.edit_axis_y.text(), "Energie (eV)")
+            self.assertEqual(dialog.edit_axis_x.text(), "")
+            self.assertEqual(dialog._draft_overrides, {"xlabel_text": "", "panel_label": "原文"})
+            for key, dpi in zip(keys, (80, 150)):
+                self.assertNotEqual(key, dialog._preview_key("2d_boxed", dpi))
+            dialog.combo_language.setCurrentIndex(dialog.combo_language.findData("en"))
+            self.assertEqual(dialog._collect_output_options().language, "en")
+            dialog.edit_title.setText("人工标注 A")
+            self.assertEqual(publication_language(), "de")
+            dialog._adopt_snapshot(b)
+            self.assertEqual(dialog.combo_language.currentData(), "de")
+            self.assertNotEqual(dialog.edit_title.text(), "人工标注 A")
+            dialog._adopt_snapshot(a)
+            self.assertEqual(dialog.combo_language.currentData(), "en")
+            self.assertEqual(dialog.edit_title.text(), "人工标注 A")
+            self.assertEqual(dialog.edit_axis_x.text(), "")
+            self.assertEqual(a.restored_publication["language"], "zh")
+            self.assertEqual(self.window.settings.allKeys(), before)
+
+    def test_legacy_recipe_uses_english_for_missing_annotations_only(self):
+        self.addCleanup(set_publication_language, publication_language())
+        set_publication_language("de")
+        snapshot = _make_2d_snapshot()
+        snapshot.restored_publication = publication_record(
+            resolve_style("2d", "2d_boxed"), {"title_text": "已保存标题", "ylabel_text": ""},
+            OutputOptions(),
+        )
+        snapshot.restored_publication.pop("language")
+        with patch.object(self.dialog, "_regenerate_previews"):
+            self.dialog._adopt_snapshot(snapshot)
+        self.assertEqual(self.dialog.combo_language.currentData(), "en")
+        self.assertEqual(self.dialog.edit_title.text(), "已保存标题")
+        self.assertEqual(self.dialog.edit_axis_y.text(), "")
+        self.assertEqual(publication_language(), "de")
 
     def test_unchecking_exports_picture_without_a_recipe(self):
         dialog = self.dialog

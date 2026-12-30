@@ -54,6 +54,7 @@ from bandscope.builtin.updates.net import (
     ensure_https_download_url,
     normalize_sha256,
     save_stream,
+    valid_filename,
 )
 from bandscope.builtin.updates.update_service import (
     MAX_INSTALLER_BYTES,
@@ -671,7 +672,7 @@ class MatelabReleaseClient:
         *,
         progress: Callable[[int, int], None] | None = None,
     ) -> Tuple[Path, str]:
-        if not asset.name.lower().endswith(".exe") or Path(asset.name).name != asset.name:
+        if not asset.name.lower().endswith(".exe") or not valid_filename(asset.name):
             raise ReleaseFormatError(f"安装包文件名无效：{asset.name!r}")
         if asset.size > MAX_INSTALLER_BYTES:
             raise UpdateError("安装包超过 2 GiB 安全上限，已拒绝下载。")

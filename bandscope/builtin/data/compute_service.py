@@ -8,6 +8,7 @@ checked before a task is materialised and again on its output.
 """
 from __future__ import annotations
 
+import copy
 import inspect
 import logging
 import math
@@ -15,8 +16,9 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from dataclasses import fields, is_dataclass
-from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, Mapping, Optional, Tuple
 
 import numpy as np
 
@@ -29,7 +31,7 @@ from bandscope.contracts.compute import (
     ResourceBudget,
     TaskState,
 )
-from bandscope.contracts.data import Curve, DataKind, DataSnapshot, Map2D, Volume3D, Volume4D
+from bandscope.contracts.data import Curve, DataKind, DataScope, DataSnapshot, Map2D, Volume3D, Volume4D
 from bandscope.contracts.errors import (
     BandScopeError,
     ErrorCode,
@@ -38,6 +40,7 @@ from bandscope.contracts.errors import (
     TaskCancelledError,
     TaskTimeoutError,
 )
+from bandscope.contracts.plugin import ExtensionContributionHandle
 from bandscope.processing.compute_backends import BackendManager, ComputeJob
 
 #: 计算后端切换事件（命名空间 data.* 归属 core.data，随附 data 插件可发布）。
@@ -55,7 +58,6 @@ OUTPUT_HINT_KEYS = (
     "estimated_output_curves",
     "estimated_output_curve_points",
 )
-_UNSET = object()
 
 
 class _BudgetCounter:
@@ -216,7 +218,10 @@ def _number_hint(params: Mapping[str, Any], key: str) -> Optional[float]:
     value = params[key]
     if isinstance(value, bool) or not isinstance(value, (int, float, np.integer, np.floating)):
         raise BandScopeError(ErrorCode.INVALID_PARAMS, f"资源提示 {key} 必须是数字。")
-    number = float(value)
+    try:
+        number = float(value)
+    except OverflowError:
+        raise BandScopeError(ErrorCode.INVALID_PARAMS, f"资源提示 {key} 必须是非负有限数。") from None
     if not math.isfinite(number) or number < 0:
         raise BandScopeError(ErrorCode.INVALID_PARAMS, f"资源提示 {key} 必须是非负有限数。")
     return number
@@ -225,9 +230,9 @@ def _number_hint(params: Mapping[str, Any], key: str) -> Optional[float]:
 def check_inputs_budget(inputs: Mapping[str, Any], params: Mapping[str, Any], budget: ResourceBudget) -> _BudgetCounter:
     counter = _BudgetCounter(budget, "inputs")
     if inputs:
-        counter.walk(dict(inputs), depth=0)
+        counter.walk(inputs)
     if params:
-        counter.walk(dict(params), skip_keys=OUTPUT_HINT_KEYS, depth=0)
+        counter.walk(params, skip_keys=OUTPUT_HINT_KEYS)
         hints = (
             ("estimated_output_bytes", int(budget.max_bytes), "estimated output bytes"),
             ("estimated_output_cells", int(budget.max_map2d_cells), "estimated output cells"),
@@ -306,6 +311,39 @@ def _error_code_of(exc: BaseException) -> str:
     return ErrorCode.OUTPUT_VALIDATION_FAILED.value
 
 
+def _detached_error(exc: BaseException) -> BaseException:
+    """Keep type, args and diagnostic fields without retaining execution frames."""
+    if isinstance(exc, BandScopeError):
+        # BandScopeError.args only contains the message, not the mandatory code.
+        clone = BaseException.__new__(type(exc), *exc.args)
+        clone.__dict__.update(vars(exc))
+        return clone
+    try:
+        return copy.copy(exc)
+    except Exception:
+        # Third-party exceptions may not support reconstruction from .args.
+        exc.__context__ = exc.__cause__ = None
+        return exc.with_traceback(None)
+
+
+def _sourceless_page_id(inputs: Mapping[str, Any], params: Mapping[str, Any], generation: int) -> Optional[str]:
+    """A standalone page has no live source. Generation zero alone is not sufficient."""
+    if "__sourceless_page_id__" not in params:
+        return None
+    page_id = params["__sourceless_page_id__"]
+    snapshot = inputs.get("snapshot")
+    if (
+        not isinstance(page_id, str) or not page_id.strip() or generation != 0
+        or not isinstance(snapshot, DataSnapshot) or snapshot.page_id != page_id
+        or snapshot.scope not in (DataScope.PAGE_RAW, DataScope.DISPLAYED_CURRENT)
+        or snapshot.source_id != "" or snapshot.block_source is not None
+        or isinstance(snapshot.data_generation, bool)
+        or not isinstance(snapshot.data_generation, (int, np.integer)) or snapshot.data_generation != 0
+    ):
+        raise BandScopeError(ErrorCode.INVALID_PARAMS, "无源计算需要同一页面、无来源且代次为 0 的页面快照。")
+    return page_id
+
+
 class ComputeTaskHandle:
     """Task handle returned by :meth:`LocalComputeService.submit_task``."""
 
@@ -327,11 +365,12 @@ class ComputeTaskHandle:
         self._service = service
         self._task_id = str(task_id)
         self._fn = fn
-        self._inputs = dict(inputs)
-        self._params = dict(params)
+        self._inputs = inputs
+        self._params = params
         self.title = str(title or "")
         self.owner_plugin_id = str(owner_plugin_id)
         self.data_generation = int(data_generation)
+        self._sourceless_page_id = _sourceless_page_id(inputs, params, self.data_generation)
         self.timeout = timeout
         self.heavy = bool(heavy)
         self._on_finished = on_finished if callable(on_finished) else None
@@ -340,23 +379,31 @@ class ComputeTaskHandle:
         self._error_message = ""
         self._error_exception: Optional[BaseException] = None
         self._result_value: Any = None
-        self._has_result = False
         self._progress_fraction = 0.0
         self._progress_message = ""
         self._cancel_token = CooperativeCancelToken()
         self._done_event = threading.Event()
         self._exited_event = threading.Event()
-        self._worker_started = False
-        raw_involved = params.get("__involved_plugins__") if isinstance(params, Mapping) else None
+        self._in_worker = False
+        self._in_callback = False
+        # Worker and callback may run concurrently on different threads. Both
+        # must see the submitting caller's identity, scope and revocation check.
+        self._context = copy_context()
+        raw_involved = params.get("__involved_plugins__", ())
+        if not isinstance(raw_involved, (list, tuple, set, frozenset)):
+            raise BandScopeError(ErrorCode.INVALID_PARAMS, "计算参与方必须为插件 ID 或受控贡献句柄的集合。")
         involved = {str(owner_plugin_id)}
-        if isinstance(raw_involved, (list, tuple, set)):
-            for item in raw_involved:
-                text = str(item or "").strip()
-                if text:
-                    involved.add(text)
+        contributions = []
+        for item in raw_involved:
+            if isinstance(item, ExtensionContributionHandle):
+                contributions.append(item)
+                item = item.owner_plugin_id
+            if not isinstance(item, str) or not item.strip():
+                raise BandScopeError(ErrorCode.INVALID_PARAMS, "计算参与方缺少有效插件 ID。")
+            involved.add(item.strip())
         self.involved_plugins: Tuple[str, ...] = tuple(sorted(involved))
-        self._callback_fired = False
-        self._heavy_held = False
+        self._contributions = tuple(contributions)
+        self._participant_versions: Dict[str, int] = {}
         self.created_at = service._clock()
         self.started_at: Optional[float] = None
         self.ended_at: Optional[float] = None
@@ -459,10 +506,12 @@ class LocalComputeService:
         self._logger = logger or logging.getLogger("bandscope.builtin.data.compute")
         self._clock = clock
         self._lock = threading.RLock()
+        # A cancelled worker may still be running plugin code. Keep it visible
+        # to drain/preview until both the worker and its callback have returned.
         self._tasks: Dict[str, ComputeTaskHandle] = {}
-        self._active_ids: List[str] = []
         self._invalidated_generations: set = set()
         self._sealed_owners: set = set()
+        self._sealed_versions: Dict[str, int] = {}
         self._paused_owners: set = set()
         self._generation_checker = generation_checker
         self._backend_change_listener: Optional[Callable[[Mapping[str, Any]], None]] = None
@@ -603,7 +652,7 @@ class LocalComputeService:
         else:
             try:
                 timeout_value = float(timeout)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 raise BandScopeError(ErrorCode.INVALID_PARAMS, "timeout 必须是正数秒数或 None。") from None
             if not math.isfinite(timeout_value) or timeout_value <= 0.0:
                 raise BandScopeError(ErrorCode.INVALID_PARAMS, "timeout 必须是正数秒数或 None。")
@@ -620,232 +669,153 @@ class LocalComputeService:
         else:
             raise BandScopeError(ErrorCode.INVALID_PARAMS, "params 必须是映射。")
 
+        task_id = "compute-" + uuid.uuid4().hex[:12]
+        handle = ComputeTaskHandle(
+            self, task_id, fn=fn, inputs=inputs_dict, params=params_dict, title=title,
+            owner_plugin_id=owner, data_generation=generation, timeout=timeout_value,
+            heavy=bool(heavy), on_finished=on_finished,
+        )
         with self._lock:
-            if self._closed:
-                raise StalePluginInstanceError("计算服务已停用，无法提交新任务。")
-            if owner in self._sealed_owners:
-                raise StalePluginInstanceError(f"插件实例 {owner} 已封口，不能继续提交任务。")
-            involved_check = {owner}
-            raw_inv = params_dict.get("__involved_plugins__")
-            if isinstance(raw_inv, (list, tuple, set)):
-                for item in raw_inv:
-                    text = str(item or "").strip()
-                    if text:
-                        involved_check.add(text)
-            paused_hit = sorted(involved_check & self._paused_owners)
-            if paused_hit:
-                raise BandScopeError(
-                    ErrorCode.TASK_BUSY,
-                    f"插件 {', '.join(paused_hit)} 正在等待版本切换，暂不接收新计算任务。",
-                )
-            task_id = "compute-" + uuid.uuid4().hex[:12]
-            handle = ComputeTaskHandle(
-                self,
-                task_id,
-                fn=fn,
-                inputs=inputs_dict,
-                params=params_dict,
-                title=title,
-                owner_plugin_id=owner,
-                data_generation=generation,
-                timeout=timeout_value,
-                heavy=bool(heavy),
-                on_finished=on_finished,
-            )
-            self._tasks[task_id] = handle
-
+            self._check_admission(handle)
+            versions = self._owner_versions(handle)
+        # Budget traversal can call user-defined mappings. Do it outside the
+        # scheduler lock, before registering anything that drain would await.
+        rejection = None
         try:
             check_inputs_budget(inputs_dict, params_dict, self._budget)
         except ResourceLimitError as exc:
-            handle._exited_event.set()
-            self._finalize(
-                handle,
-                TaskState.FAILED,
-                error=exc,
-                error_code=ErrorCode.RESOURCE_LIMIT.value,
-                error_message=exc.message,
-            )
-            return handle
+            rejection = exc
 
+        stale = self._stale_error(handle)
         with self._lock:
-            if self._closed:
-                handle._exited_event.set()
-                self._finalize(
-                    handle,
-                    TaskState.CANCELLED,
-                    error=StalePluginInstanceError("计算服务已停用，任务被取消。"),
-                    error_code=ErrorCode.STALE_INSTANCE.value,
-                    error_message="计算服务已停用，任务被取消。",
-                )
-                return handle
-            if owner in self._sealed_owners:
-                handle._exited_event.set()
-                self._finalize(
-                    handle,
-                    TaskState.CANCELLED,
-                    error=StalePluginInstanceError(f"插件实例 {owner} 已封口。"),
-                    error_code=ErrorCode.STALE_INSTANCE.value,
-                    error_message=f"插件实例 {owner} 已封口，任务被取消。",
-                )
-                return handle
-            if self._is_generation_stale(generation):
-                handle._exited_event.set()
-                self._finalize(
-                    handle,
-                    TaskState.CANCELLED,
-                    error=BandScopeError(
-                        ErrorCode.DATA_GENERATION_STALE,
-                        "数据代次已过期，任务未执行。",
-                    ),
-                    error_code=ErrorCode.DATA_GENERATION_STALE.value,
-                    error_message="数据代次已过期，任务未执行。",
-                )
-                return handle
-            self._active_ids.append(task_id)
-            try:
-                self._executor.submit(self._run_task, handle)
-            except RuntimeError as exc:
-                self._active_ids.remove(task_id)
-                handle._exited_event.set()
-                self._finalize(
-                    handle,
-                    TaskState.CANCELLED,
-                    error=StalePluginInstanceError(f"计算服务已停用：{exc}"),
-                    error_code=ErrorCode.STALE_INSTANCE.value,
-                    error_message="计算服务已停用，任务未执行。",
-                )
+            self._check_admission(handle)
+            if versions != self._owner_versions(handle):
+                raise StalePluginInstanceError("校验任务参数时参与插件已更换。")
+            # Keep completed single-owner results readable after an orderly
+            # wait-mode reload. A delegated result also belongs to its provider.
+            handle._participant_versions = {
+                pid: version for pid, version in versions.items() if pid != owner
+            }
+            self._tasks[task_id] = handle
+            if rejection is None and stale is None:
+                try:
+                    # A queued work item owns only the ID, so cancelling it can
+                    # free a large payload without waiting for a pool thread.
+                    self._executor.submit(self._run_task, task_id)
+                    return handle
+                except RuntimeError as exc:
+                    stale = StalePluginInstanceError(f"计算服务无法启动任务：{exc}")
+                except BaseException:
+                    self._tasks.pop(task_id, None)
+                    raise
+        if stale is not None:
+            self._cancel_handle(handle, code=stale.code.value, message=stale.message)
+        else:
+            self._finalize(
+                handle, TaskState.FAILED, error=rejection,
+                error_code=ErrorCode.RESOURCE_LIMIT.value, error_message=rejection.message,
+            )
         return handle
 
-    def _run_task(self, handle: ComputeTaskHandle) -> None:
+    def _owner_versions(self, handle: ComputeTaskHandle) -> Dict[str, int]:
+        return {pid: self._sealed_versions.get(pid, 0) for pid in handle.involved_plugins}
+
+    def _check_admission(self, handle: ComputeTaskHandle) -> None:
+        if self._closed:
+            raise StalePluginInstanceError("计算服务已停用，无法提交新任务。")
+        sealed = self._sealed_owners.intersection(handle.involved_plugins)
+        if sealed:
+            raise StalePluginInstanceError(f"插件实例 {', '.join(sorted(sealed))} 已封口，不能继续提交任务。")
+        paused = self._paused_owners.intersection(handle.involved_plugins)
+        if paused:
+            raise BandScopeError(
+                ErrorCode.TASK_BUSY,
+                f"插件 {', '.join(sorted(paused))} 正在等待版本切换，暂不接收新计算任务。",
+            )
+
+    def _instance_stale_locked(self, handle: ComputeTaskHandle) -> bool:
+        return (
+            self._closed or not self._sealed_owners.isdisjoint(handle.involved_plugins)
+            or any(self._sealed_versions.get(pid, 0) != version
+                   for pid, version in handle._participant_versions.items())
+        )
+
+    def _stale_error(self, handle: ComputeTaskHandle) -> Optional[BandScopeError]:
+        # The generation checker and contribution handles may take locks in
+        # other services. Never call either while holding our scheduler lock.
+        with self._lock:
+            if self._instance_stale_locked(handle):
+                return StalePluginInstanceError("参与插件已停用，任务结果已丢弃。")
+        if self._is_generation_stale(handle):
+            return BandScopeError(ErrorCode.DATA_GENERATION_STALE, "数据代次已变化，任务结果已丢弃。")
+        for contribution in handle._contributions:
+            try:
+                if contribution.is_valid():
+                    continue
+            except Exception:
+                pass
+            return StalePluginInstanceError("算法实例已失效，任务结果已丢弃。")
+        return None
+
+    def _run_task(self, task_id: str) -> None:
+        with self._lock:
+            handle = self._tasks.get(task_id)
+            if handle is None or handle._state is not TaskState.QUEUED:
+                return
+            handle._in_worker = True
+        acquired = False
         try:
             if handle.heavy:
                 while not self._heavy_slots.acquire(timeout=0.02):
-                    with self._lock:
-                        terminal = handle._state in TERMINAL_STATES
-                        closed = self._closed
-                    if terminal or closed or self._is_generation_stale(handle.data_generation):
+                    if handle.done():
                         return
-                handle._heavy_held = True
+                acquired = True
+            stale = self._stale_error(handle)
+            if stale is not None:
+                self._cancel_handle(handle, code=stale.code.value, message=stale.message)
+                return
             with self._lock:
                 if handle._state is not TaskState.QUEUED:
                     return
-                if self._closed or handle.owner_plugin_id in self._sealed_owners:
-                    self._finalize(
-                        handle,
-                        TaskState.CANCELLED,
-                        error=StalePluginInstanceError("插件实例已停用，任务被取消。"),
-                        error_code=ErrorCode.STALE_INSTANCE.value,
-                        error_message="插件实例已停用，任务被取消。",
-                    )
-                    return
-                if self._is_generation_stale(handle.data_generation):
-                    self._finalize(
-                        handle,
-                        TaskState.CANCELLED,
-                        error=BandScopeError(
-                            ErrorCode.DATA_GENERATION_STALE,
-                            "数据代次已变化，任务被取消。",
-                        ),
-                        error_code=ErrorCode.DATA_GENERATION_STALE.value,
-                        error_message="数据代次已变化，任务被取消。",
-                    )
-                    return
                 handle.started_at = self._clock()
                 handle._state = TaskState.RUNNING
-                handle._worker_started = True
-            token = handle.cancel_token
-            progress = lambda fraction, message="": self._report_progress(handle, fraction, message)
-            try:
-                value = _invoke_fn(handle._fn, handle._inputs, handle._params, token, progress)
-            except BaseException as exc:
-                with self._lock:
-                    already_terminal = handle._state in TERMINAL_STATES
-                if already_terminal:
-                    return
-                if self._closed or handle.owner_plugin_id in self._sealed_owners:
-                    self._finalize(
-                        handle,
-                        TaskState.CANCELLED,
-                        error=StalePluginInstanceError("插件实例已停用，迟到结果被丢弃。"),
-                        error_code=ErrorCode.STALE_INSTANCE.value,
-                        error_message="插件实例已停用，任务被取消。",
-                    )
-                    return
-                if self._is_generation_stale(handle.data_generation):
-                    self._finalize(
-                        handle,
-                        TaskState.CANCELLED,
-                        error=BandScopeError(
-                            ErrorCode.DATA_GENERATION_STALE,
-                            "数据代次已变化，迟到结果被丢弃。",
-                        ),
-                        error_code=ErrorCode.DATA_GENERATION_STALE.value,
-                        error_message="数据代次已变化，迟到结果已丢弃。",
-                    )
-                    return
-                if token.cancelled or is_cancellation_error(exc):
-                    self._finalize(
-                        handle,
-                        TaskState.CANCELLED,
-                        error=TaskCancelledError("任务已取消。"),
-                        error_code=ErrorCode.CANCELLED.value,
-                        error_message="任务已取消。",
-                    )
-                    return
-                error_code = _error_code_of(exc)
+            handle._context.copy().run(self._execute, handle)
+        except BaseException as exc:
+            if is_cancellation_error(exc) or isinstance(exc, StalePluginInstanceError):
+                code = ErrorCode.STALE_INSTANCE if isinstance(exc, StalePluginInstanceError) else ErrorCode.CANCELLED
+                self._cancel_handle(handle, code=code.value, message=str(exc)[:500])
+            else:
                 self._finalize(
-                    handle,
-                    TaskState.FAILED,
-                    error=exc,
-                    error_code=error_code,
-                    error_message=str(exc)[:500],
+                    handle, TaskState.FAILED, error=exc,
+                    error_code=_error_code_of(exc), error_message=str(exc)[:500],
                 )
-                return
-            with self._lock:
-                already_terminal = handle._state in TERMINAL_STATES
-            if already_terminal:
-                return
-            if self._closed or handle.owner_plugin_id in self._sealed_owners:
-                self._finalize(
-                    handle,
-                    TaskState.CANCELLED,
-                    error=StalePluginInstanceError("插件实例已停用，迟到结果被丢弃。"),
-                    error_code=ErrorCode.STALE_INSTANCE.value,
-                    error_message="插件实例已停用，迟到结果已丢弃。",
-                )
-                return
-            if self._is_generation_stale(handle.data_generation):
-                self._finalize(
-                    handle,
-                    TaskState.CANCELLED,
-                    error=BandScopeError(
-                        ErrorCode.DATA_GENERATION_STALE,
-                        "数据代次已变化，迟到结果已丢弃。",
-                    ),
-                    error_code=ErrorCode.DATA_GENERATION_STALE.value,
-                    error_message="数据代次已变化，迟到结果已丢弃。",
-                )
-                return
-            try:
-                validate_output_budget(value, self._budget)
-            except ResourceLimitError as exc:
-                self._finalize(
-                    handle,
-                    TaskState.FAILED,
-                    error=exc,
-                    error_code=ErrorCode.RESOURCE_LIMIT.value,
-                    error_message=exc.message,
-                )
-                return
-            self._finalize(handle, TaskState.SUCCEEDED, value=value)
         finally:
-            handle._exited_event.set()
-            if handle._heavy_held:
-                handle._heavy_held = False
-                try:
-                    self._heavy_slots.release()
-                except Exception:
-                    pass
+            if acquired:
+                self._heavy_slots.release()
+            with self._lock:
+                handle._in_worker = False
+                self._retire_if_exited(handle)
+
+    def _execute(self, handle: ComputeTaskHandle) -> None:
+        def progress(fraction, message=""):
+            self._report_progress(handle, fraction, message)
+
+        handle.cancel_token.raise_if_cancelled()
+        value = _invoke_fn(handle._fn, handle._inputs, handle._params, handle.cancel_token, progress)
+        handle.cancel_token.raise_if_cancelled()
+        validate_output_budget(value, self._budget)
+        self._finalize(handle, TaskState.SUCCEEDED, value=value)
+
+    def _retire_if_exited(self, handle: ComputeTaskHandle) -> None:
+        """Called under the scheduler lock once either user callback or worker returns."""
+        if handle._in_worker or handle._in_callback:
+            return
+        self._tasks.pop(handle.task_id, None)
+        handle._inputs = {}
+        handle._params = {}
+        handle._fn = None
+        handle._context = None
+        handle._exited_event.set()
 
     def _report_progress(self, handle: ComputeTaskHandle, fraction, message="") -> None:
         try:
@@ -861,16 +831,14 @@ class LocalComputeService:
             handle._progress_fraction = value
             handle._progress_message = str(message or "")[:300]
 
-    def _cancel_handle(self, handle: ComputeTaskHandle, *, code: str, message: str, error=None) -> bool:
-        finalized = self._finalize(
-            handle,
-            TaskState.CANCELLED,
-            error=error,
-            error_code=str(code),
-            error_message=str(message),
+    def _cancel_handle(self, handle: ComputeTaskHandle, *, code: str, message: str) -> bool:
+        return self._finalize(handle, TaskState.CANCELLED, error_code=code, error_message=message)
+
+    def _expired(self, handle: ComputeTaskHandle) -> bool:
+        return (
+            handle.timeout is not None and handle.started_at is not None
+            and self._clock() - handle.started_at >= handle.timeout
         )
-        handle.cancel_token.cancel()
-        return finalized
 
     def _finalize(
         self,
@@ -880,61 +848,74 @@ class LocalComputeService:
         error: Optional[BaseException] = None,
         error_code: str = "",
         error_message: str = "",
-        value: Any = _UNSET,
+        value: Any = None,
     ) -> bool:
-        callback = None
+        if handle.done():
+            return False
+        stale = self._stale_error(handle) if state in (TaskState.SUCCEEDED, TaskState.FAILED) else None
+        if error is not None:
+            error = _detached_error(error)
         with self._lock:
             if handle._state in TERMINAL_STATES:
                 return False
+            # Recheck after arbitrary worker and output validation code, even
+            # if it completed between two passes of the watchdog.
+            if state in (TaskState.SUCCEEDED, TaskState.FAILED):
+                if self._instance_stale_locked(handle):
+                    stale = StalePluginInstanceError("参与插件已停用，迟到结果已丢弃。")
+                elif handle.data_generation in self._invalidated_generations:
+                    stale = BandScopeError(ErrorCode.DATA_GENERATION_STALE, "数据代次已变化，迟到结果已丢弃。")
+                if stale is not None:
+                    state = TaskState.CANCELLED
+                    error_code, error_message = stale.code.value, stale.message
+                elif handle.cancel_token.cancelled:
+                    state = TaskState.CANCELLED
+                    error_code, error_message = ErrorCode.CANCELLED.value, "任务已取消。"
+                elif self._expired(handle):
+                    state = TaskState.TIMEOUT
+                    error_code = ErrorCode.TIMEOUT.value
+                    error_message = f"任务超过时限 {handle.timeout:g} 秒，结果已丢弃。"
+            if state in (TaskState.CANCELLED, TaskState.TIMEOUT):
+                handle.cancel_token.cancel()
             handle._state = state
             handle.ended_at = self._clock()
-            handle._error_exception = error if state is TaskState.FAILED else None
-            handle._error_code = str(error_code or "")
-            handle._error_message = str(error_message or "")
-            if state is TaskState.SUCCEEDED and value is not _UNSET:
+            if state is TaskState.FAILED:
+                handle._error_exception = error
+            handle._error_code = error_code
+            handle._error_message = error_message
+            if state is TaskState.SUCCEEDED:
                 handle._result_value = value
-                handle._has_result = True
-            else:
-                handle._result_value = None
-                handle._has_result = False
-            if handle.task_id in self._active_ids:
-                self._active_ids.remove(handle.task_id)
+            callback, handle._on_finished = handle._on_finished, None
+            handle._in_callback = callback is not None
             handle._done_event.set()
-            if handle._on_finished is not None and not handle._callback_fired:
-                handle._callback_fired = True
-                callback = handle._on_finished
-        if callback is not None:
+            if callback is None:
+                self._retire_if_exited(handle)
+                return True
+        try:
             try:
-                called = False
-                try:
-                    signature = inspect.signature(callback)
-                except (TypeError, ValueError):
-                    signature = None
-                if signature is not None:
-                    positional = [
-                        parameter
-                        for parameter in signature.parameters.values()
-                        if parameter.kind in (
-                            inspect.Parameter.POSITIONAL_ONLY,
-                            inspect.Parameter.POSITIONAL_OR_KEYWORD,
-                        )
-                    ]
-                    variadic = any(
-                        parameter.kind is inspect.Parameter.VAR_POSITIONAL
-                        for parameter in signature.parameters.values()
-                    )
-                    if positional or variadic:
-                        callback(handle)
-                    else:
-                        callback()
-                    called = True
-                if not called:
-                    callback(handle)
-            except Exception as exc:  # callbacks must never break the scheduler
-                try:
-                    self._logger.warning("计算任务完成回调抛出异常：%s", exc)
-                except Exception:
-                    pass
+                signature = inspect.signature(callback)
+            except (TypeError, ValueError):
+                signature = None
+            if signature is None or any(
+                parameter.kind in (
+                    inspect.Parameter.POSITIONAL_ONLY,
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                    inspect.Parameter.VAR_POSITIONAL,
+                )
+                for parameter in signature.parameters.values()
+            ):
+                handle._context.run(callback, handle)
+            else:
+                handle._context.run(callback)
+        except Exception as exc:  # callbacks must never break the scheduler
+            try:
+                self._logger.warning("计算任务完成回调抛出异常：%s", exc)
+            except Exception:
+                pass
+        finally:
+            with self._lock:
+                handle._in_callback = False
+                self._retire_if_exited(handle)
         return True
 
     def _result_or_raise(self, handle: ComputeTaskHandle) -> Any:
@@ -945,14 +926,10 @@ class LocalComputeService:
             error = handle._error_exception
             result = handle._result_value
         if state is TaskState.SUCCEEDED:
-            if self._closed or handle.owner_plugin_id in self._sealed_owners:
-                message = "插件实例已停用，迟到结果已丢弃。"
-                self._discard_result(handle, code=ErrorCode.STALE_INSTANCE.value, message=message)
-                raise StalePluginInstanceError(message)
-            if self._is_generation_stale(handle.data_generation):
-                message = "数据代次已变化，迟到结果已丢弃。"
-                self._discard_result(handle, code=ErrorCode.DATA_GENERATION_STALE.value, message=message)
-                raise BandScopeError(ErrorCode.DATA_GENERATION_STALE, message)
+            stale = self._stale_error(handle)
+            if stale is not None:
+                self._discard_result(handle, code=stale.code.value, message=stale.message)
+                raise stale
             return result
         if state is TaskState.CANCELLED:
             if code == ErrorCode.DATA_GENERATION_STALE.value:
@@ -964,7 +941,8 @@ class LocalComputeService:
             raise TaskTimeoutError(message or "任务超时。")
         if state is TaskState.FAILED:
             if error is not None:
-                raise error
+                # Raising the stored instance would capture the caller's frames.
+                raise _detached_error(error)
             try:
                 error_enum = ErrorCode(code or ErrorCode.OUTPUT_VALIDATION_FAILED.value)
             except ValueError:
@@ -979,19 +957,22 @@ class LocalComputeService:
             handle._error_message = str(message)
             handle._error_exception = None
             handle._result_value = None
-            handle._has_result = False
+            handle.cancel_token.cancel()
 
     # -- generation / owner / shutdown guards -----------------------------
 
-    def _is_generation_stale(self, generation: int) -> bool:
+    def _is_generation_stale(self, handle: ComputeTaskHandle) -> bool:
+        generation = handle.data_generation
         checker = self._generation_checker
-        if checker is not None:
+        # The submitting business service rechecks the bound page and revision
+        # before committing. Explicit invalidation and participant checks stay active.
+        if checker is not None and handle._sourceless_page_id is None:
             try:
-                if not checker(int(generation)):
+                if not checker(generation):
                     return True
             except Exception:
                 return True
-        return int(generation) in self._invalidated_generations
+        return generation in self._invalidated_generations
 
     def invalidate_generation(self, generation: int) -> None:
         try:
@@ -1000,41 +981,27 @@ class LocalComputeService:
             return
         with self._lock:
             self._invalidated_generations.add(value)
-            targets = [
-                self._tasks[task_id]
-                for task_id in list(self._active_ids)
-                if task_id in self._tasks
-                and self._tasks[task_id].data_generation == value
-                and self._tasks[task_id]._state not in TERMINAL_STATES
-            ]
+            targets = [h for h in self._tasks.values() if h.data_generation == value]
         for handle in targets:
             self._cancel_handle(
                 handle,
                 code=ErrorCode.DATA_GENERATION_STALE.value,
                 message="数据代次已变化，任务被取消，迟到结果已丢弃。",
-                error=BandScopeError(
-                    ErrorCode.DATA_GENERATION_STALE,
-                    "数据代次已变化，任务被取消。",
-                ),
             )
 
     def seal_owner(self, owner_plugin_id: str) -> None:
-        owner = str(owner_plugin_id)
+        owner = str(owner_plugin_id or "").strip()
+        if not owner:
+            return
         with self._lock:
             self._sealed_owners.add(owner)
-            targets = [
-                self._tasks[task_id]
-                for task_id in list(self._active_ids)
-                if task_id in self._tasks
-                and self._tasks[task_id].owner_plugin_id == owner
-                and self._tasks[task_id]._state not in TERMINAL_STATES
-            ]
+            self._sealed_versions[owner] = self._sealed_versions.get(owner, 0) + 1
+            targets = [h for h in self._tasks.values() if owner in h.involved_plugins]
         for handle in targets:
             self._cancel_handle(
                 handle,
                 code=ErrorCode.STALE_INSTANCE.value,
                 message="插件实例已停用，任务被取消，迟到结果已丢弃。",
-                error=StalePluginInstanceError("插件实例已停用，任务被取消。"),
             )
 
     def unseal_owner(self, owner_plugin_id: str) -> None:
@@ -1066,21 +1033,16 @@ class LocalComputeService:
         if not owner:
             return ()
         with self._lock:
-            handles = [
-                h
-                for h in self._tasks.values()
-                if owner in h.involved_plugins and not h._exited_event.is_set()
-            ]
-        return tuple(
-            {
-                "task_id": h.task_id,
-                "title": h.title,
-                "owner_plugin_id": h.owner_plugin_id,
-                "state": h.state.value,
-                "involved_plugins": list(h.involved_plugins),
-            }
-            for h in handles
-        )
+            return tuple(
+                {
+                    "task_id": h.task_id,
+                    "title": h.title,
+                    "owner_plugin_id": h.owner_plugin_id,
+                    "state": h.state().value,
+                    "involved_plugins": list(h.involved_plugins),
+                }
+                for h in self._tasks.values() if owner in h.involved_plugins
+            )
 
     def wait_for_owner_exit(
         self,
@@ -1100,18 +1062,13 @@ class LocalComputeService:
             return True
         self.pause_owner(owner)
         with self._lock:
-            targets = [
-                h
-                for h in self._tasks.values()
-                if owner in h.involved_plugins and not h._exited_event.is_set()
-            ]
+            targets = [h for h in self._tasks.values() if owner in h.involved_plugins]
         if cancel:
             for handle in targets:
                 self._cancel_handle(
                     handle,
                     code=ErrorCode.CANCELLED.value,
                     message=f"因更新或停用插件 {owner}，任务已取消。",
-                    error=TaskCancelledError(f"因更新或停用插件 {owner}，任务已取消。"),
                 )
         deadline = time.monotonic() + max(0.0, float(timeout))
         for handle in targets:
@@ -1132,71 +1089,32 @@ class LocalComputeService:
                 pass
 
     def _watchdog_pass(self) -> None:
-        now = self._clock()
         with self._lock:
-            active = [
-                self._tasks[task_id]
-                for task_id in list(self._active_ids)
-                if task_id in self._tasks
-            ]
-            closed = self._closed
+            active = [h for h in self._tasks.values() if h._state not in TERMINAL_STATES]
         for handle in active:
-            with self._lock:
-                state = handle._state
-            if state in TERMINAL_STATES:
-                continue
-            if closed or handle.owner_plugin_id in self._sealed_owners:
-                self._cancel_handle(
-                    handle,
-                    code=ErrorCode.STALE_INSTANCE.value,
-                    message="插件实例已停用，任务被取消，迟到结果已丢弃。",
-                    error=StalePluginInstanceError("插件实例已停用，任务被取消。"),
-                )
-                continue
-            if self._is_generation_stale(handle.data_generation):
-                self._cancel_handle(
-                    handle,
-                    code=ErrorCode.DATA_GENERATION_STALE.value,
-                    message="数据代次已变化，任务被取消，迟到结果已丢弃。",
-                    error=BandScopeError(
-                        ErrorCode.DATA_GENERATION_STALE,
-                        "数据代次已变化，任务被取消。",
-                    ),
-                )
-                continue
-            if (
-                state is TaskState.RUNNING
-                and handle.timeout is not None
-                and handle.started_at is not None
-                and (now - handle.started_at) > handle.timeout
-            ):
-                message = f"任务超过时限 {handle.timeout:g} 秒，结果已丢弃。"
+            stale = self._stale_error(handle)
+            if stale is not None:
+                self._cancel_handle(handle, code=stale.code.value, message=stale.message)
+            elif handle.cancel_token.cancelled:
+                self._cancel_handle(handle, code=ErrorCode.CANCELLED.value, message="任务已取消。")
+            elif self._expired(handle):
                 self._finalize(
-                    handle,
-                    TaskState.TIMEOUT,
-                    error=TaskTimeoutError(message),
+                    handle, TaskState.TIMEOUT,
                     error_code=ErrorCode.TIMEOUT.value,
-                    error_message=message,
+                    error_message=f"任务超过时限 {handle.timeout:g} 秒，结果已丢弃。",
                 )
-                handle.cancel_token.cancel()
-                continue
 
     def close(self) -> None:
         with self._lock:
             if self._closed:
                 return
             self._closed = True
-            targets = [
-                self._tasks[task_id]
-                for task_id in list(self._active_ids)
-                if task_id in self._tasks
-            ]
+            targets = list(self._tasks.values())
         for handle in targets:
             self._cancel_handle(
                 handle,
                 code=ErrorCode.STALE_INSTANCE.value,
                 message="计算服务已停用，任务被取消，迟到结果已丢弃。",
-                error=StalePluginInstanceError("计算服务已停用，任务被取消。"),
             )
         self._stop_event.set()
         try:

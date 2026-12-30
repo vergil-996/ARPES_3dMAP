@@ -2,6 +2,7 @@
 """builtin.spectral_analysis 插件入口：页型、锚点动作、命令与 Agent 工具。"""
 from __future__ import annotations
 
+from functools import partial
 from typing import Any, Dict, Mapping, Optional
 
 from PyQt5.QtCore import QSize, Qt
@@ -54,6 +55,8 @@ from .curve_pages import (
 )
 from .registry import register_runtime, runtime_for_context, unregister_runtime
 from .runtime import SpectralRuntime
+from .analysis_actions import analysis_tools, create_analysis_menu
+from .analysis_tasks import AnalysisTasks
 
 #: 框选工具 ID（跨插件只使用公开工具 ID，不导入 builtin.crop_selection）。
 SELECTION_TOOL_ID = "builtin.crop_selection:selection"
@@ -588,6 +591,8 @@ class SpectralAnalysisPlugin(BandScopePlugin):
 
         runtime.analysis_catalog = SpectralAnalysisCatalog(ctx)
         runtime.analysis_catalog.register_with_kernel(ctx)
+        # 投递对象须在激活时归属宿主线程，不能由首次后台调用决定线程归属。
+        runtime.analysis_tasks = AnalysisTasks(runtime)
         self._runtime = runtime
         register_runtime(ctx.instance_token, runtime)
         self._curve_pages = CurvePagesService(ctx)
@@ -625,7 +630,7 @@ class SpectralAnalysisPlugin(BandScopePlugin):
             ctx.subscribe("builtin.denoise.ancestors_synced", runtime.on_denoise_ancestors_synced)
         except Exception:
             pass
-        for tool in make_agent_tools(runtime):
+        for tool in (*make_agent_tools(runtime), *analysis_tools()):
             ctx.contribute(EXT_AGENT_TOOLS, tool)
 
     def _on_kernel_event(self, _payload: Any = None) -> None:
@@ -664,6 +669,8 @@ class SpectralAnalysisPlugin(BandScopePlugin):
             (COMMAND_LOG_CURVE, "对 1D 曲线取 log10", lambda **kw: runtime.apply_log_curve(kw.get("page_id"))),
             (COMMAND_COPY_CURVE, "复制 1D 曲线", lambda **kw: runtime.copy_curve(kw.get("page_id"))),
             (COMMAND_PASTE_CURVE, "粘贴曲线到比较页", lambda **kw: runtime.paste_curve(kw.get("page_id"))),
+            *((tool.command_id, tool.title, partial(runtime.analysis_command, tool.command_id.split(":")[1]))
+              for tool in analysis_tools()),
         )
         for command_id, title, handler in commands:
             existing = self._command_disposables.pop(command_id, None)
@@ -739,6 +746,14 @@ def _slot_contributions():
             order=10.0,
             when=VisibilityPredicate(predicate=_energy_dos_visible),
             action_factory=create_energy_dos_action,
+        ),
+        SlotContribution(
+            item_id="builtin.spectral_analysis:external_analyses",
+            slot_id="canvas.context_menu",
+            anchor=AnchorSpec(relative_to="anchor:ctx.analysis_submenu", position="after"),
+            order=20.0,
+            when=VisibilityPredicate(view_kinds=("1d", "2d", "3d", "custom")),
+            action_factory=create_analysis_menu,
         ),
         SlotContribution(
             item_id=SLOT_SECOND_DERIVATIVE,

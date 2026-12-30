@@ -2,9 +2,16 @@
   "manifest_version": 2,
   "id": "voxel_swarm_intro",
   "name": "体素蜂群入场",
-  "version": "2.0.0",
+  "version": "2.0.2",
   "api_version": "2.0",
-  "requires_app": ">=2.0.0,<3.0.0",
+  "requires_app": ">=2.3.0,<3.0.0",
+  "action_access": {
+    "version": 1,
+    "actions": {
+      "voxel_swarm_intro:set_params": "external",
+      "voxel_swarm_intro:clear_overlays": "external"
+    }
+  },
   "entry_point": "entry:VoxelSwarmIntroPlugin",
   "description": "数据加载完成后，三维视图里先出现一群散开的体素粒子汇聚到按显示亮度抽样的体素上；每个粒子落位时按逐体素 alpha 揭示通道点亮真实数据体。裁剪 / 裁空之后被去掉的体素以蜂群形式散出视野外，切回未裁剪来源页时被吸回，平铺多视图裁剪新建三维视图时保留体素沿流向定向迁移。只叠加显示层，不改动原始强度、颜色映射、色条或导出数值。",
   "author": "BandScope",

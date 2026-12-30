@@ -17,6 +17,7 @@ import numpy as np
 from bandscope.builtin.data.cancellation import CooperativeCancelToken
 from bandscope.builtin.data.entry import DataComputePlugin
 from bandscope.builtin.data.service import DataService
+from bandscope.kernel.storage_paths import StoragePaths
 from bandscope.contracts import plugin as plugin_contract
 from bandscope.contracts.data import (
     DataKind,
@@ -912,6 +913,27 @@ class DrawingRatioTests(_ServiceCase):
 
 
 class DerivedVolumeTests(_ServiceCase):
+    def test_managed_root_and_explicit_override_keep_full_derived_data_after_close(self):
+        locations = StoragePaths(self.root / "managed", self.root / "cache")
+        self.addCleanup(locations.close)
+        array = support.make_array((2, 2, 3, 3))
+        result = NumericVolumeResult(volume=support.volume4d(array), title="定标")
+        for override in (None, self.root / "custom"):
+            with self.subTest(override=override):
+                service = DataService(derived_root=override, storage=locations)
+                self.addCleanup(service.close)
+                receipt = service.register_derived_volume(result)
+                self.assertTrue(receipt.ok, receipt.message)
+                target = Path(receipt.file_path)
+                self.assertEqual(target.parent, override or locations.data / "derived")
+                provenance = service.source_provenance(receipt.source_id)
+                self.assertEqual(provenance["reader_id"], "builtin.data:npz")
+                service.close()
+                self.assertTrue(target.is_file())
+                with np.load(target) as saved:
+                    np.testing.assert_array_equal(saved["sample"], array)
+        self.assertFalse(locations.cache.exists())
+
     def test_derived_volume_is_saved_read_back_and_opened_independently(self):
         origin_path = self.root / "origin.npz"
         support.write_4d_npz(origin_path)

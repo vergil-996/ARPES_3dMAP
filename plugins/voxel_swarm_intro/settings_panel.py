@@ -19,6 +19,7 @@ from PyQt5.QtCore import QSignalBlocker, QSize, pyqtSignal
 from PyQt5.QtWidgets import QGridLayout, QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
 from bandscope.ui import theme
+from bandscope.ui.plugin_text import PluginText
 from bandscope.ui.ui_controls import ActionButton, SyncedSlider, SyncedSwitch
 
 from .swarm import (
@@ -135,8 +136,9 @@ class SwarmSettingsPanel(QWidget):
 
     changed = pyqtSignal()
 
-    def __init__(self, params: SwarmParams, parent=None):
+    def __init__(self, params: SwarmParams, parent=None, *, text=None):
         super().__init__(parent)
+        self._text = text or PluginText()
         self.params = params
         self._syncing = True
         self._sliders: Dict[str, Tuple[SyncedSlider, QLabel, _SliderSpec]] = {}
@@ -150,6 +152,7 @@ class SwarmSettingsPanel(QWidget):
         layout.addLayout(self._build_button_row())
 
         self.lbl_message = QLabel("", self)
+        self.lbl_message.setProperty("i18nSkip", True)
         self.lbl_message.setWordWrap(True)
         self.lbl_message.setStyleSheet(theme.field_label_qss())
         layout.addWidget(self.lbl_message)
@@ -161,6 +164,7 @@ class SwarmSettingsPanel(QWidget):
 
         self._syncing = False
         self.refresh_from_state()
+        self._text.watch(self._update_message)
 
     # ------------------------------------------------------------------ 构造
     def _build_slider_grid(self):
@@ -295,16 +299,15 @@ class SwarmSettingsPanel(QWidget):
 
     def _update_message(self) -> None:
         if self.params.enabled:
-            self.lbl_message.setText(
+            message = self._text.tr(
                 "加载新数据后自动播放：体素粒子从四周汇聚成数据体。"
                 "在三维视图里拖动视角会立即跳过动画。"
             )
         else:
-            self.lbl_message.setText("已关闭：加载新数据时直接显示数据体。")
+            message = self._text.tr("已关闭：加载新数据时直接显示数据体。")
         if self.params.exit_enabled:
-            self.lbl_message.setText(
-                self.lbl_message.text() + "裁剪 / 裁空后被去掉的体素会散出视野外。"
-            )
+            message += " " + self._text.tr("裁剪 / 裁空后被去掉的体素会散出视野外。")
+        self.lbl_message.setText(message)
 
     # ------------------------------------------------------------------ 槽
     def _on_enabled_changed(self, checked: bool) -> None:

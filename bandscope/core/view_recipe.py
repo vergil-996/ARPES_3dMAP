@@ -729,6 +729,45 @@ def legacy_page_kind_to_v2(page_kind):
     return _LEGACY_TO_V2_PAGE_KIND.get(text, text)
 
 
+def recipe_view_slots(document):
+    """按显式记录重建布局。旧配方只存绑定项，允许少量隐含的空槽。
+
+    容量由工作区按实际资源判断。这里仅限制没有记录支撑的空洞，防止
+    单个稀疏索引诱发巨大列表或大量空窗口。新配方逐个记录所有空槽。
+    """
+    views = document.get("views") or ()
+    extra = document.get("extra") or {}
+    empty = extra.get("empty_view_slots", [])
+    if not isinstance(empty, list):
+        raise RecipeError("空视图槽列表必须是数组。")
+    slots = {}
+    pages = set()
+
+    def insert(index, view):
+        if type(index) is not int or index < 0 or index in slots:
+            raise RecipeError("视图槽序号必须是非负整数且不可重复。")
+        slots[index] = view
+
+    for index in empty:
+        insert(index, None)
+    for ordinal, view in enumerate(views):
+        page_id = view["page_id"]
+        if page_id in pages:
+            raise RecipeError("同一页面不能同时绑定多个视图。")
+        pages.add(page_id)
+        insert(view.get("slot_index", ordinal), view)
+    focused_empty = extra.get("focused_empty_slot")
+    if focused_empty is not None and (
+        type(focused_empty) is not int or focused_empty not in slots or slots[focused_empty] is not None
+    ):
+        raise RecipeError("空视图焦点必须引用已声明的空槽。")
+    count = max(slots, default=-1) + 1
+    # 只为旧格式补洞，额外开销有界；对连续的实际视图和显式空槽均不设数量阈值。
+    if count - len(slots) > (0 if "empty_view_slots" in extra else 32):
+        raise RecipeError("视图布局缺少过多空槽记录，无法安全恢复。")
+    return tuple(slots.get(i) for i in range(count))
+
+
 def validate_recipe_schema8(document):
     """校验并规范化 Schema 8 配方容器（RecipeSchema8 的数据形态）。"""
     d = _object(copy.deepcopy(document), "复现文件")
@@ -841,6 +880,7 @@ def validate_recipe_schema8(document):
         views=views,
         extra=extra,
     )
+    recipe_view_slots(result)
     plain(result)
     expected_digest = result.get("state_digest")
     if expected_digest is not None:

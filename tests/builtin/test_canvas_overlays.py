@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 
@@ -351,6 +353,80 @@ class Offscreen3DHitTests(unittest.TestCase):
         ray = surface.pick_ray(viewport_xy)
         surface.dispatch_pointer(make_press_3d("ov3", viewport_xy, ray=ray, phase="press"))
         return tool.events[-1]
+
+    def test_plane_fill_and_outline_have_distinct_hit_areas(self):
+        surface, snapshot, center = self.make_surface()
+        layer = surface.overlay_layer("cut", owner_plugin_id="probe.3d")
+        tool = RecordingTool("plane", action=EventAction.PASS_THROUGH)
+        surface.set_active_tool(tool)
+        plane = Plane3D("section", center, (0., 0., 1.))
+        layer.add(plane)
+        middle = surface.map_data_to_display(center)
+        self.assertIsNone(self.dispatch_at(surface, tool, middle).hit_overlay_id)
+        edge = surface.map_data_to_display((snapshot.axes[0].values[0], center[1], center[2]))
+        self.assertEqual(self.dispatch_at(surface, tool, edge).hit_overlay_id, "section")
+        filled = OverlayStyle(fill=True, alpha=.35)
+        layer.set_items([Plane3D("filled", center, (0., 0., 1.), style=filled)])
+        hit = self.dispatch_at(surface, tool, middle)
+        self.assertEqual(hit.hit_overlay_id, "filled")
+        np.testing.assert_allclose(hit.hit_world_xyz, (0., 0., 0.), atol=1e-10)
+        layer.set_items([
+            Plane3D("outside", (0., 0., 50.), (0., 0., 1.), style=filled),
+            Point3D("hidden", center, style=OverlayStyle(alpha=0.)),
+            ParticleCloud3D("decorative", np.zeros((2, 3), dtype=np.float32)),
+        ])
+        self.assertIsNone(self.dispatch_at(surface, tool, middle).hit_overlay_id)
+
+    def test_vtk_overlay_meshes_use_same_domain_and_clear_without_native_widget(self):
+        import vtk
+        from bandscope.builtin.canvas.surfaces import BuiltinSurface3D
+
+        surface = BuiltinSurface3D(view_id="meshes")
+        self.addCleanup(surface.dispose)
+        self.assertFalse(surface.native_backend)
+        snapshot = make_volume_snapshot(shape=(9, 7, 5))
+        surface.set_render_model(snapshot)
+        geometry = surface.geometry
+        geometry.set_render_domain((0, 8, 0, 6, 0, 4), (1, 2, 3))
+        center = geometry.map_world_to_data((0., 0., 0.))
+        a = geometry.map_world_to_data((-.5, -.5, -.5))
+        b = geometry.map_world_to_data((.5, .5, .5))
+        renderer = vtk.vtkRenderer()
+        window = vtk.vtkRenderWindow()
+        window.AddRenderer(renderer)
+        with patch.object(surface, "plotter", SimpleNamespace(renderer=renderer, ren_win=window)):
+            surface._overlay_items = (
+                Point3D("dot", center, style=OverlayStyle(alpha=.4)),
+                Polyline3D("path", (a, center, b)),
+                Plane3D("cut", center, (0., 0., 1.), style=OverlayStyle(fill=True)),
+                Plane3D("edge", center, (1., 0., 0.)),
+                Plane3D("out", (0., 0., 9.), (0., 0., 1.)),
+                Handle3D("handle", center),
+            )
+            surface._sync_native_boxes()
+            layer = surface._box_renderer
+            props = surface._box_props
+            self.assertEqual(layer.GetViewProps().GetNumberOfItems(), 5)
+            dot = props[Point3D, "dot"]
+            self.assertAlmostEqual(dot.GetProperty().GetOpacity(), .4)
+            np.testing.assert_allclose(dot.GetMapper().GetInput().GetPoint(0), (4., 6., 6.))
+            path = props[Polyline3D, "path"].GetMapper().GetInput()
+            self.assertEqual(path.GetNumberOfLines(), 1)
+            np.testing.assert_allclose(path.GetBounds(), (0., 8., 0., 12., 0., 12.))
+            cut = props[Plane3D, "cut"].GetMapper().GetInput()
+            self.assertEqual(cut.GetNumberOfPolys(), 2)
+            np.testing.assert_allclose(cut.GetBounds(), (0., 8., 0., 12., 6., 6.))
+            self.assertEqual(props[Plane3D, "edge"].GetMapper().GetInput().GetNumberOfLines(), 1)
+            self.assertIn((Handle3D, "handle"), props)
+            self.assertNotIn((Plane3D, "out"), props)
+            surface._overlay_items = (Point3D("dot", a),)
+            surface._sync_native_boxes()
+            self.assertEqual(layer.GetViewProps().GetNumberOfItems(), 1)
+            self.assertIs(surface._box_props[Point3D, "dot"], dot)
+            np.testing.assert_allclose(dot.GetMapper().GetInput().GetPoint(0), (0., 0., 0.))
+            surface._overlay_items = ()
+            surface._sync_native_boxes()
+            self.assertFalse(window.HasRenderer(layer))
 
     def test_handle_point_label_and_box_hit(self):
         surface, snapshot, center_data = self.make_surface()

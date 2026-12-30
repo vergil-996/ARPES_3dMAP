@@ -8,8 +8,33 @@ from pathlib import Path
 import numpy as np
 
 from bandscope.core.analyzer_core import AnalyzerCore
-from bandscope.core.view_recipe import RecipeError, ViewRecipeDocument, plain
+from bandscope.core.view_recipe import RecipeError, ViewRecipeDocument, plain, recipe_view_slots
 from tests.support.view_recipe import recipe_document, synthetic_npz
+
+
+class RecipeViewSlotTests(unittest.TestCase):
+    def test_explicit_empty_slots_and_dense_layout_have_no_fixed_view_count(self):
+        # 实际记录数决定内存用量。末尾空槽与绑定视图不必一一对应。
+        views = [{"slot_index": i, "page_id": f"p{i}"} for i in range(128)]
+        layout = recipe_view_slots({
+            "views": list(reversed(views)),
+            "extra": {"empty_view_slots": list(range(128, 256)), "focused_empty_slot": 255},
+        })
+        self.assertEqual(list(layout[:128]), views)
+        self.assertEqual(layout[128:], (None,) * 128)
+        self.assertEqual(recipe_view_slots({"views": [{"page_id": "old"}]}), ({"page_id": "old"},))
+
+    def test_slot_validation_precedes_gap_allocation(self):
+        for bad in (
+            {"views": [{"page_id": "p", "slot_index": 10**50}]},
+            {"views": [{"page_id": "p"}, {"page_id": "p"}]},
+            {"views": [{"page_id": "p"}], "extra": {"empty_view_slots": [0]}},
+            {"extra": {"empty_view_slots": [10**50]}},
+            {"extra": {"empty_view_slots": [0, 0]}},
+            {"extra": {"focused_empty_slot": 0}},
+        ):
+            with self.subTest(bad=bad), self.assertRaises(RecipeError):
+                recipe_view_slots(bad)
 
 
 class ViewRecipeTests(unittest.TestCase):

@@ -22,7 +22,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
-from PyQt5.QtCore import QObject, QRunnable, QSize, Qt, QThreadPool, QTimer, pyqtSignal, pyqtSlot
+from PyQt5.QtCore import QObject, QRunnable, QSignalBlocker, QSize, Qt, QThreadPool, QTimer, pyqtSignal, pyqtSlot
 from PyQt5.QtGui import QColor, QCursor, QIcon, QPainter, QPixmap
 from PyQt5.QtWidgets import (
     QApplication,
@@ -48,6 +48,8 @@ from PyQt5.QtWidgets import (
 )
 
 from bandscope.contracts.services import CORE_EXPORT, CORE_SHELL, CORE_WORKSPACE
+from bandscope.core.i18n import LANGUAGES, tr
+from bandscope.exporting.publication_text import figure_snapshot, resolve_language
 from bandscope.ui.file_dialogs import RememberingFileDialog as QFileDialog
 from bandscope.ui.ui_controls import ChevronComboBox
 import bandscope.ui.theme as theme
@@ -424,7 +426,10 @@ class _StyleCard(QToolButton):
     def set_tuned(self, tuned: bool):
         self._tuned = tuned
         suffix = " · 失败" if self._preview_error else (" · 已微调" if tuned else "")
-        self.setText(self._base_text + suffix)
+        self.setText(tr(self._base_text) + tr(suffix, scope="builtin.export"))
+
+    def retranslate_ui(self):
+        self.set_tuned(self._tuned)
 
     def set_error(self, message: str):
         self._preview_error = message
@@ -466,6 +471,8 @@ class PublicationExportDialog(QDialog):
         self.apply_theme()
 
         self.snapshot = None
+        self._page_languages: Dict[str, str] = {}
+        self._image_drafts: Dict[str, Tuple[str, Dict[str, Any]]] = {}
         self._draft_style_id: Optional[str] = None
         self._draft_overrides: Dict[str, Any] = {}
         self.presentation = Figure1DPresentation()
@@ -532,6 +539,10 @@ class PublicationExportDialog(QDialog):
         self._host_state.restored_publication = copy.deepcopy(dict(publication or {}))
 
     def _restored_publication_for(self, page_id):
+        if self.snapshot is not None and self.snapshot.source_page_id == page_id:
+            restored = getattr(self.snapshot, "restored_publication", None)
+            if restored:
+                return restored
         return self._host_state.restored_publication.get(page_id, {}) or {}
 
     def show_message(self, title, text, icon=None):
@@ -680,6 +691,7 @@ class PublicationExportDialog(QDialog):
         self.preview_host_layout.addWidget(self.preview_scroll, 1)
 
         self.status_label = QLabel("")
+        self._preview_status_active = False
         self.status_label.setWordWrap(True)
         self.status_label.setStyleSheet(f"color: {theme.TEXT_2}; font-size: 11px;")
         self.preview_host_layout.addWidget(self.status_label)
@@ -1024,6 +1036,17 @@ class PublicationExportDialog(QDialog):
         )
         output_grid.addWidget(QLabel("背景"), 4, 0)
         output_grid.addWidget(self.chk_transparent, 4, 1)
+        self.combo_language = ChevronComboBox()
+        self.combo_language.setObjectName("publicationLanguage")
+        self.combo_language.setProperty("i18nSkip", True)
+        for code, name in LANGUAGES.items():
+            self.combo_language.addItem(name, code)
+        self.combo_language.setCurrentIndex(self.combo_language.findData(resolve_language()))
+        language_label = QLabel("本图语言")
+        language_label.setBuddy(self.combo_language)
+        language_label.setToolTip("仅更改当前图的自动标注语言，保留自定义文字。")
+        output_grid.addWidget(language_label, 5, 0)
+        output_grid.addWidget(self.combo_language, 5, 1)
         self.options_layout.addWidget(output_frame)
         self.options_layout.addStretch(1)
 
@@ -1102,6 +1125,7 @@ class PublicationExportDialog(QDialog):
         self.combo_dpi.currentIndexChanged.connect(self._on_output_changed)
         self.spin_dpi.valueChanged.connect(self._on_output_changed)
         self.combo_format.currentIndexChanged.connect(self._on_output_changed)
+        self.combo_language.currentIndexChanged.connect(self._on_language_changed)
         self.chk_transparent.toggled.connect(self._on_output_changed)
         self.curve_editor.configure_common([
             ("显示标题", self.chk_title, self.title_row),
@@ -1186,6 +1210,7 @@ class PublicationExportDialog(QDialog):
         self._draft_overrides = dict(self._committed_overrides.get(style.style_id, {}))
         restored = self._restored_publication_for(snapshot.source_page_id)
         self._restored_style_params = {}
+        remembered = None
         if family == "1d":
             remembered = self.session.pages.get(snapshot.source_page_id)
             if remembered is not None:
@@ -1198,15 +1223,20 @@ class PublicationExportDialog(QDialog):
                 self._page_style_drafts = copy.deepcopy(self._committed_overrides)
             if self.width() < 1120:
                 self.resize(1120, 820)
-        if restored:
-            self._draft_style_id = restored["style_id"]
-            self._draft_overrides = copy.deepcopy(restored["overrides"])
+        if restored.get("style_id") in self._committed_overrides:
             self._restored_style_params = {restored["style_id"]: copy.deepcopy(restored["style_params"])}
-            if family == "1d":
-                self.presentation = Figure1DPresentation.from_dict(restored.get("presentation"))
-                self._page_style_drafts[self._draft_style_id] = copy.deepcopy(self._draft_overrides)
+            if remembered is None:
+                self._draft_style_id = restored["style_id"]
+                self._draft_overrides = copy.deepcopy(restored["overrides"])
+                if family == "1d":
+                    self.presentation = Figure1DPresentation.from_dict(restored.get("presentation"))
+                    self._page_style_drafts[self._draft_style_id] = copy.deepcopy(self._draft_overrides)
         if family == "1d":
             self.curve_editor.set_snapshot(snapshot, self.presentation, self._current_style())
+        else:
+            draft = self._image_drafts.get(snapshot.source_page_id)
+            if draft and draft[0] in self._committed_overrides:
+                self._draft_style_id, self._draft_overrides = draft[0], dict(draft[1])
         is_curve = family == "1d"
         self.curve_editor.range_panel.setVisible(is_curve)
         self.settings_tabs.setCurrentIndex(0)
@@ -1464,7 +1494,7 @@ class PublicationExportDialog(QDialog):
         if not self.chk_title.isChecked():
             ov["show_title"] = False
         title = self.edit_title.text().strip()
-        if title != self._auto_title().strip():
+        if title != self._auto_title().strip() or self._draft_overrides.get("title_text") == title:
             ov["title_text"] = title          # 可能是空串 = 用户明确不要标题
         if self.combo_title_pos.currentIndex() == 1:
             ov["title_position"] = "bottom"
@@ -1482,7 +1512,7 @@ class PublicationExportDialog(QDialog):
             self.axis_edits, AXIS_LABEL_OVERRIDE_KEYS, self._auto_axis_labels()
         ):
             text = edit.text().strip()
-            if text != auto.strip():
+            if text != auto.strip() or self._draft_overrides.get(key) == text:
                 ov[key] = text          # 可能是空串 = 用户明确不要该轴标签
         for name in DRAGGABLE_TEXT_IDS:
             for key in (f"{name}_cx", f"{name}_cy"):
@@ -1495,10 +1525,11 @@ class PublicationExportDialog(QDialog):
         snapshot = self.snapshot
         if snapshot is None:
             return ""
-        return str((getattr(snapshot, "payload", None) or {}).get("title") or "")
+        return str(figure_snapshot(snapshot, self.combo_language.currentData()).payload.get("title") or "")
 
     def _on_title_auto(self, *_args):
         """「自动」按钮：把标题文本框恢复为当前自动标题（即撤销命名覆盖）。"""
+        self._draft_overrides.pop("title_text", None)
         self.edit_title.setText(self._auto_title())
         self._on_tune_changed()
 
@@ -1515,13 +1546,15 @@ class PublicationExportDialog(QDialog):
         """
         if self.snapshot is None:
             return ("", "", "")
-        labels = auto_axis_labels(self.snapshot)
+        labels = auto_axis_labels(figure_snapshot(self.snapshot, self.combo_language.currentData()))
         return tuple(labels) + ("",) * (3 - len(labels))
 
     def _on_axis_auto(self, *_args):
         """「自动」按钮：把三个轴名恢复为当前自动标签（撤销命名覆盖）。"""
-        for edit, auto in zip(self.axis_edits, self._auto_axis_labels()):
-            edit.setText(auto)
+        for edit, key, auto in zip(self.axis_edits, AXIS_LABEL_OVERRIDE_KEYS, self._auto_axis_labels()):
+            self._draft_overrides.pop(key, None)
+            with QSignalBlocker(edit):
+                edit.setText(auto)
         self._on_tune_changed()
 
     def _current_style(self):
@@ -1816,7 +1849,10 @@ class PublicationExportDialog(QDialog):
         self._sync_export_button()
 
     def _remember_page(self):
-        if self.snapshot is None or self.snapshot.view_family != "1d":
+        if self.snapshot is None or not self._draft_style_id:
+            return
+        if self.snapshot.view_family != "1d":
+            self._image_drafts[self.snapshot.source_page_id] = self._draft_style_id, dict(self._draft_overrides)
             return
         self._page_style_drafts[self._draft_style_id] = dict(self._draft_overrides)
         self.session.pages[self.snapshot.source_page_id] = {
@@ -1833,7 +1869,7 @@ class PublicationExportDialog(QDialog):
         self._editor_valid = valid
         self._sync_export_button()
         if message:
-            self.status_label.setText(message)
+            self._set_status(message)
 
     def _apply_1d_preset(self, preset):
         valid_ids = {s.style_id for s in styles_for_family("1d")}
@@ -1861,12 +1897,16 @@ class PublicationExportDialog(QDialog):
         self._sync_tune_ui_from_draft()
 
     def forget_page(self, page_id):
+        self._page_languages.pop(page_id, None)
+        self._image_drafts.pop(page_id, None)
         self.session.forget_page(page_id)
         if self.snapshot is not None and self.snapshot.source_page_id == page_id:
             self.clear_session(clear_pages=False)
 
     def clear_session(self, clear_pages=True):
         if clear_pages:
+            self._page_languages.clear()
+            self._image_drafts.clear()
             self.session.clear()
         self.snapshot = None
         self.curve_editor.snapshot = None
@@ -1910,11 +1950,13 @@ class PublicationExportDialog(QDialog):
         widgets = [
             self.combo_width, self.spin_width, self.spin_height,
             self.combo_dpi, self.spin_dpi, self.combo_format,
-            self.chk_transparent,
+            self.chk_transparent, self.combo_language,
         ]
         for w in widgets:
             w.blockSignals(True)
         try:
+            language = resolve_language(self._page_languages.get(self.snapshot.source_page_id), restored)
+            self.combo_language.setCurrentIndex(self.combo_language.findData(language))
             self.chk_transparent.setChecked(bool(options.transparent))
             width = float(options.width_mm)
             if abs(width - 89.0) < 1e-6:
@@ -1982,7 +2024,23 @@ class PublicationExportDialog(QDialog):
             dpi=int(dpi),
             fmt=fmt,
             transparent=bool(self.chk_transparent.isChecked()),
+            language=self.combo_language.currentData(),
         )
+
+    def _on_language_changed(self, *_args):
+        if self.snapshot is None:
+            return
+        self._page_languages[self.snapshot.source_page_id] = self.combo_language.currentData()
+        # A language choice must not commit size/style preferences or turn
+        # the previous translated defaults into literal user overrides.
+        edits = (self.edit_title, *self.axis_edits)
+        keys = ("title_text", *AXIS_LABEL_OVERRIDE_KEYS)
+        for edit, key, text in zip(edits, keys, (self._auto_title(), *self._auto_axis_labels())):
+            if key not in self._draft_overrides:
+                with QSignalBlocker(edit):
+                    edit.setText(text)
+        self._invalidate_preview()
+        self._debounce.start()
 
     def _on_output_changed(self, *_args):
         if self.snapshot is None:
@@ -2054,7 +2112,7 @@ class PublicationExportDialog(QDialog):
         order = [self._draft_style_id] + [
             s.style_id for s in styles if s.style_id != self._draft_style_id
         ]
-        self.status_label.setText("正在生成预览…")
+        self._set_status("正在生成预览…")
 
         if family == "3d":
             self._render_3d_preview_batch(order, styles, options)
@@ -2128,7 +2186,7 @@ class PublicationExportDialog(QDialog):
                             self._apply_preview(style_id, tier_dpi, payload, orientation)
                     except Exception as exc:  # noqa: BLE001
                         if revision == self._preview_revision:
-                            self.status_label.setText(f"预览失败：{exc}")
+                            self._set_status(f"预览失败：{exc}")
                 QApplication.processEvents()
         finally:
             QApplication.restoreOverrideCursor()
@@ -2160,7 +2218,7 @@ class PublicationExportDialog(QDialog):
         if style_id == self._draft_style_id and dpi == LARGE_DPI:
             self._clear_big_preview("当前图片无法预览，请检查导出设置。")
             self.auto_height_label.setText("无法计算")
-            self.status_label.setText(f"预览失败：{message}")
+            self._set_status(f"预览失败：{message}")
 
     def _apply_preview(self, style_id: str, dpi: int, payload: bytes, orientation=None):
         pixmap = QPixmap()
@@ -2220,8 +2278,21 @@ class PublicationExportDialog(QDialog):
                     name, self.preview_label.annotation_rect(name) is not None
                 )
             self._sync_export_button()
-            style_name = self._current_style().full_name
-            self.status_label.setText(f"预览就绪：{style_name}（与导出文件同一排版）")
+            self._preview_status_active = True
+            self.retranslate_ui()
+
+    def _set_status(self, text):
+        self._preview_status_active = False
+        self.status_label.setText(text)
+
+    def retranslate_ui(self):
+        # The style name is a nested UI string, never a translated plot label.
+        if self._preview_status_active and self.snapshot is not None:
+            style = self._current_style()
+            style_name = f"{style.view_family.upper()} · {tr(style.name)}"
+            self.status_label.setText(tr(
+                "预览就绪：{v1}（与导出文件同一排版）", scope="builtin.export", v1=style_name,
+            ))
 
     def _set_big_preview(self, pixmap: QPixmap):
         self._big_pixmap = pixmap
@@ -2306,7 +2377,7 @@ class PublicationExportDialog(QDialog):
 
         QApplication.setOverrideCursor(QCursor(Qt.WaitCursor))
         self.btn_export.setEnabled(False)
-        self.status_label.setText("正在渲染并调用 Illustrator…" if options.fmt == "ai" else "正在渲染并写入文件…")
+        self._set_status("正在渲染并调用 Illustrator…" if options.fmt == "ai" else "正在渲染并写入文件…")
         QApplication.processEvents()
         try:
             if save_recipe:
@@ -2315,11 +2386,11 @@ class PublicationExportDialog(QDialog):
             else:
                 render_and_save(self.snapshot, style, self._draft_overrides, options, path, **kwargs)
         except (ExportError, RenderError, IllustratorError, OSError, ValueError, RecipeError) as exc:
-            self.status_label.setText(f"导出失败：{exc}")
+            self._set_status(f"导出失败：{exc}")
             self.show_message("导出失败", str(exc))
             return  # 不提交草稿，不提示成功
         except Exception as exc:  # noqa: BLE001 - 槽函数绝不允许异常逃逸
-            self.status_label.setText(f"导出失败：{type(exc).__name__}: {exc}")
+            self._set_status(f"导出失败：{type(exc).__name__}: {exc}")
             self.show_message(
                 "导出失败", f"{type(exc).__name__}: {exc}"
             )
@@ -2342,7 +2413,7 @@ class PublicationExportDialog(QDialog):
         self.cards[style.style_id].set_tuned(bool(self._draft_overrides))
         self._persist_output_options(options)
         self.update_screenshot_tooltip()
-        self.status_label.setText(f"已导出图片和复现文件：{path}" if save_recipe else f"已导出：{path}")
+        self._set_status(f"已导出图片和复现文件：{path}" if save_recipe else f"已导出：{path}")
         self.toast_success("图片已导出", path)
 
     # ------------------------------------------------------------- 关闭

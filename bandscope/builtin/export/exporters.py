@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import datetime
+from contextlib import contextmanager
 import json
 import os
 import tempfile
@@ -17,6 +18,7 @@ import numpy as np
 from bandscope.contracts.data import DataKind, DataSnapshot
 from bandscope.contracts.errors import BandScopeError, ContractError, ErrorCode
 from bandscope.contracts.persistence import ExportReceipt
+from bandscope.exporting.file_commit import publish_file
 
 
 def _code(value: Any) -> str:
@@ -81,49 +83,63 @@ def snapshot_to_export_dict(data: Any, *, allow_3d: bool = True) -> Tuple[Dict[s
         x_axis = axes[0] if axes else None
         x_values = np.asarray(x_axis.values, dtype=np.float64) if x_axis is not None else np.arange(array.size, dtype=np.float64)
         if x_values.size != array.size:
-            x_values = np.arange(array.size, dtype=np.float64)
+            raise ContractError(ErrorCode.OUTPUT_VALIDATION_FAILED, "曲线横坐标长度与数值不一致。")
         x_key = _axis_key(x_axis, "x")
         return {"intensity": np.asarray(array), x_key: x_values}, x_key
     if array.ndim == 2:
         x_axis = axes[0] if len(axes) >= 1 else None
         y_axis = axes[1] if len(axes) >= 2 else None
-        nx = int(array.shape[1])
-        ny = int(array.shape[0])
+        order = tuple(data.metadata.get("array_axis_order", (1, 0)))
+        if order not in ((0, 1), (1, 0)):
+            raise ContractError(ErrorCode.OUTPUT_VALIDATION_FAILED, "二维快照维序无效。")
+        nx = int(array.shape[order[0]])
+        ny = int(array.shape[order[1]])
         x_values = np.asarray(x_axis.values, dtype=np.float64) if x_axis is not None else np.arange(nx, dtype=np.float64)
         y_values = np.asarray(y_axis.values, dtype=np.float64) if y_axis is not None else np.arange(ny, dtype=np.float64)
-        if x_values.size != nx:
-            x_values = np.arange(nx, dtype=np.float64)
-        if y_values.size != ny:
-            y_values = np.arange(ny, dtype=np.float64)
+        if x_values.size != nx or y_values.size != ny:
+            raise ContractError(ErrorCode.OUTPUT_VALIDATION_FAILED, "二维坐标长度与数值不一致。")
         x_key = _axis_key(x_axis, "x")
         y_key = _axis_key(y_axis, "y")
         if y_key == x_key:
             y_key = "y"
-        return {"intensity": np.asarray(array), x_key: x_values, y_key: y_values}, x_key
-    if array.ndim == 3 and allow_3d:
+        return {"intensity": array, x_key: x_values, y_key: y_values, "array_axis_order": order}, x_key
+    if array.ndim in (3, 4) and allow_3d:
         result: Dict[str, Any] = {"intensity": np.asarray(array)}
         for index, fallback in enumerate(("X", "Y", "E")):
             axis = axes[index] if len(axes) > index else None
             key = _axis_key(axis, fallback)
             values = np.asarray(axis.values, dtype=np.float64) if axis is not None else np.arange(array.shape[index], dtype=np.float64)
             if values.size != array.shape[index]:
-                values = np.arange(array.shape[index], dtype=np.float64)
+                raise ContractError(ErrorCode.OUTPUT_VALIDATION_FAILED, "体数据坐标长度与数值不一致。")
             result[key] = values
+        if array.ndim == 4:
+            scan = data.scan
+            if scan is None or np.shape(scan.values) != (array.shape[3],):
+                raise ContractError(ErrorCode.OUTPUT_VALIDATION_FAILED, "四维数据缺少有效的扫描坐标。")
+            scan_key = "time" if scan.scan_type == "time" else "scan_coordinates"
+            result.update({scan_key: scan.values, "scan_type": scan.scan_type,
+                           "scan_name": scan.label, "scan_unit": scan.unit})
         return result, _axis_key(axes[0] if axes else None, "X")
     raise ContractError(ErrorCode.UNSUPPORTED_FORMAT, "该快照维度不支持表格导出。")
 
 
-def _with_suffix_temp(target_path: str, fmt: str) -> Tuple[str, str]:
+@contextmanager
+def _output_file(page: Any, target_path: str, fmt: str, format_id: str, overwrite: bool):
+    """Keep writers that choose their codec by suffix away from the final name."""
     target = os.path.abspath(str(target_path))
     directory = os.path.dirname(target) or "."
     os.makedirs(directory, exist_ok=True)
-    stem, ext = os.path.splitext(target)
-    if ext.lower() == "." + fmt.lower():
-        return target, target
     fd, temporary = tempfile.mkstemp(prefix=".bandscope-export-", suffix="." + fmt.lower(), dir=directory)
     os.close(fd)
-    os.unlink(temporary)
-    return temporary, target
+    try:
+        yield temporary
+        publish_file(temporary, target, overwrite=overwrite,
+                     page_id=getattr(page, "page_id", ""), format_id=format_id)
+    finally:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
 
 
 class TabularExporter:
@@ -147,6 +163,16 @@ class TabularExporter:
             return blocked
         try:
             export_data, primary_key = snapshot_to_export_dict(data, allow_3d=(fmt in ("mat", "npz")))
+            if fmt in ("mat", "npz"):
+                export_data.update(
+                    source_id=data.source_id or "", page_id=data.page_id or "",
+                    data_generation=data.data_generation,
+                    axis_units=[axis.unit for axis in data.axes],
+                    axis_labels=[axis.label for axis in data.axes],
+                    applied_transforms=np.asarray(data.metadata.get("applied_transforms", ()), dtype=str),
+                )
+                if data.mask is not None:
+                    export_data["mask"] = data.mask
             if fmt in ("csv", "txt") and np.asarray(data.array).ndim > 2:
                 return _receipt_fail(ErrorCode.UNSUPPORTED_FORMAT, "三维体不支持 csv/txt 表格导出。", format_id, target_path)
         except BandScopeError as exc:
@@ -155,17 +181,12 @@ class TabularExporter:
             return _receipt_fail(ErrorCode.OUTPUT_VALIDATION_FAILED, f"整理表格数据失败：{exc}", format_id, target_path)
         from bandscope.exporting import tabular_export
 
-        write_target, final_target = _with_suffix_temp(target_path, fmt)
         try:
-            tabular_export.save_dict_to_path(write_target, export_data, primary_x_key=primary_key)
-            if write_target != final_target:
-                os.replace(write_target, final_target)
+            with _output_file(page, target_path, fmt, format_id, overwrite) as write_target:
+                tabular_export.save_dict_to_path(write_target, export_data, primary_x_key=primary_key)
+        except FileExistsError:
+            return _receipt_fail(ErrorCode.FILE_EXISTS, "文件已存在，未覆盖。", format_id, target_path)
         except Exception as exc:
-            try:
-                if write_target != final_target and os.path.exists(write_target):
-                    os.unlink(write_target)
-            except OSError:
-                pass
             return _receipt_fail(ErrorCode.OUTPUT_VALIDATION_FAILED, f"写表格文件失败：{exc}", format_id, target_path)
         return _receipt_ok(str(target_path), format_id)
 
@@ -213,12 +234,15 @@ class PublicationExporter:
                 resolve_style,
             )
             from bandscope.exporting.publication_renderers import render_snapshot, save_figure
+            from bandscope.exporting.publication_text import resolve_language, restored_publication
 
-            options = OutputOptions(fmt=fmt, dpi=200)
+            restored = restored_publication(self._ctx, snapshot.source_page_id)
+            options = OutputOptions(fmt=fmt, dpi=200, language=resolve_language(restored=restored))
             style = resolve_style(snapshot.view_family, DEFAULT_STYLE_ID[snapshot.view_family])
             figure = render_snapshot(snapshot, style, {}, options, dpi=options.dpi)
             try:
-                save_figure(figure, str(target_path), options)
+                with _output_file(page, target_path, fmt, format_id, overwrite) as write_target:
+                    save_figure(figure, write_target, options)
             finally:
                 try:
                     figure.clear()
@@ -226,6 +250,8 @@ class PublicationExporter:
                     pass
         except BandScopeError as exc:
             return _receipt_fail(exc.code, exc.message, format_id, target_path)
+        except FileExistsError:
+            return _receipt_fail(ErrorCode.FILE_EXISTS, "文件已存在，未覆盖。", format_id, target_path)
         except Exception as exc:
             return _receipt_fail(ErrorCode.OUTPUT_VALIDATION_FAILED, f"出版图渲染失败：{exc}", format_id, target_path)
         return _receipt_ok(str(target_path), format_id)
@@ -267,6 +293,7 @@ class PublicationExporter:
             "title": title,
             "xlabel": _axis_label_text(x_axis, ""),
             "ylabel": _axis_label_text(y_axis, "Intensity (a.u.)") or "Intensity (a.u.)",
+            "automatic_labels": ("ylabel",) if y_axis is None else (),
         }
         return snapshot
 
@@ -308,18 +335,10 @@ class CalibratedSourceExporter:
                 export_data.setdefault(key + "_unit", np.asarray([str(getattr(axis, "unit", "") or "")]))
             target_fmt = "npz" if fmt.endswith("npz") else "mat"
             from bandscope.exporting import tabular_export
-            write_target, final_target = _with_suffix_temp(target_path, target_fmt)
-            try:
+            with _output_file(page, target_path, target_fmt, format_id, overwrite) as write_target:
                 tabular_export.save_dict_to_path(write_target, export_data)
-                if write_target != final_target:
-                    os.replace(write_target, final_target)
-            except Exception:
-                try:
-                    if write_target != final_target and os.path.exists(write_target):
-                        os.unlink(write_target)
-                except OSError:
-                    pass
-                raise
+        except FileExistsError:
+            return _receipt_fail(ErrorCode.FILE_EXISTS, "文件已存在，未覆盖。", format_id, target_path)
         except BandScopeError as exc:
             return _receipt_fail(exc.code, exc.message, format_id, target_path)
         except Exception as exc:

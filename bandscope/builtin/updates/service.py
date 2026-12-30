@@ -16,16 +16,16 @@
 from __future__ import annotations
 
 import base64
+import os
 import sys
-import tempfile
+import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
-from bandscope.app_metadata import APP_NAME, APP_VERSION, current_build_flavor
-from bandscope.builtin.updates import net
+from bandscope.app_metadata import APP_NAME, APP_VERSION, current_build_flavor, is_frozen_build
+from bandscope.builtin.updates import downloads, net
 from bandscope.builtin.updates.catalog import (
-    CATALOG_FILENAME,
     MAX_PLUGIN_PACKAGE_BYTES,
     NET_SIGNATURE_LIMIT,
     STATUS_INCOMPATIBLE,
@@ -38,6 +38,7 @@ from bandscope.builtin.updates.catalog import (
     CatalogClient,
     CatalogMatch,
     catalog_cache_dir,
+    checked_cache_files,
     cached_verified_at,
     match_catalog_entry,
     read_cached_catalog,
@@ -149,7 +150,7 @@ def _parse_official_asset(value: Any, what: str, *, limit: int) -> CatalogAsset:
         raise _OfficialPackageError(ErrorCode.INVALID_PARAMS.value, f"{what}缺少下载信息。")
     name = str(value.get("name") or "").strip()
     url = str(value.get("url") or "").strip()
-    if not name or Path(name).name != name:
+    if not net.valid_filename(name):
         raise _OfficialPackageError(
             ErrorCode.INVALID_PARAMS.value, f"{what}的文件名无效：{name!r}"
         )
@@ -179,16 +180,12 @@ def _parse_official_asset(value: Any, what: str, *, limit: int) -> CatalogAsset:
 
 
 def _remove_downloaded_files(
-    written: Sequence[Path],
-    targets: Sequence[Path],
+    written: Mapping[Path, tuple[int, int]],
     created_dir: Optional[Path],
 ) -> None:
-    """失败时清理本次落盘文件、.part 残片与本次创建的临时目录。"""
-    for path in list(written) + [Path(str(item) + ".part") for item in targets]:
-        try:
-            Path(path).unlink(missing_ok=True)
-        except OSError:
-            pass
+    """失败时只撤回本次已交付文件，临时件由流式下载负责。"""
+    for path, identity in written.items():
+        net.discard_created(path, identity)
     if created_dir is not None:
         try:
             created_dir.rmdir()
@@ -292,6 +289,15 @@ class UpdateService:
         self._controller: Any = None
         self._source_epoch = 0
         self._in_flight = 0
+        get_service = getattr(ctx, "get_service", None)
+        self._storage = get_service("kernel.storage_paths", required=False) if callable(get_service) else None
+        self._installers: dict[Path, dict] = {}
+        self._verified: set[Path] = set()
+        self._packages: dict[str, tuple[Path, dict]] = {}
+        self._package_lock = threading.RLock()
+        self._package_timer: Optional[threading.Timer] = None
+        self._stop_cleanup = threading.Event()
+        self._cleanup_thread: Optional[threading.Thread] = None
 
     # -- 基本属性 ---------------------------------------------------------
 
@@ -344,13 +350,7 @@ class UpdateService:
 
     def _clear_catalog_cache(self) -> None:
         """移除旧更新源验证通过的目录缓存文件（含签名边车与元数据）。"""
-        directory = self._cache_directory()
-        catalog_path = directory / CATALOG_FILENAME
-        targets = (
-            catalog_path,
-            sidecar_path(catalog_path),
-            directory / f"{CATALOG_FILENAME}.meta",
-        )
+        targets = checked_cache_files(self._cache_directory())
         for target in targets:
             try:
                 if target.is_file():
@@ -359,13 +359,13 @@ class UpdateService:
                 pass
 
     def _apply_source_change(self, previous: str, normalized: str) -> None:
+        self._clear_catalog_cache()
         self._settings.setValue(SOURCE_SETTING, normalized)
         self._source_epoch += 1
         # 清理旧源的活动目录快照 / 缓存与控制器里的 release / 影响缓存。
         self._last_catalog = None
         self._last_check_result = None
         self._matelab_client = None
-        self._clear_catalog_cache()
         controller = self._controller
         handler = getattr(controller, "on_source_changed", None)
         if callable(handler):
@@ -388,7 +388,10 @@ class UpdateService:
             )
         if self.is_busy():
             return CommandReceipt(False, CODE_UPDATE_BUSY, BUSY_SETTINGS_MESSAGE)
-        self._apply_source_change(previous, normalized)
+        try:
+            self._apply_source_change(previous, normalized)
+        except (OSError, ValueError) as exc:
+            return CommandReceipt(False, CODE_DOWNLOAD_FAILED, f"无法确认插件目录位置，未切换更新源：{exc}")
         return CommandReceipt(
             True,
             ErrorCode.OK.value,
@@ -494,6 +497,7 @@ class UpdateService:
             self._active_client(),
             opener=self._opener,
             trusted_keys=self._trusted_keys,
+            storage=self._storage,
         )
 
     # -- 检查更新 ---------------------------------------------------------
@@ -852,15 +856,18 @@ class UpdateService:
             }
         from bandscope.builtin.updates import update_service as update_service_module
 
-        if destination_dir is not None:
-            directory = Path(destination_dir)
-        elif self._installer_dir is not None:
-            directory = self._installer_dir
-        else:
-            directory = update_service_module.update_cache_dir()
+        managed = destination_dir is None and self._installer_dir is None
         try:
-            directory.mkdir(parents=True, exist_ok=True)
-        except OSError as exc:
+            if managed:
+                root = (Path(self._storage.path("updates")) if self._storage is not None
+                        else update_service_module.update_cache_dir())
+                directory = downloads.new_task(root)
+            else:
+                directory = Path(destination_dir) if destination_dir is not None else self._installer_dir
+                directory.mkdir(parents=True, exist_ok=True)
+            if not net.valid_filename(asset.name) or os.path.lexists(directory / asset.name):
+                raise FileExistsError("安装包文件名无效或已存在，未覆盖。")
+        except (OSError, ValueError) as exc:
             return {
                 "ok": False,
                 "code": CODE_INSTALLER_DOWNLOAD_FAILED,
@@ -870,19 +877,24 @@ class UpdateService:
                 "name": asset.name,
             }
         try:
-            update_service_module.cleanup_update_cache(
-                current_version=self._app_version, cache_dir=directory
-            )
-        except Exception:  # noqa: BLE001 - 清理旧缓存失败不影响下载
-            pass
-        try:
             client = self._active_client()
             path, digest = client.download_installer(
                 asset,
                 destination_dir=directory,
                 progress=progress,
             )
+            if managed:
+                path = Path(path)
+                if (path != directory / asset.name or not net.normalize_sha256(digest)
+                        or digest != net.normalize_sha256(asset.sha256)):
+                    raise net.DownloadIntegrityError("下载结果与所选安装包不符。")
+                self._installers[path] = downloads.record(directory, {path: digest}, flavor=self._flavor)
         except Exception as exc:  # noqa: BLE001 - 网络/摘要/格式错误都转成回执
+            if managed:
+                try:
+                    directory.rmdir()  # 已交付的完整文件保留。
+                except OSError:
+                    pass
             if isinstance(exc, net.UntrustedHostError):
                 code = CODE_UNTRUSTED_URL
             elif isinstance(exc, (net.DownloadIntegrityError,)):
@@ -910,6 +922,7 @@ class UpdateService:
         """启动安装前的 SHA-256 二次校验与 Windows 数字签名核对。"""
         from bandscope.builtin.updates import update_service as update_service_module
 
+        self._verified.discard(Path(path))
         try:
             verifier = self._installer_verifier
             if verifier is not None:
@@ -925,6 +938,11 @@ class UpdateService:
                     str(expected_sha256),
                     trusted_signer_sha256=trusted,
                 )
+            marker = self._installers.get(Path(path))
+            if marker:
+                if verification.sha256 != marker["files"][0]["sha256"]:
+                    raise net.DownloadIntegrityError("安装包二次校验与原下载记录不符。")
+                self._verified.add(Path(path))
         except Exception as exc:  # noqa: BLE001 - 校验失败转成明确回执
             return {
                 "ok": False,
@@ -948,11 +966,16 @@ class UpdateService:
         from bandscope.builtin.updates import update_service as update_service_module
 
         try:
+            target = Path(path)
+            marker = self._installers.get(target)
+            if marker and target not in self._verified:
+                raise UpdateError("请先校验安装包。")
+            download_id = downloads.prepare_launch(target, marker) if marker else ""
             launcher = self._installer_launcher
             if launcher is not None:
-                launcher(Path(path))
+                launcher(target)
             else:
-                update_service_module.launch_installer(Path(path))
+                update_service_module.launch_installer(target, download_id=download_id)
         except Exception as exc:  # noqa: BLE001
             return {
                 "ok": False,
@@ -977,6 +1000,8 @@ class UpdateService:
     # -- 官方插件目录 -----------------------------------------------------
 
     def _cache_directory(self) -> Path:
+        if self._cache_dir is None and self._storage is not None:
+            return Path(self._storage.path("catalog"))
         return catalog_cache_dir(self._cache_dir)
 
     def _catalog_mapping(
@@ -1009,6 +1034,7 @@ class UpdateService:
                 "requires_app": entry.requires_app if entry is not None else "",
                 "api_version": entry.api_version if entry is not None else "",
                 "notes": entry.notes if entry is not None else "",
+                "localized": dict(getattr(entry, "localized", {}) or {}),
                 "signed": bool(entry.signed) if entry is not None else False,
                 "package": _catalog_asset_mapping(entry.package) if entry is not None else None,
                 "signature": _catalog_asset_mapping(entry.signature) if entry is not None else None,
@@ -1044,6 +1070,9 @@ class UpdateService:
         返回映射可直接交给插件管理界面；`installed_versions` 为 `{plugin_id: version}`，
         用于计算每个插件在目录里的匹配结论（可安装 / 可更新 / 已最新 / 不兼容）。
         """
+        if destination_dir is not None and current_caller_plugin_id() not in (None, "kernel", "builtin.updates"):
+            return {"ok": False, "code": "not_authorized", "entries": [],
+                    "message": "插件不能为官方目录指定本地下载路径。"}
         source = self.current_source()
         source_label = SOURCE_LABELS.get(source, source)
         epoch = self._source_epoch
@@ -1159,6 +1188,8 @@ class UpdateService:
     # -- 官方插件包下载（CCR-3） -------------------------------------------
 
     def _package_download_root(self) -> Path:
+        if self._storage is not None:
+            return Path(self._storage.path("downloads"))
         data_dir = None
         if self._ctx is not None:
             try:
@@ -1175,8 +1206,7 @@ class UpdateService:
             folder.mkdir(parents=True, exist_ok=True)
             return folder, None
         root = self._package_download_root()
-        root.mkdir(parents=True, exist_ok=True)
-        folder = Path(tempfile.mkdtemp(prefix="official-", dir=str(root)))
+        folder = downloads.new_task(root, plugin=True)
         return folder, folder
 
     def _catalog_entry_from_verified_catalog(self, plugin_id: str, version: str) -> Any:
@@ -1232,17 +1262,23 @@ class UpdateService:
         return selected.package, selected.signature
 
     def _download_verified_asset(self, asset: CatalogAsset, target: Path, *, max_bytes: int) -> None:
-        stream = net.open_stream(
-            asset.url,
-            opener=self._opener,
-            timeout=net.DEFAULT_TIMEOUT_SECONDS,
-            accept="application/octet-stream",
-            user_agent=f"{APP_NAME}/{APP_VERSION}",
-        )
+        if self.current_source() == SOURCE_MATELAB:
+            # 目录中为公开地址，MatElab 按同一签名目录中的文件名和摘要取件。
+            stream = self._active_client().open_asset(
+                asset.name, expected_size=asset.size, expected_sha256=asset.sha256
+            )
+        else:
+            stream = net.open_stream(
+                asset.url,
+                opener=self._opener,
+                timeout=net.DEFAULT_TIMEOUT_SECONDS,
+                accept="application/octet-stream",
+                user_agent=f"{APP_NAME}/{APP_VERSION}",
+            )
         with stream as response:
             geturl = getattr(response, "geturl", None)
             final_url = str(geturl() or "") if callable(geturl) else ""
-            if final_url:
+            if final_url and self.current_source() != SOURCE_MATELAB:
                 try:
                     net.ensure_https_download_url(final_url)
                 except net.UntrustedHostError as exc:
@@ -1284,22 +1320,27 @@ class UpdateService:
             }
         try:
             package, signature = self._resolve_official_entry(entry)
+            if not package.name.lower().endswith(".bsplugin"):
+                raise _OfficialPackageError(ErrorCode.INVALID_PARAMS.value, "无效的插件包文件名。")
         except _OfficialPackageError as exc:
             return _official_failure(exc.code, exc.message)
         try:
             folder, created_dir = self._prepare_download_dir(target_dir)
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             return _official_failure(CODE_DOWNLOAD_FAILED, f"无法创建插件包下载目录：{exc}")
         package_path = folder / package.name
         signature_path = sidecar_path(package_path)
-        targets = [package_path, signature_path]
-        written: List[Path] = []
+        written: dict[Path, tuple[int, int]] = {}
+        download_id = ""
+        self._in_flight += 1
         try:
+            if os.path.lexists(package_path) or os.path.lexists(signature_path):
+                raise _OfficialPackageError(CODE_DOWNLOAD_FAILED, "目标文件或签名已存在，未覆盖。")
             try:
                 self._download_verified_asset(
                     package, package_path, max_bytes=MAX_PLUGIN_PACKAGE_BYTES
                 )
-                written.append(package_path)
+                written[package_path] = net.file_identity(package_path)
             except _OfficialPackageError:
                 raise
             except net.DownloadIntegrityError as exc:
@@ -1316,7 +1357,7 @@ class UpdateService:
                     self._download_verified_asset(
                         signature, signature_path, max_bytes=NET_SIGNATURE_LIMIT
                     )
-                    written.append(signature_path)
+                    written[signature_path] = net.file_identity(signature_path)
                 except _OfficialPackageError:
                     raise
                 except net.DownloadIntegrityError as exc:
@@ -1341,16 +1382,108 @@ class UpdateService:
                         ErrorCode.SIGNATURE_INVALID.value, f"插件包验签失败：{exc}"
                     ) from exc
                 signature_result = str(signature_path)
+            if created_dir is not None:
+                files = {package_path: package.sha256}
+                if signature is not None:
+                    files[signature_path] = signature.sha256
+                marker = downloads.record(folder, files)
+                download_id = marker["id"]
+                self._packages[download_id] = (folder, marker)
         except _OfficialPackageError as exc:
-            _remove_downloaded_files(written, targets, created_dir)
+            _remove_downloaded_files(written, created_dir)
             return _official_failure(exc.code, exc.message)
+        except (OSError, ValueError) as exc:
+            _remove_downloaded_files(written, created_dir)
+            return _official_failure(CODE_DOWNLOAD_FAILED, f"无法保存插件包下载记录：{exc}")
+        finally:
+            self._in_flight = max(0, self._in_flight - 1)
         return {
             "ok": True,
             "code": ErrorCode.OK.value,
             "message": "",
             "path": str(package_path),
             "signature_path": signature_result,
+            "download_id": download_id,
         }
+
+    def _package_installed(self, payload: Mapping[str, Any]) -> None:
+        # shell.* 由内核限制为当前外壳提供者，未成功安装、外部保存和未知编号均不处理。
+        uid = str(payload.get("download_id", ""))
+        with self._package_lock:
+            task = self._packages.get(uid)
+            if task is None:
+                return
+            pending = dict(self._settings.value("pending_package_cleanup", {}))
+            pending[uid] = {"proof": downloads.plugin_proof(task[1]), "checked": False}
+            self._settings.setValue("pending_package_cleanup", pending)
+            self._packages.pop(uid)
+        self._retry_packages()
+
+    def _retry_packages(self, attempt: int = 0) -> None:
+        """确认单与下载目录分离，锁定后限次重试，正常重启也会继续处理。"""
+        with self._package_lock:
+            if not self._healthy:
+                return
+            if attempt:
+                self._package_timer = None
+            key = "pending_package_cleanup"
+            try:
+                pending = dict(self._settings.value(key, {}))
+                if not pending:
+                    return
+                roots = [self._package_download_root()]
+                previous = getattr(self._storage, "previous_caches", None)
+                if callable(previous):
+                    roots.extend(Path(p) / "downloads" for p in previous())
+                for uid, confirmation in list(pending.items()):
+                    def mark_checked():
+                        pending[uid] = dict(confirmation, checked=True)
+                        self._settings.setValue(key, dict(pending))
+                    try:
+                        downloads.finish_plugin(tuple(roots), uid, confirmation["proof"],
+                                                confirmation["checked"] is True, mark_checked)
+                    except OSError:
+                        continue
+                    except (ValueError, TypeError, KeyError, IndexError) as exc:
+                        self._log_warning("保留已变化的插件下载：%s", exc)
+                    del pending[uid]
+                if not pending:
+                    self._settings.remove(key)
+                    return
+                self._settings.setValue(key, pending)
+            except (OSError, ValueError, TypeError, RuntimeError) as exc:
+                self._log_warning("插件下载清理暂缓：%s", exc)
+            delays = (3, 15, 60)
+            if attempt < len(delays) and self._package_timer is None and self._healthy:
+                self._package_timer = threading.Timer(delays[attempt], self._retry_packages, (attempt + 1,))
+                self._package_timer.daemon = True
+                self._package_timer.start()
+
+    def _storage_ready(self, payload: Mapping[str, Any]) -> None:
+        """内核确认主窗口启动与迁移完成后，再异步核对安装回执。"""
+        if (self._storage is None or not self._healthy or not is_frozen_build()
+                or self._cleanup_thread is not None):
+            return
+        try:
+            roots = [Path(self._storage.path("updates"))]
+            previous = getattr(self._storage, "previous_caches", None)
+            if callable(previous):
+                roots.extend(Path(root) / "updates" for root in previous())
+            receipts = Path(self._storage.path("receipts"))
+        except (OSError, ValueError, RuntimeError) as exc:
+            self._log_warning("无法确认更新目录，已保留安装包：%s", exc)
+            return
+        args = (tuple(dict.fromkeys(roots)), receipts, Path(sys.executable), self._app_version, self._flavor)
+
+        def collect() -> None:
+            self._retry_packages()
+            # Inno 的 ssDone 可能比新进程晚，且 Windows 可能尚未释放安装器。
+            for delay in (0, 3, 15, 60):
+                if self._stop_cleanup.wait(delay) or not downloads.finish_installers(*args):
+                    break
+
+        self._cleanup_thread = threading.Thread(target=collect, name="BandScope-update-cleanup")
+        self._cleanup_thread.start()
 
     # -- 插件升级影响预览与安全切换（阶段 4D） ----------------------------------
 
@@ -1436,6 +1569,11 @@ class UpdateService:
 
     def shutdown(self) -> None:
         self._healthy = False
+        self._stop_cleanup.set()
+        if self._package_timer is not None:
+            self._package_timer.cancel()
+        if self._cleanup_thread is not None:
+            self._cleanup_thread.join(timeout=2)
         controller = self._controller
         self._controller = None
         if controller is not None:

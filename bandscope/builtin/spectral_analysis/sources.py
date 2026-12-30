@@ -292,13 +292,7 @@ def capture_raw_snapshot(data: Any, *page_ids: Any) -> DataSnapshot:
                 return snapshot
         except Exception as exc:
             last_error = exc
-    try:
-        snapshot = data.capture_view_data(scope="source_raw")
-        if isinstance(snapshot, DataSnapshot):
-            return snapshot
-    except Exception as exc:
-        last_error = exc
-    raise ValueError(f"无法读取来源体数据：{last_error}")
+    raise ValueError(f"无法读取来源体数据：{last_error or '缺少来源页'}")
 
 
 def _coord_meta_from_snapshot(snapshot: Any) -> Tuple[Dict[str, str], Dict[str, str]]:
@@ -425,6 +419,7 @@ def build_home_display_snapshot(
             "time_range": list(meta["time_range"]) if meta.get("time_range") is not None else None,
             "time_interval": list(time_interval) if isinstance(time_interval, (list, tuple)) else None,
             "result_shape": tuple(int(size) for size in array.shape),
+            "array_axis_order": (1, 0) if array.ndim == 2 else (0, 1, 2),
             "axes_roles": list(roles_out),
             "has_scan_axis": bool(meta.get("time_range") is not None or meta.get("frame_index") is not None or (raw_snapshot.scan is not None and getattr(raw_snapshot.scan, "values", None) is not None)),
             "e_flipped": bool(e_flipped),

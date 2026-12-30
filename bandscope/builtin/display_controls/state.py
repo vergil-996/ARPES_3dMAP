@@ -316,8 +316,14 @@ def normalize_camera_pose(pose: Any, *, base: Optional[Mapping[str, Any]] = None
 class DisplayControlsService:
     """显示控制插件的共享状态服务（注册为 ``builtin.display_controls.state``）。"""
 
-    def __init__(self, ctx: Any = None, *, plugin_id: str = "builtin.display_controls") -> None:
+    def owns_scene_provider(self, provider: Any) -> bool:
+        """只确认本次激活注册的实例，不能用第三方声明的页型名称或标记替代。"""
+        return not self._closed and provider is not None and provider is self._scene_provider
+
+    def __init__(self, ctx: Any = None, *, plugin_id: str = "builtin.display_controls",
+                 scene_provider: Any = None) -> None:
         self._ctx = ctx
+        self._scene_provider = scene_provider
         self._plugin_id = str(plugin_id or "builtin.display_controls")
         self._lock = threading.RLock()
         self._closed = False

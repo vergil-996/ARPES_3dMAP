@@ -327,16 +327,22 @@ class _ElidedLabel(QLabel):
     def __init__(self, text="", parent=None):
         super().__init__(text, parent)
         self._full_text = str(text)
+        self.setProperty("i18nSkip", True)
         self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
 
     def set_full_text(self, text):
         self._full_text = str(text)
-        self.setToolTip(self._full_text)
+        self._elide()
+
+    def retranslate_ui(self):
         self._elide()
 
     def _elide(self):
+        from bandscope.ui.i18n import display_text
+        translated = display_text(self._full_text, "builtin.denoise")
+        self.setToolTip(translated)
         metrics = QFontMetrics(self.font())
-        super().setText(metrics.elidedText(self._full_text, Qt.ElideRight, max(0, self.width())))
+        super().setText(metrics.elidedText(translated, Qt.ElideRight, max(0, self.width())))
 
     def resizeEvent(self, event):
         super().resizeEvent(event)

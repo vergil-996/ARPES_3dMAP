@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import unittest
+from dataclasses import replace
 from types import SimpleNamespace
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -317,7 +318,7 @@ class Canvas3DAxesRenderTests(unittest.TestCase):
         self.assertEqual(set(coords), {"X", "Y", "E"})
         for role, axis in zip(("X", "Y", "E"), snapshot.axes):
             np.testing.assert_allclose(coords[role], axis.values)
-        self.assertEqual(kwargs["axis_titles"], ("Kx", "Ky", "E (eV)"))
+        self.assertEqual(kwargs["axis_titles"], ("Kx", "Ky", "E"))
         self.assertEqual(tuple(kwargs["data_bounds"]), CROP_BOUNDS)
         self.assertEqual(tuple(kwargs["full_shape"]), FULL_SHAPE)
         self.assertEqual(tuple(kwargs["spacing"]), legacy_full_spacing(FULL_SHAPE))
@@ -331,6 +332,37 @@ class Canvas3DAxesRenderTests(unittest.TestCase):
         self.assertIs(session.calls[-1][3]["show_axes"], False)
         surface.set_show_axes(True)
         self.assertIs(session.calls[-1][3]["show_axes"], True)
+
+    def test_declared_units_and_index_provenance_survive_overrides_and_reset(self):
+        state = AxisTitleState()
+        surface = BuiltinSurface3D(view_id="v3", axis_title_state=state, show_axes=True)
+        self.addCleanup(surface.dispose)
+        surface.set_page_context("p3d")
+        snapshot = _cropped_volume_snapshot()
+        surface.set_render_model(snapshot)
+        session = _enable_fake_native(surface)
+        key = axis_title_key("p3d", "3d", ("X", "Y", "E"))
+        for unit, source, label in (("meV", "file", "E (meV)"), ("eV", "file", "E (eV)"),
+                                     ("", "file", "E"), ("", "index", "E (index)"),
+                                     ("meV", "index", "E (index)")):
+            axes = (*snapshot.axes[:2], replace(snapshot.axes[2], unit=unit))
+            metadata = {**snapshot.metadata, "coord_sources": {"E": source}}
+            surface.set_render_model(replace(snapshot, axes=axes, metadata=metadata))
+            surface.refresh_axis_titles()
+            self.assertEqual(session.calls[-1][3]["axis_titles"], ("Kx", "Ky", label))
+            state.set_text(key, "E", "刻度")
+            self.assertEqual(surface._three_d_axis_titles_for_render()[2], "刻度")
+            state.set_text(key, "E", "")
+            self.assertEqual(surface._three_d_axis_titles_for_render()[2], "")
+            state.reset_text(key, "E")
+            self.assertEqual(surface._three_d_axis_titles_for_render()[2], label)
+        axes = (replace(snapshot.axes[0], unit="Å⁻¹"), replace(snapshot.axes[1], unit="1/Å"), snapshot.axes[2])
+        surface.set_render_model(replace(snapshot, axes=axes))
+        surface.refresh_axis_titles()
+        self.assertEqual(session.calls[-1][3]["axis_titles"], ("Kx (1/Angstrom)", "Ky (1/Angstrom)", "E"))
+        state.set_text(key, "X", "Custom (Å⁻¹)")
+        self.assertEqual(surface._three_d_axis_titles_for_render()[0], "Custom (Å⁻¹)")
+        self.assertEqual(axes[0].unit, "Å⁻¹")
 
     def test_service_supplies_full_coords_crop_bounds_and_drawing_spacing(self):
         kernel = HarnessKernel()
@@ -347,7 +379,7 @@ class Canvas3DAxesRenderTests(unittest.TestCase):
                 return (
                     _axis("X", full_x),
                     _axis("Y", full_y),
-                    _axis("E", full_e),
+                    replace(_axis("E", full_e), unit="meV"),
                 )
 
             def default_drawing_ratio(self, source_id):
@@ -394,8 +426,10 @@ class Canvas3DAxesRenderTests(unittest.TestCase):
         canvas.reset_three_d_axis_title_texts(view_id="v3d")
         self.assertGreaterEqual(len(session.calls), calls_before)
         self.assertEqual(
-            session.calls[-1][3]["axis_titles"], ("Kx", "Ky", "E (eV)")
+            session.calls[-1][3]["axis_titles"], ("Kx", "Ky", "E (meV)")
         )
+        self.assertEqual(canvas.three_d_axis_titles(view_id="v3d")["E"], "E (meV)")
+        self.assertEqual(canvas.three_d_axis_titles(page_id="p3d")["E"], "E (meV)")
 
     def test_offscreen_test_surface_stays_math_backend(self):
         surface = OffscreenCanvas3DTestSurface(view_id="offscreen-3d")

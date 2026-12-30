@@ -12,8 +12,10 @@ from __future__ import annotations
 
 import logging
 import math
+import threading
 import weakref
 from dataclasses import dataclass, replace
+from functools import wraps
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
@@ -55,6 +57,7 @@ from bandscope.builtin.crop_selection.geometry import (
     resize_bounds,
 )
 from bandscope.builtin.crop_selection.selection_geometry import remap_selection
+from bandscope.builtin.crop_selection.service import EVENT_SELECTION_COMMITTED, EVENT_SELECTION_PREVIEW_CHANGED
 from bandscope.builtin.crop_selection.model import (
     CROP_TOOL_ID,
     CURVE_CROP_PAGE_KINDS,
@@ -134,6 +137,7 @@ class _Gesture:
     press_viewport: Tuple[float, float]
     start_selection: Any
     last_selection: Any
+    revision: int = 0
     moved: bool = False
     handle_world: Optional[Tuple[float, float, float]] = None
     axis_press_s: Optional[float] = None
@@ -151,6 +155,44 @@ def _service_call(service: Any, name: str, *args: Any, **kwargs: Any) -> Any:
     return method(*args, **kwargs)
 
 
+def _selection_command(operation=None):
+    """先解析页和视图，再对该页执行一次正式写入。草稿和查询只解析目标。"""
+    def decorate(handler):
+        @wraps(handler)
+        def run(self, **kwargs):
+            with self._selection_lock:
+                page, view_id = self.resolve_target(kwargs.get("page_id"), kwargs.get("view_id"))
+                if page is None or (
+                    kwargs.get("source_id") is not None and kwargs["source_id"] != page.source_id
+                ):
+                    return {"ok": False, "code": "stale_target", "message": "目标页或视图不存在，或不再匹配。"}
+                pid = page.page_id
+                current = self.selection_revision(pid)
+                # Agent 的页摘要由调度端校验后转为同一次读取的选区修订。
+                # 外壳直调不能凭非空字符串宣称已校验，也允许传入从 list 读到的整数 revision。
+                expected = kwargs.get("expected_revision")
+                if expected is None:
+                    expected = kwargs.get("revision")
+                mismatch = expected is not None and (type(expected) is not int or expected != current)
+                if mismatch or (operation and pid in self._writing):
+                    return {"ok": False, "code": ErrorCode.REVISION_CONFLICT.value,
+                            "message": "页面选区已改变或正在提交，请重新读取。", "page_id": pid,
+                            "expected_revision": expected, "current_revision": current}
+                if not operation:
+                    return handler(self, page, view_id, **kwargs)
+                kwargs["expected_revision"] = expected
+                self._writing.add(pid)
+                try:
+                    result = handler(self, page, view_id, **kwargs)
+                    if result.get("ok"):
+                        result["revision"] = self._commit_revision(pid, operation, view_id)
+                    return result
+                finally:
+                    self._writing.discard(pid)
+        return run
+    return decorate
+
+
 class CropSelectionManager:
     """裁剪与框选工具共享的状态与交互协调器。"""
 
@@ -166,7 +208,34 @@ class CropSelectionManager:
         self._gestures: Dict[str, _Gesture] = {}
         self._buttons: Dict[str, List[Any]] = {}
         self._draft_selections = None
+        # 创建序号只用于识别同名新框。正式修订覆盖增删、改名、几何与活动框。
+        self._selection_lock = threading.RLock()
+        self._revisions: Dict[str, int] = {}
+        self._writing = set()
         self._disposed = False
+
+    def selection_revision(self, page_id):
+        return self._revisions.get(page_id, 0)
+
+    def _commit_revision(self, page_id, operation, view_id=None):
+        revision = self.selection_revision(page_id) + 1
+        self._revisions[page_id] = revision
+        store = self.selection_controller.page_selections
+        self._publish(EVENT_SELECTION_COMMITTED, {
+            "page_id": page_id, "view_id": view_id or None, "op": operation, "revision": revision,
+            "active_id": store.active_id(page_id), "count": len(store.entries_for_page(page_id)),
+        })
+        return revision
+
+    def _on_ui_commit(self, page_id, operation):
+        with self._selection_lock:
+            if self._disposed or not page_id or page_id in self._writing:
+                return
+            self._writing.add(page_id)
+            try:
+                self._commit_revision(page_id, operation, self._view_id_for_page(page_id))
+            finally:
+                self._writing.discard(page_id)
 
     def _draft_store(self):
         if self._draft_selections is None:
@@ -185,15 +254,15 @@ class CropSelectionManager:
         )
 
         crop = CropController()
-        selection = SelectionBoxController()
+        selection = SelectionBoxController(prepare_edit=self._prepare_selection_edit)
         crop.selection_changed.connect(self._on_crop_selection_changed)
         crop.apply_requested.connect(self._on_crop_apply_requested)
         crop.popup.cancel_requested.connect(lambda: self.handle_escape(self._crop_view_id()))
         selection.selection_changed.connect(self._on_selection_changed)
         selection.entries_changed.connect(self._on_selection_entries_changed)
+        selection.committed.connect(self._on_ui_commit)
         # 浮窗编辑直接写回控制器；路径页需在写回后重算 same-sample 逻辑锚。
         crop.popup.edited.connect(self._on_crop_popup_edited)
-        selection.popup.edited.connect(self._on_selection_popup_edited)
         self._crop_controller = crop
         self._selection_controller = selection
         self._controllers_ready = True
@@ -226,6 +295,29 @@ class CropSelectionManager:
                 self.logger.debug("发布插件事件失败：%s", topic, exc_info=True)
 
     # ------------------------------------------------------------------ 视图与页面查询
+    def resolve_target(self, page_id=None, view_id=None):
+        """显式页可处于后台且未挂载。显式视图必须仍绑定请求页。"""
+        if self._disposed:
+            return None, None
+        if view_id is not None:
+            page = self._page_for_view(str(view_id)) if view_id else None
+            if page_id is not None and getattr(page, "page_id", None) != page_id:
+                return None, None
+            return page, str(view_id)
+        if page_id is None:
+            active = self.active_view_id()
+            if active:
+                return self._page_for_view(active), active
+            page = _service_call(self._service(CORE_WORKSPACE), "active_page")
+        else:
+            page = self._page_by_id(page_id) if page_id else None
+        if page is None:
+            return None, None
+        vid = self._view_id_for_page(page.page_id)
+        if vid and getattr(self._page_for_view(vid), "page_id", None) != page.page_id:
+            vid = None
+        return page, vid
+
     def active_view_id(self) -> Optional[str]:
         workspace = self._service(CORE_WORKSPACE)
         try:
@@ -286,7 +378,7 @@ class CropSelectionManager:
         data = self._service(CORE_DATA)
         canvas = self._service(CORE_CANVAS)
         snapshot = None
-        if canvas is not None:
+        if canvas is not None and view_id:
             capture = getattr(canvas, "capture_view_snapshot", None)
             if callable(capture):
                 try:
@@ -300,7 +392,7 @@ class CropSelectionManager:
                 snapshot = _service_call(
                     data,
                     "capture_view_data",
-                    view_id=view_id,
+                    view_id=view_id or None,
                     page_id=str(getattr(page, "page_id", "") or ""),
                     scope="displayed_current",
                 )
@@ -1097,13 +1189,19 @@ class CropSelectionManager:
                 return []
             page_selections = self._selection_controller.page_selections
             active_id = page_selections.active_id(state.page_id)
+            gesture = self._gestures.get(state.view_id)
+            if gesture is not None and gesture.revision == self.selection_revision(state.page_id):
+                active_id = gesture.selection_id
+            else:
+                gesture = None
             for entry in page_selections.entries_for_page(state.page_id):
                 if entry.selection is None:
                     continue
+                preview = gesture is not None and entry.selection_id == gesture.selection_id
                 boxes.append(
                     (
                         int(entry.selection_id),
-                        entry.selection,
+                        gesture.last_selection if preview else entry.selection,
                         str(entry.label),
                         bool(entry.selection_id == active_id),
                     )
@@ -1192,6 +1290,7 @@ class CropSelectionManager:
         page_id = str(payload.get("page_id") or "")
         if not page_id:
             return
+        self._revisions.pop(page_id, None)
         if self._controllers_ready:
             try:
                 self._crop_controller.remove_page(page_id)
@@ -1234,6 +1333,9 @@ class CropSelectionManager:
         for view_id, state in list(self._views.items()):
             if state.page_id != page_id:
                 continue
+            if state.tool_id == SELECTION_TOOL_ID and self._gestures.pop(view_id, None) is not None:
+                self.selection_controller.preview_id = None
+                self.refresh_overlay(view_id)
             page = self._page_for_view(view_id) or self._page_by_id(page_id)
             if page is None or not (
                 self._is_path_slice_page(page) or getattr(page, "page_kind", "") in CURVE_CROP_PAGE_KINDS
@@ -1413,31 +1515,20 @@ class CropSelectionManager:
             crop.set_selection(prepared, notify=True)
             self.refresh_overlay(state.view_id)
 
-    def _on_selection_popup_edited(self) -> None:
-        if self._disposed or not self._controllers_ready:
-            return
-        controller = self._selection_controller
-        state = self._state_for_page_id(getattr(controller, "page_id", None))
+    def _prepare_selection_edit(self, page_id, selection):
+        """在一次正式提交前计算路径锚点，避免先发布旧锚再更新一次。"""
+        state = self._state_for_page_id(page_id)
         if state is None or state.context is None or not self._is_path_slice_page(state.page):
-            return
-        page = self._page_for_view(state.view_id) or state.page
+            return selection
+        page = self._page_for_view(state.view_id)
+        if page is None or page.page_id != page_id:
+            return None
         fresh = self._capture_context_for_page(state.view_id, page)
         if fresh is not None and not self._same_path_context(state.context, fresh):
             state.page = page
-            state.page_id = str(getattr(page, "page_id", "") or state.page_id)
             state.context = fresh
             self._sync_controller_for_view(state, create_default=False, normalize=False)
-        selection_id = controller.active_selection_id
-        entry = controller.entry(selection_id) if selection_id is not None else None
-        if entry is None or entry.selection is None:
-            return
-        prepared = self._prepare_path_selection(
-            state.page, state.context, entry.selection, explicit_edit=True
-        )
-        if prepared is not None and prepared != entry.selection:
-            # 控制器 commit_edits 已发过携带旧锚的变更；重算锚后必须再发一次一致状态。
-            controller.update_selection(selection_id, prepared, notify=True)
-            self.refresh_overlay(state.view_id)
+        return self._prepare_path_selection(page, state.context, selection, explicit_edit=True)
 
     def _on_crop_apply_requested(self, operation: str) -> None:
         if self._disposed:
@@ -1547,6 +1638,9 @@ class CropSelectionManager:
             return EventAction.PASS_THROUGH
         event_page_id = str(getattr(event, "page_id", "") or "")
         if event_page_id and event_page_id != state.page_id:
+            if getattr(self._page_for_view(view_id), "page_id", None) != event_page_id:
+                return EventAction.PASS_THROUGH
+            self._gestures.pop(view_id, None)
             if not self._refresh_state_page(state, event_page_id):
                 return EventAction.PASS_THROUGH
         if state.context is None:
@@ -1598,9 +1692,9 @@ class CropSelectionManager:
                 if fallback is None:
                     return EventAction.PASS_THROUGH
                 data = tuple(float(v) for v in fallback)
-            self._activate_selection_id(state, selection_id)
             gesture = _Gesture(
                 tool_id=state.tool_id,
+                revision=self.selection_revision(state.page_id),
                 selection_id=selection_id,
                 target_kind=self._target_kind(state),
                 handle=handle_name,
@@ -1611,6 +1705,9 @@ class CropSelectionManager:
                 last_selection=selection,
             )
             self._gestures[view_id] = gesture
+            if state.tool_id == SELECTION_TOOL_ID:
+                self.selection_controller.preview_id = selection_id
+                self.refresh_overlay(view_id)
             return EventAction.CONSUME
         if phase == "move":
             gesture = self._gestures.get(view_id)
@@ -1698,7 +1795,6 @@ class CropSelectionManager:
             selection = self._selection_for_state(state, selection_id)
             if selection is None:
                 return EventAction.PASS_THROUGH
-            self._activate_selection_id(state, selection_id)
             layout = handle_layout(selection.bounds, "3d")
             handle_data = layout.get(handle_name) or layout.get("c")
             coords = (state.context or {}).get("coords") or {}
@@ -1747,6 +1843,7 @@ class CropSelectionManager:
 
             gesture = _Gesture(
                 tool_id=state.tool_id,
+                revision=self.selection_revision(state.page_id),
                 selection_id=selection_id,
                 target_kind=self._target_kind(state),
                 handle=handle_name,
@@ -1762,6 +1859,9 @@ class CropSelectionManager:
                 plane_press_world=plane_press_world,
             )
             self._gestures[view_id] = gesture
+            if state.tool_id == SELECTION_TOOL_ID:
+                self.selection_controller.preview_id = selection_id
+                self.refresh_overlay(view_id)
             return EventAction.CONSUME
         if phase == "move":
             gesture = self._gestures.get(view_id)
@@ -2062,7 +2162,9 @@ class CropSelectionManager:
 
     def _apply_gesture_update(self, state: _ViewToolState, gesture: _Gesture, data: Sequence[float]) -> None:
         view_kind = self._view_kind(state)
-        selection = self._selection_for_state(state, gesture.selection_id)
+        if state.tool_id == SELECTION_TOOL_ID and gesture.revision != self.selection_revision(state.page_id):
+            return
+        selection = gesture.last_selection
         if selection is None:
             return
         base = gesture.start_selection
@@ -2109,6 +2211,14 @@ class CropSelectionManager:
         if updated == selection:
             return
         gesture.last_selection = updated
+        if state.tool_id == SELECTION_TOOL_ID:
+            # 预览只绘制在本视图上，不改正式 PageSelections，取消也不需要写回。
+            self._publish(EVENT_SELECTION_PREVIEW_CHANGED, {
+                "page_id": state.page_id, "view_id": state.view_id, "selection_id": gesture.selection_id,
+                "bounds": list(updated.bounds), "revision": gesture.revision, "preview": True,
+            })
+            self.refresh_overlay(state.view_id)
+            return
         changed = self._update_selection(
             state, gesture.selection_id, updated, notify=False, recompute_logical=True
         )
@@ -2152,6 +2262,25 @@ class CropSelectionManager:
         return bool(controller.update_selection(target_id, selection, notify=notify))
 
     def _commit_gesture(self, state: _ViewToolState, gesture: _Gesture) -> None:
+        if state.tool_id == SELECTION_TOOL_ID:
+            with self._selection_lock:
+                self.selection_controller.preview_id = None
+                if (gesture.revision != self.selection_revision(state.page_id)
+                        or state.page_id in self._writing
+                        or getattr(self._page_for_view(state.view_id), "page_id", None) != state.page_id):
+                    self.refresh_overlay(state.view_id)
+                    return
+                controller = self.selection_controller
+                if controller.page_id != state.page_id:
+                    self._sync_controller_for_view(state)
+                if gesture.last_selection != gesture.start_selection:
+                    controller.activate_selection(gesture.selection_id, notify=False)
+                    self._update_selection(state, gesture.selection_id, gesture.last_selection,
+                                           notify=True, recompute_logical=True)
+                else:
+                    self._activate_selection_id(state, gesture.selection_id)
+                self.refresh_overlay(state.view_id)
+            return
         selection = self._selection_for_state(state, gesture.selection_id)
         if selection is None:
             return
@@ -2164,6 +2293,10 @@ class CropSelectionManager:
     def _cancel_gesture(self, view_id: str, state: _ViewToolState) -> None:
         gesture = self._gestures.pop(view_id, None)
         if gesture is None:
+            return
+        if state.tool_id == SELECTION_TOOL_ID:
+            self.selection_controller.preview_id = None
+            self.refresh_overlay(view_id)
             return
         selection = self._selection_for_state(state, gesture.selection_id)
         if selection is not None and selection != gesture.start_selection:
@@ -2466,8 +2599,11 @@ class CropSelectionManager:
                 pass
         return bool(removed)
 
-    def command_apply_crop(self, **kwargs: Any) -> Dict[str, Any]:
-        view_id = kwargs.get("view_id")
+    @_selection_command()
+    def command_apply_crop(self, page, vid, **kwargs: Any) -> Dict[str, Any]:
+        if not vid:
+            return {"ok": False, "code": ErrorCode.VIEW_NOT_FOUND.value, "message": "裁剪需要目标页的视图。"}
+        view_id = vid
         result = self.execute_crop(
             str(view_id) if view_id else None,
             "erase" if bool(kwargs.get("erase")) else "crop",
@@ -2480,10 +2616,10 @@ class CropSelectionManager:
     def command_apply_erase(self, **kwargs: Any) -> Dict[str, Any]:
         return self.command_apply_crop(**dict(kwargs, erase=True))
 
-    def command_list_selections(self, **kwargs: Any) -> Dict[str, Any]:
-        view_id = str(kwargs.get("view_id") or self.active_view_id() or "")
-        page = self._page_for_view(view_id) if view_id else None
-        page_id = str(kwargs.get("page_id") or getattr(page, "page_id", "") or "")
+    @_selection_command()
+    def command_list_selections(self, page, vid, **kwargs: Any) -> Dict[str, Any]:
+        page_id = page.page_id
+        view_id = vid
         entries: List[Dict[str, Any]] = []
         active_id = None
         creation_revision = 0
@@ -2509,6 +2645,7 @@ class CropSelectionManager:
             "page_id": page_id or None,
             "active_id": active_id,
             "creation_revision": creation_revision,
+            "revision": self.selection_revision(page_id),
             "entries": entries,
         }
 
@@ -2566,9 +2703,39 @@ class CropSelectionManager:
         on_error_clear: bool = False,
     ) -> Dict[str, Any]:
         """把指定页面的框选条目与裁剪草稿换算到新坐标；clear 清空。"""
+        return self._commit_geometry(page_ids, "remap", lambda pages: self._remap_geometry(
+            pages, old_coords, new_coords, clear=clear, on_error_clear=on_error_clear,
+        ))
+
+    def _commit_geometry(self, page_ids, operation, apply):
+        # 同一个页面可能通过多个视图出现在调用方列表中。必须先去重和逐页核对再整体换算。
         if self._disposed:
             return {"ok": False, "code": ErrorCode.STALE_INSTANCE.value, "message": "插件实例已停用。"}
-        pages = [page_id for page_id in (page_ids or ()) if page_id is not None]
+        if isinstance(page_ids, (str, bytes)):
+            return {"ok": False, "code": ErrorCode.INVALID_PARAMS.value, "message": "请提供页面编号列表。"}
+        page_ids = tuple(page_ids or ())
+        if any(not isinstance(pid, str) or not pid for pid in page_ids):
+            return {"ok": False, "code": ErrorCode.INVALID_PARAMS.value, "message": "页面编号无效。"}
+        pages = list(dict.fromkeys(page_ids))
+        with self._selection_lock:
+            if any(not pid or self._page_by_id(pid) is None for pid in pages):
+                return {"ok": False, "code": "stale_target", "message": "目标页面已不存在。"}
+            if self._writing.intersection(pages):
+                return {"ok": False, "code": ErrorCode.REVISION_CONFLICT.value, "message": "选区正在提交。"}
+            self._writing.update(pages)
+            try:
+                result = apply(pages)
+                if result.get("ok"):
+                    result["revisions"] = {
+                        pid: self._commit_revision(pid, operation, self._view_id_for_page(pid)) for pid in pages
+                    }
+                    if isinstance(result.get("snapshot"), dict):
+                        result["snapshot"]["post_revisions"] = dict(result["revisions"])
+                return result
+            finally:
+                self._writing.difference_update(pages)
+
+    def _remap_geometry(self, pages, old_coords, new_coords, *, clear, on_error_clear):
         if not pages:
             return {"ok": True, "remapped": 0, "cleared": 0, "snapshot": None}
         self._ensure_controllers()
@@ -2602,6 +2769,16 @@ class CropSelectionManager:
             selection_result = selection.remap_page_selections(
                 target_pages, mapper, clear=bool(clear)
             )
+            # 临时框与正式框用同一组旧轴、新轴。路径页保留自身的采样锚。
+            if clear:
+                selection_result["cleared"] += self._clear_draft_store_pages(target_pages)
+            elif self._draft_selections is not None:
+                for pid in target_pages:
+                    for entry in self._draft_selections.entries_for_page(pid):
+                        mapped = mapper(entry.selection)
+                        if mapped != entry.selection:
+                            self._draft_selections.replace_selection(pid, entry.selection_id, mapped)
+                            selection_result["remapped"] += 1
             path_cleared = 0
             if clear and path_pages:
                 path_draft_result = crop.remap_drafts(path_pages, mapper, clear=True)
@@ -2672,7 +2849,6 @@ class CropSelectionManager:
             return {"ok": False, "code": ErrorCode.STALE_INSTANCE.value, "message": "插件实例已停用。"}
         if not isinstance(snapshot, Mapping):
             return {"ok": True}
-        self._ensure_controllers()
         draft_snapshot = snapshot.get("draft")
         selection_snapshot = snapshot.get("selection")
         draft_store_snapshot = snapshot.get("draft_store")
@@ -2683,15 +2859,24 @@ class CropSelectionManager:
         draft_store_snapshot = (
             dict(draft_store_snapshot) if isinstance(draft_store_snapshot, Mapping) else {}
         )
-        self._crop_controller.restore_drafts(draft_snapshot)
-        self._selection_controller.restore_page_selections(selection_snapshot)
-        if draft_store_snapshot:
-            self._restore_draft_store_geometry(draft_store_snapshot)
-        page_ids = list(dict.fromkeys(
-            list(draft_snapshot) + list(selection_snapshot) + list(draft_store_snapshot)
-        ))
-        self._refresh_overlays_for_page_ids(page_ids)
-        return {"ok": True}
+
+        def restore(pages):
+            expected = snapshot.get("post_revisions")
+            if isinstance(expected, Mapping) and any(
+                expected.get(pid) != self.selection_revision(pid) for pid in pages
+            ):
+                return {"ok": False, "code": ErrorCode.REVISION_CONFLICT.value,
+                        "message": "换算后选区已有新提交，拒绝覆盖。"}
+            self._ensure_controllers()
+            self._crop_controller.restore_drafts(draft_snapshot)
+            self._selection_controller.restore_page_selections(selection_snapshot)
+            if draft_store_snapshot:
+                self._restore_draft_store_geometry(draft_store_snapshot)
+            self._refresh_overlays_for_page_ids(pages)
+            return {"ok": True}
+
+        page_ids = list(draft_snapshot) + list(selection_snapshot) + list(draft_store_snapshot)
+        return self._commit_geometry(page_ids, "restore", restore)
 
     def command_remap_selections(self, **kwargs: Any) -> Dict[str, Any]:
         return self.remap_page_geometry(
@@ -2786,17 +2971,18 @@ class CropSelectionManager:
         try:
             # Publish before activation so the tool never creates a default box.
             with controller.page_selections.add_batch(page_id, boxes, names=names) as ids:
-                state = self._views.get(view_id)
-                if state is None or state.tool_id != SELECTION_TOOL_ID:
-                    if not self._service(CORE_CANVAS).activate_tool(view_id, SELECTION_TOOL_ID):
-                        raise RuntimeError("框选工具未激活")
-                state = self._views.get(view_id)
-                if state is None or state.page_id != page_id:
-                    raise RuntimeError("目标页面已切换")
-                self._sync_controller_for_view(state)
+                if view_id and self.active_view_id() == view_id:
+                    state = self._views.get(view_id)
+                    if state is None or state.tool_id != SELECTION_TOOL_ID:
+                        if not self._service(CORE_CANVAS).activate_tool(view_id, SELECTION_TOOL_ID):
+                            raise RuntimeError("框选工具未激活")
+                    state = self._views.get(view_id)
+                    if state is None or state.page_id != page_id:
+                        raise RuntimeError("目标页面已切换")
+                    self._sync_controller_for_view(state)
                 controller._refresh_after_geometry_change([page_id])
-                self.refresh_overlay(view_id)
-                if getattr(self._page_for_view(view_id), "page_id", None) != page_id:
+                self._refresh_overlays_for_page_ids([page_id])
+                if self.resolve_target(page_id, view_id)[0] is None:
                     raise RuntimeError("目标页面已切换")
         except Exception:
             self.logger.warning("批量框选失败", exc_info=True)
@@ -2812,24 +2998,11 @@ class CropSelectionManager:
             "bounds": [list(box.bounds) for box in boxes],
         }
 
-    def command_add_selection(self, **kwargs: Any) -> Dict[str, Any]:
-        view_id = str(kwargs.get("view_id") or self.active_view_id() or "")
-        if not view_id:
-            return {"ok": False, "code": ErrorCode.NO_SOURCE_PAGE.value, "message": "当前没有活动视图。", "selection_id": None}
-        # 允许显式指定视图时先激活该视图。
-        workspace = self._service(CORE_WORKSPACE)
-        if kwargs.get("view_id") and workspace is not None:
-            try:
-                workspace.activate_view(view_id)
-            except Exception:
-                pass
-        if self.active_view_id() != view_id:
-            return {"ok": False, "code": ErrorCode.NO_SOURCE_PAGE.value, "message": "目标视图未激活。"}
-        page = self._page_for_view(view_id)
-        if "page_id" in kwargs and kwargs["page_id"] != getattr(page, "page_id", None):
-            return {"ok": False, "code": "stale_target", "message": "视图页面已变化。"}
+    @_selection_command("add")
+    def command_add_selection(self, page, vid, **kwargs: Any) -> Dict[str, Any]:
+        view_id = vid
         full_axes = kwargs.get("full_axes")
-        if "bounds" in kwargs or "batch_bounds" in kwargs:
+        if kwargs.get("bounds") is not None or "batch_bounds" in kwargs:
             context = self._capture_context_for_page(view_id, page)
             full = selection_for(context, e_flip=bool((context or {}).get("e_flip")))
             try:
@@ -2837,8 +3010,9 @@ class CropSelectionManager:
                     batch = kwargs["batch_bounds"]
                     if ("bounds" in kwargs or not isinstance(batch, (tuple, list))
                             or not 1 <= len(batch) <= 16
-                            or not all(kwargs.get(k) for k in ("view_id", "page_id", "revision"))):
-                        raise ValueError("批量框选需要 view_id、page_id、revision 及 1–16 组边界。")
+                            or not kwargs.get("page_id")
+                            or kwargs.get("expected_revision") is None):
+                        raise ValueError("批量框选需要 page_id、当前选区修订及 1–16 组边界。")
                     names = kwargs.get("names")
                     if names is not None:
                         if not isinstance(names, (tuple, list)) or len(names) != len(batch):
@@ -2858,6 +3032,15 @@ class CropSelectionManager:
             return {"ok": False, "code": ErrorCode.INVALID_PARAMS.value,
                     "message": "请显式提供 bounds 或 batch_bounds，禁止空参数创建默认框。"}
 
+        # 兼容只传视图、请求打开交互默认框的旧命令。显式坐标写入不切焦点。
+        if kwargs.get("view_id") and view_id != self.active_view_id():
+            workspace = self._service(CORE_WORKSPACE)
+            receipt = _service_call(workspace, "activate_view", view_id)
+            if not getattr(receipt, "ok", False) or self.resolve_target(page.page_id, view_id)[0] is None:
+                return {"ok": False, "code": "stale_target", "message": "无法激活目标视图。"}
+        if not view_id or view_id != self.active_view_id():
+            return {"ok": False, "code": ErrorCode.INVALID_PARAMS.value,
+                    "message": "后台页面需要显式提供框选边界。"}
         selection_id = self.menu_add_selection()
         state = self._views.get(view_id)
         return {
@@ -2869,14 +3052,11 @@ class CropSelectionManager:
             "selection_id": selection_id,
         }
 
-    def command_draft_selections(self, **kwargs: Any) -> Dict[str, Any]:
+    @_selection_command()
+    def command_draft_selections(self, page, vid, **kwargs: Any) -> Dict[str, Any]:
         """临时选区草稿增删改查/命名/激活（不改动正式 PageSelections 与画布焦点）。"""
         op = str(kwargs.get("op") or "list").strip().lower()
-        view_id = str(kwargs.get("view_id") or self.active_view_id() or "")
-        page = self._page_for_view(view_id) if view_id else None
-        page_id = str(kwargs.get("page_id") or getattr(page, "page_id", "") or "")
-        if not page_id:
-            return {"ok": False, "code": ErrorCode.NO_SOURCE_PAGE.value, "message": "找不到目标页面。"}
+        page_id, view_id = page.page_id, vid
         store = self._draft_store()
 
         def _serialize() -> List[Dict[str, Any]]:
@@ -2988,23 +3168,10 @@ class CropSelectionManager:
                 return {"ok": False, "code": ErrorCode.INVALID_PARAMS.value, "message": str(exc) or "临时选区边界无效。"}
         return {"ok": False, "code": ErrorCode.INVALID_PARAMS.value, "message": f"不支持的临时选区操作：{op}"}
 
-    def command_commit_draft_selections(self, **kwargs: Any) -> Dict[str, Any]:
-        """将当前页面的全部临时选区草稿原子提交为正式选区并清空草稿。"""
-        view_id = str(kwargs.get("view_id") or self.active_view_id() or "")
-        if not view_id:
-            return {"ok": False, "code": ErrorCode.NO_SOURCE_PAGE.value, "message": "当前没有活动视图。"}
-        workspace = self._service(CORE_WORKSPACE)
-        if kwargs.get("view_id") and workspace is not None:
-            try:
-                workspace.activate_view(view_id)
-            except Exception:
-                pass
-        if self.active_view_id() != view_id:
-            return {"ok": False, "code": ErrorCode.NO_SOURCE_PAGE.value, "message": "目标视图未激活。"}
-        page = self._page_for_view(view_id)
-        page_id = str(kwargs.get("page_id") or getattr(page, "page_id", "") or "")
-        if not page_id or page_id != getattr(page, "page_id", None):
-            return {"ok": False, "code": "stale_target", "message": "视图页面已变化。"}
+    @_selection_command("commit_draft")
+    def command_commit_draft_selections(self, page, vid, **kwargs: Any) -> Dict[str, Any]:
+        """将指定页的全部临时选区草稿原子提交为正式选区并清空草稿。"""
+        page_id, view_id = page.page_id, vid
         store = self._draft_store()
         entries = list(store.entries_for_page(page_id))
         if not entries:
@@ -3017,15 +3184,12 @@ class CropSelectionManager:
             result["committed_from_draft"] = True
         return result
 
-    def command_update_selection(self, **kwargs: Any) -> Dict[str, Any]:
-        view_id = str(kwargs.get("view_id") or self.active_view_id() or "")
-        page = self._page_for_view(view_id) if view_id else None
-        page_id = str(kwargs.get("page_id") or getattr(page, "page_id", "") or "")
-        if not page_id:
-            return {"ok": False, "code": ErrorCode.NO_SOURCE_PAGE.value, "message": "找不到目标页面。"}
-        if page is None:
-            workspace = self._service(CORE_WORKSPACE)
-            page = _service_call(workspace, "get_page", page_id)
+    @_selection_command("update")
+    def command_update_selection(self, page, vid, **kwargs: Any) -> Dict[str, Any]:
+        return self._edit_selection(page, vid, kwargs)
+
+    def _edit_selection(self, page, vid, kwargs):
+        page_id, view_id = page.page_id, vid
         sid = kwargs.get("selection_id")
         self._ensure_controllers()
         store = self._selection_controller.page_selections
@@ -3060,20 +3224,15 @@ class CropSelectionManager:
             "bounds": updated_bounds or (list(entry.selection.bounds) if entry and entry.selection else None),
         }
 
-    def command_rename_selection(self, **kwargs: Any) -> Dict[str, Any]:
+    @_selection_command("rename")
+    def command_rename_selection(self, page, vid, **kwargs: Any) -> Dict[str, Any]:
         if "name" not in kwargs or not isinstance(kwargs.get("name"), str):
             return {"ok": False, "code": ErrorCode.INVALID_PARAMS.value, "message": "请提供有效的选区名称。"}
-        return self.command_update_selection(
-            view_id=kwargs.get("view_id"),
-            page_id=kwargs.get("page_id"),
-            selection_id=kwargs.get("selection_id"),
-            name=kwargs.get("name"),
-        )
+        return self._edit_selection(page, vid, {"selection_id": kwargs.get("selection_id"), "name": kwargs["name"]})
 
-    def command_remove_selection(self, **kwargs: Any) -> Dict[str, Any]:
-        view_id = str(kwargs.get("view_id") or self.active_view_id() or "")
-        page = self._page_for_view(view_id) if view_id else None
-        page_id = str(kwargs.get("page_id") or getattr(page, "page_id", "") or "")
+    @_selection_command("remove")
+    def command_remove_selection(self, page, vid, **kwargs: Any) -> Dict[str, Any]:
+        page_id = page.page_id
         sid = kwargs.get("selection_id")
         if not page_id or type(sid) is not int:
             return {"ok": False, "code": ErrorCode.INVALID_PARAMS.value, "message": "请提供有效的页面与选区编号。"}
@@ -3091,12 +3250,9 @@ class CropSelectionManager:
             "remaining_ids": [e.selection_id for e in store.entries_for_page(page_id)],
         }
 
-    def command_clear_selections(self, **kwargs: Any) -> Dict[str, Any]:
-        view_id = str(kwargs.get("view_id") or self.active_view_id() or "")
-        page = self._page_for_view(view_id) if view_id else None
-        page_id = str(kwargs.get("page_id") or getattr(page, "page_id", "") or "")
-        if not page_id:
-            return {"ok": False, "code": ErrorCode.NO_SOURCE_PAGE.value, "message": "找不到目标页面。"}
+    @_selection_command("clear")
+    def command_clear_selections(self, page, vid, **kwargs: Any) -> Dict[str, Any]:
+        page_id = page.page_id
         self._ensure_controllers()
         store = self._selection_controller.page_selections
         removed = len(store.entries_for_page(page_id))
@@ -3105,10 +3261,9 @@ class CropSelectionManager:
         self._refresh_overlays_for_page_ids([page_id])
         return {"ok": True, "page_id": page_id, "removed_count": removed}
 
-    def command_activate_selection(self, **kwargs: Any) -> Dict[str, Any]:
-        view_id = str(kwargs.get("view_id") or self.active_view_id() or "")
-        page = self._page_for_view(view_id) if view_id else None
-        page_id = str(kwargs.get("page_id") or getattr(page, "page_id", "") or "")
+    @_selection_command("activate")
+    def command_activate_selection(self, page, vid, **kwargs: Any) -> Dict[str, Any]:
+        page_id = page.page_id
         sid = kwargs.get("selection_id")
         if not page_id or (sid is not None and type(sid) is not int):
             return {"ok": False, "code": ErrorCode.INVALID_PARAMS.value, "message": "请提供有效的页面与选区编号。"}
@@ -3137,6 +3292,7 @@ class CropSelectionManager:
         self._views.clear()
         self._remembered_views.clear()
         self._gestures.clear()
+        self._revisions.clear()
         self._buttons.clear()
         if self._controllers_ready:
             try:
@@ -3153,6 +3309,7 @@ class CropSelectionManager:
                 pass
             try:
                 self._selection_controller.entries_changed.disconnect(self._on_selection_entries_changed)
+                self._selection_controller.committed.disconnect(self._on_ui_commit)
             except Exception:
                 pass
             try:

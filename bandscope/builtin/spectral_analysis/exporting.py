@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import copy
+import csv
 import datetime
 import io
 import os
 import re
-import tempfile
 import uuid
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
@@ -15,6 +15,7 @@ import numpy as np
 
 from bandscope.contracts.errors import ContractError, ErrorCode
 from bandscope.contracts.persistence import ExportPayload
+from bandscope.exporting.publication_text import provider_language
 from bandscope.core.result_1d import (
     CURVE_METADATA_KEYS,
     LAYOUT_CURVES,
@@ -38,6 +39,8 @@ from .common import (
     PAGE_KIND_ENERGY_DOS,
     PAGE_KIND_GENERIC_CURVES,
     PAGE_KIND_LOG_CURVE,
+    PAGE_KIND_SLICE_DOS,
+    PAGE_KIND_SECOND_DERIVATIVE,
     canonical_kind,
     page_params,
 )
@@ -223,18 +226,22 @@ def _normalize_scope_value(value: Any) -> Any:
 def scope_metadata_for_page(page: Any) -> Dict[str, Any]:
     params = page_params(page)
     scope = params.get("source_scope_metadata")
+    result = {}
     if isinstance(scope, Mapping) and scope:
         result = {
             str(key): _normalize_scope_value(value)
             for key, value in scope.items()
             if value is not None
         }
-        if result:
-            return result
-    return {
-        "data_scope_id": np.asarray(["full"]),
-        "data_scope_label": np.asarray(["完整数据"]),
-    }
+    if not result:
+        result = {
+            "data_scope_id": np.asarray(["full"]),
+            "data_scope_label": np.asarray(["完整数据"]),
+        }
+    # 身份随配方重开重新绑定。无源页保留空来源，绝不引用活动源。
+    for key in ("source_id", "page_id"):
+        result[key] = np.asarray([str(getattr(page, key, "") or "")])
+    return result
 
 
 def safe_filename(title: Any, fallback: str = "result") -> str:
@@ -284,8 +291,9 @@ def build_1d_model(
         or (legacy_kind if legacy_kind in common.COMPARABLE_PAGE_KINDS else "")
     )
     x_axis_key = _axis_key_for_context(kind, context)
-    xlabel = str(context.get("xlabel") or "")
-    ylabel = str(context.get("ylabel") or "Intensity (a.u.)")
+    xlabel = common.label_with_unit(str(context.get("xlabel") or ""), str(context.get("x_unit") or ""))
+    ylabel = common.label_with_unit(str(context.get("ylabel") or "Intensity (a.u.)"),
+                                    str(context.get("y_unit") or ""))
     title = str(context.get("title") or getattr(page, "title", "") or "")
     curves_source = [context] if view == "1d" else list(context.get("curves") or ())
     curves: List[CurveSeries1D] = []
@@ -316,7 +324,10 @@ def build_1d_model(
             and bool(np.allclose(curve.x_raw, first_x, rtol=1e-9, atol=1e-12))
             for curve in curves
         )
-        layout = LAYOUT_CURVES if shared else LAYOUT_UNSUPPORTED
+        if policy == "per_curve":
+            layout = LAYOUT_INDEXED
+        else:
+            layout = LAYOUT_CURVES if shared else LAYOUT_UNSUPPORTED
     elif kind == PAGE_KIND_LOG_CURVE:
         if view == "1d" or len(curves) == 1:
             layout = LAYOUT_SINGLE
@@ -325,9 +336,11 @@ def build_1d_model(
         else:
             layout = LAYOUT_UNSUPPORTED
     elif kind == PAGE_KIND_CURVE_COMPARISON:
-        if source_kind == PAGE_KIND_EDC and policy == "per_curve":
+        # A comparison can contain time traces or momentum profiles as well
+        # as EDCs. Keep per-curve axes separate and never resample to fit CSV.
+        if policy == "per_curve":
             layout = LAYOUT_INDEXED
-        elif source_kind == PAGE_KIND_EDC and policy == "shared":
+        elif policy == "shared":
             first_x = curves[0].x_raw
             shared = all(
                 curve.x_raw.size == first_x.size
@@ -422,7 +435,14 @@ def build_1d_export_data(
             "该 1D 结果页不支持数值导出。",
         )
     export_data, primary = build_1d_data_export_payload(model)
-    return dict(export_data), primary
+    payload = dict(export_data)
+    if model.export_layout == LAYOUT_INDEXED and (
+            context.get("curve_group") or model.page_kind == PAGE_KIND_CURVE_COMPARISON):
+        payload["curve_labels"] = np.asarray([str(curve.label) for curve in model.curves])
+    for key in ("x_unit", "y_unit"):
+        if context.get(key):
+            payload[key] = np.asarray([str(context[key])])
+    return payload, primary
 
 
 def build_map_export_data(context: Mapping[str, Any]) -> Dict[str, Any]:
@@ -525,6 +545,21 @@ def figure_export_payload(
     )
 
 
+def _automatic_1d_labels(page: Any, context: Mapping[str, Any]) -> Tuple[str, ...]:
+    """Foreign analysis results can declare arbitrary names, even 'Intensity'."""
+    if context.get("declared_axis_labels"):
+        return ()
+    kind = canonical_kind(getattr(page, "page_kind", ""))
+    if kind in (PAGE_KIND_EDC, PAGE_KIND_SLICE_DOS, PAGE_KIND_ENERGY_DOS):
+        return ("xlabel", "ylabel")
+    if kind in (PAGE_KIND_CURVE_COMPARISON, PAGE_KIND_LOG_CURVE):
+        source = canonical_kind(context.get("source_curve_kind") or context.get("comparison_kind"))
+        if source in (PAGE_KIND_EDC, PAGE_KIND_SLICE_DOS, PAGE_KIND_ENERGY_DOS):
+            return ("xlabel", "ylabel")
+        return ("ylabel",)
+    return ()
+
+
 def render_1d_figure_bytes(
     page: Any,
     context: Mapping[str, Any],
@@ -546,7 +581,7 @@ def render_1d_figure_bytes(
             ErrorCode.UNSUPPORTED_FORMAT, f"不支持的出版图格式：{format_id!r}"
         )
     model = build_1d_model(page, context)
-    options = OutputOptions().with_updates(fmt=fmt)
+    options = OutputOptions(fmt=fmt, language=provider_language())
     page_title = str(getattr(page, "title", "") or "")
     page_kind = canonical_kind(getattr(page, "page_kind", ""))
     figure = None
@@ -558,12 +593,15 @@ def render_1d_figure_bytes(
                 )
             payload = {
                 "title": model.title or page_title,
+                "automatic_labels": _automatic_1d_labels(page, context),
+                "automatic_curve_labels": context.get("automatic_curve_labels", ()),
                 "xlabel": model.xlabel,
                 "ylabel": model.ylabel,
                 "x": np.asarray(model.curves[0].x_raw, dtype=np.float64),
                 "curves": [
                     {
                         "label": str(curve.label or ""),
+                        "x": np.asarray(curve.x_raw, dtype=np.float64),
                         "y": np.asarray(curve.y_raw, dtype=np.float64),
                     }
                     for curve in model.curves
@@ -578,6 +616,8 @@ def render_1d_figure_bytes(
         else:
             try:
                 payload = build_1d_publication_payload(model)
+                payload["automatic_labels"] = _automatic_1d_labels(page, context)
+                payload["automatic_curve_labels"] = context.get("automatic_curve_labels", ())
             except ValueError as exc:
                 raise ContractError(
                     ErrorCode.OUTPUT_VALIDATION_FAILED, str(exc) or "曲线数据为空。"
@@ -642,8 +682,9 @@ def render_map_figure_bytes(
         "xlabel": str(context.get("xlabel") or ""),
         "ylabel": str(context.get("ylabel") or ""),
         "colorbar_label": common.value_label_text(context),
+        "automatic_labels": ("colorbar_label",) if context.get("auto_value_label") else (),
     }
-    options = OutputOptions().with_updates(fmt=fmt)
+    options = OutputOptions(fmt=fmt, language=provider_language())
     figure = None
     try:
         try:
@@ -705,15 +746,13 @@ def _exact_columns_text(
     header = [str(first_header or "x")] + [
         label or f"Curve {index + 1}" for index, (label, _values) in enumerate(rows)
     ]
-    lines = [delimiter.join(header)]
+    output = io.StringIO(newline="")
+    writer = csv.writer(output, delimiter=delimiter, lineterminator="\n")
+    writer.writerow(header)
     for index in range(x.size):
-        lines.append(
-            delimiter.join(
-                [_exact_number_cell(x[index])]
-                + [_exact_number_cell(values[index]) for _label, values in rows]
-            )
-        )
-    return "\n".join(lines) + "\n"
+        writer.writerow([_exact_number_cell(x[index])]
+                        + [_exact_number_cell(values[index]) for _label, values in rows])
+    return output.getvalue()
 
 
 def _curves_table_text(data: Mapping[str, Any], *, delimiter: str) -> str:
@@ -753,11 +792,7 @@ def tabular_export_text(data: Mapping[str, Any], *, format_id: str) -> str:
     delimiter = "," if fmt == "csv" else "\t"
     if "curves" in data and np.asarray(data.get("curves")).ndim == 2:
         return _curves_table_text(data, delimiter=delimiter)
-    with tempfile.TemporaryDirectory(prefix="bandscope-tabular-") as folder:
-        path = os.path.join(folder, "table." + fmt)
-        tabular_export.save_dict_to_path(path, data)
-        with open(path, encoding="utf-8", newline="") as handle:
-            return handle.read()
+    return tabular_export.format_tabular_text(data, format_id=fmt)
 
 
 def build_second_derivative_export_data(
@@ -1070,6 +1105,8 @@ def build_1d_publication_snapshot(
     if model is None:
         model = build_1d_model(page, context, data)
     payload = dict(build_1d_publication_payload(model))
+    payload["automatic_labels"] = _automatic_1d_labels(page, context)
+    payload["automatic_curve_labels"] = context.get("automatic_curve_labels", ())
     try:
         metadata_blob = _publication_metadata_blob(model)
         if metadata_blob:
@@ -1225,6 +1262,7 @@ def build_2d_publication_snapshot(page: Any, snapshot: Any, data: Any = None):
         ylabel = f"{ylabel} ({y_unit_text})"
     value_label = str(metadata.get("value_label") or "").strip()
     value_unit = str(metadata.get("value_unit") or "").strip()
+    auto_value_label = not value_label or canonical_kind(getattr(page, "page_kind", "")) == PAGE_KIND_SECOND_DERIVATIVE
     intensity_label = (
         f"{value_label} ({value_unit})" if value_label and value_unit
         else value_label or "Intensity (a.u.)"
@@ -1232,6 +1270,7 @@ def build_2d_publication_snapshot(page: Any, snapshot: Any, data: Any = None):
     if enhancement is not None and enhancement.get("active"):
         if isinstance(background_info, Mapping):
             intensity_label = "Background intensity (a.u.)"
+            auto_value_label = True
     payload = {
         "image": image,
         "extent": tuple(extent),
@@ -1241,6 +1280,7 @@ def build_2d_publication_snapshot(page: Any, snapshot: Any, data: Any = None):
         "ylabel": ylabel,
         "level_info": level_info,
         "intensity_label": intensity_label,
+        "automatic_labels": ("intensity_label",) if auto_value_label else (),
         "display": {
             "state": copy.deepcopy(params.get("local_enhancement")),
             "background_style": background_style,

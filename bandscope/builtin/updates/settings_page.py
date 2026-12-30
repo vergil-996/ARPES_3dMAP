@@ -311,7 +311,7 @@ class UpdatesSettingsPage(QWidget):
         if controller is not None:
             self._set_status("正在检查更新……")
             started = bool(controller.check_for_updates(manual=True))
-            if not started and self.status_label.text() == "正在检查更新……":
+            if not started and self._status_source == "正在检查更新……":
                 self._set_status("已取消或暂不能检查更新。")
             return
         if (
@@ -384,7 +384,8 @@ class UpdatesSettingsPage(QWidget):
     # -- 内部 -------------------------------------------------------------
 
     def _set_status(self, text: str) -> None:
-        self.status_label.setText(str(text or ""))
+        self._status_source = str(text or "")
+        self.status_label.setText(self._status_source)
 
     def _notify(self, level: str, message: str) -> None:
         # 面板嵌入设置窗口时通过窗口所属外壳服务显示非模态 Toast（若可用）。
@@ -446,7 +447,7 @@ class UpdatesSettingsPage(QWidget):
 
     def _on_controller_status(self, level: str, text: str) -> None:
         message = str(text or "")
-        changed = self.status_label.text() != message
+        changed = getattr(self, "_status_source", "") != message
         self._set_status(message)
         if level and changed:
             self._notify(str(level), message)

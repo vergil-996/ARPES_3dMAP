@@ -11,7 +11,8 @@ $exePath = (Resolve-Path -LiteralPath $Exe).Path
 if (-not (Test-Path -LiteralPath $OutDir)) { New-Item -ItemType Directory -Force -Path $OutDir | Out-Null }
 $outRoot = (Resolve-Path -LiteralPath $OutDir).Path
 $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
-$runDir = Join-Path $outRoot ("smoke-" + $Label + "-" + $stamp)
+if ($Label -match '[\\/:]') { throw "Label must be a name, not a path" }
+$runDir = Join-Path $outRoot ("smoke-" + $Label + "-" + $stamp + "-" + [guid]::NewGuid().ToString("N"))
 $data = Join-Path $runDir "data"
 $localApp = Join-Path $runDir "localappdata"
 $appData = Join-Path $runDir "appdata"
@@ -19,7 +20,9 @@ $tempDir = Join-Path $runDir "temp"
 foreach ($d in @($runDir, $data, $localApp, $appData, $tempDir)) {
     New-Item -ItemType Directory -Force -Path $d | Out-Null
 }
-$names = @("QT_QPA_PLATFORM","HTTP_PROXY","HTTPS_PROXY","NO_PROXY","LOCALAPPDATA","APPDATA","TEMP","TMP","PYTHONIOENCODING")
+$names = @("QT_QPA_PLATFORM","HTTP_PROXY","HTTPS_PROXY","NO_PROXY","LOCALAPPDATA","APPDATA",
+           "TEMP","TMP","TMPDIR","PYTHONIOENCODING","PYTHONHOME","PYTHONPATH","MPLCONFIGDIR",
+           "CUPY_CACHE_DIR","BANDSCOPE_AGENT_CREDENTIAL_PREFIX")
 $saved = @{}
 foreach ($n in $names) { $saved[$n] = [Environment]::GetEnvironmentVariable($n, "Process") }
 $savedBands = @{}
@@ -37,11 +40,16 @@ try {
     $env:APPDATA = $appData
     $env:TEMP = $tempDir
     $env:TMP = $tempDir
+    $env:TMPDIR = $tempDir
+    $env:MPLCONFIGDIR = Join-Path $runDir "mpl"
+    $env:CUPY_CACHE_DIR = Join-Path $runDir "cupy"
+    $env:BANDSCOPE_AGENT_CREDENTIAL_PREFIX = "BandScopeTests/$([IO.Path]::GetFileName($runDir))/ModelAPI"
+    Remove-Item Env:PYTHONPATH,Env:PYTHONHOME -ErrorAction SilentlyContinue
     $env:PYTHONIOENCODING = "utf-8"
     $stdout = Join-Path $runDir "stdout.txt"
     $stderr = Join-Path $runDir "stderr.txt"
     $started = Get-Date
-    $p = Start-Process -FilePath $exePath -ArgumentList @("--smoke", "--data-root", $data) -PassThru -Wait -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+    $p = Start-Process -FilePath $exePath -ArgumentList ('--smoke --data-root "{0}"' -f $data) -WindowStyle Hidden -WorkingDirectory $runDir -PassThru -Wait -RedirectStandardOutput $stdout -RedirectStandardError $stderr
     $elapsed = [math]::Round(((Get-Date) - $started).TotalSeconds, 2)
     $exitCode = $p.ExitCode
     $stdoutText = ""
@@ -94,6 +102,11 @@ try {
     Write-Output ("SMOKE_SCRIPT_ERROR: " + $_.Exception.Message)
     $finalExit = 2
 } finally {
+    $actualTemp = Get-Item -LiteralPath $tempDir -Force -ErrorAction SilentlyContinue
+    if ($actualTemp -and $actualTemp.FullName -eq $tempDir -and $actualTemp.Parent.FullName -eq $runDir -and
+        -not $actualTemp.LinkType -and -not (Get-Item -LiteralPath $runDir -Force).LinkType) {
+        Remove-Item -LiteralPath $actualTemp.FullName -Force -Recurse
+    }
     foreach ($n in $names) {
         if ($null -eq $saved[$n]) { Remove-Item ("Env:" + $n) -ErrorAction SilentlyContinue }
         else { Set-Item ("Env:" + $n) $saved[$n] }

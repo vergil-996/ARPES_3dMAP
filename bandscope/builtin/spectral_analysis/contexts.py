@@ -10,6 +10,7 @@ import numpy as np
 from bandscope.contracts.data import DataKind, DataSnapshot
 from bandscope.core.crop_model import selections_union_mask
 from bandscope.processing.edc_operation import normalize_selection_inputs
+from bandscope.processing.scientific_analysis import snapshot_in_axis_order
 
 from . import common
 from .common import (
@@ -61,7 +62,7 @@ def _finite_sum(values: np.ndarray, axes: Tuple[int, ...]) -> np.ndarray:
     if selected.size == 0:
         return np.asarray(0.0, dtype=np.float64)
     valid = np.isfinite(selected)
-    summed = np.nansum(selected, axis=axes, dtype=np.float64)
+    summed = np.sum(selected, axis=axes, dtype=np.float64, where=valid)
     reduced = tuple(axis for axis in axes)
     if reduced:
         any_valid = np.any(valid, axis=reduced)
@@ -85,7 +86,17 @@ def context_from_snapshot(
 ) -> Dict[str, Any]:
     """把数据快照与页面可见参数（旋转/裁剪链/翻转）转换成内部评估上下文。"""
     params = params if isinstance(params, Mapping) else {}
-    array = np.asarray(snapshot.array)
+    if snapshot.kind is DataKind.MAP_2D and "array_axis_order" not in (snapshot.metadata or {}):
+        # 旧画布快照沿用 image_order/slice 的行列约定。
+        from bandscope.rendering.drawing_geometry import display_map
+
+        image = display_map(snapshot)
+        array = image.array.T
+        mask = None if image.mask is None else image.mask.T
+    else:
+        array, mask = snapshot_in_axis_order(snapshot)
+    if mask is not None:
+        array = np.where(mask, array, np.nan)
     coords = coords_from_snapshot(snapshot)
     axis_meta = {
         role: {
@@ -152,10 +163,8 @@ def context_from_snapshot(
             return context
         return context
     if snapshot.kind is DataKind.MAP_2D and array.ndim == 2:
-        from bandscope.rendering.drawing_geometry import display_map
-
         x_key, y_key = _axis_roles(snapshot)
-        data_xy = np.ascontiguousarray(display_map(snapshot).array.T)
+        data_xy = np.ascontiguousarray(array)
         missing = next(key for key in SPATIAL_KEYS if key not in (x_key, y_key))
         full_shape = tuple(int(coords[role].size) for role in SPATIAL_KEYS)
         context = {
@@ -226,13 +235,15 @@ def compute_energy_dos_curve(
 ) -> Tuple[np.ndarray, np.ndarray, str]:
     """从 3D 或含 E 的 2D 上下文计算 Energy-DOS；返回 (energy, intensity, xlabel)。"""
     coords = context["coords"]
+    unit = str(((context.get("axis_meta") or {}).get("E") or {}).get("unit") or "").strip()
+    xlabel = f"Energy ({unit})" if unit else "Energy"
     view = context.get("view")
     if view == "3d":
         data = np.asarray(context["data"])
         e_low, e_up = _slice_bounds_for_role(context, "E")
         energy = np.asarray(coords["E"], dtype=np.float64)[e_low : e_up + 1]
         intensity = _finite_sum(data, (0, 1))
-        return energy, np.asarray(intensity, dtype=np.float64), "Energy (eV)"
+        return energy, np.asarray(intensity, dtype=np.float64), xlabel
     if view == "2d":
         plot_axes = context.get("plot_axes") or {}
         x_key = str(plot_axes.get("x_key") or "")
@@ -242,12 +253,12 @@ def compute_energy_dos_curve(
             y_low, y_up = _slice_bounds_for_role(context, "E")
             energy = np.asarray(coords["E"], dtype=np.float64)[y_low : y_up + 1]
             intensity = _finite_sum(data, (0,))
-            return energy, np.asarray(intensity, dtype=np.float64), "Energy (eV)"
+            return energy, np.asarray(intensity, dtype=np.float64), xlabel
         if x_key == "E":
             x_low, x_up = _slice_bounds_for_role(context, "E")
             energy = np.asarray(coords["E"], dtype=np.float64)[x_low : x_up + 1]
             intensity = _finite_sum(data, (1,))
-            return energy, np.asarray(intensity, dtype=np.float64), "Energy (eV)"
+            return energy, np.asarray(intensity, dtype=np.float64), xlabel
         raise ValueError("当前二维切面不包含能量轴。")
     raise ValueError("当前页面无法计算 Energy-DOS。")
 
@@ -943,12 +954,15 @@ def build_generic_curve_context(page: Any, data: Any = None, *, ctx=None) -> Dic
         snapshot["y_data"],
         title=str(getattr(page, "title", "") or snapshot.get("title") or "1D Curve"),
         xlabel=snapshot.get("xlabel") or "",
-        ylabel="Intensity (a.u.)",
+        ylabel=snapshot.get("ylabel") or "Intensity (a.u.)",
         x_axis_key=snapshot.get("x_axis_key") or "",
         source_title=snapshot.get("source_title") or "",
         label=snapshot.get("label") or "",
         curve_id=snapshot.get("curve_id") or "main",
     )
+    for key in ("x_unit", "y_unit"):
+        if key in snapshot:
+            context[key] = snapshot[key]
     if isinstance(params.get("plugin_analysis"), Mapping):
         context["plugin_analysis"] = copy.deepcopy(dict(params["plugin_analysis"]))
     return _replay_1d_context(context, params, page=page, ctx=ctx)
@@ -960,6 +974,9 @@ def build_generic_curves_context(page: Any, *, ctx=None) -> Dict[str, Any]:
     if snapshot is None:
         raise ValueError("通用曲线组结果页缺少有效的曲线组快照。")
     context = curves_context(str(getattr(page, "title", "") or ""), snapshot)
+    context["automatic_curve_labels"] = tuple(
+        index for index, series in enumerate(params["curves"]["series"]) if series.get("label") is None
+    )
     if isinstance(params.get("plugin_analysis"), Mapping):
         context["plugin_analysis"] = copy.deepcopy(dict(params["plugin_analysis"]))
     return _replay_1d_context(context, params, page=page, ctx=ctx)

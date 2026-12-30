@@ -141,6 +141,28 @@ class ThemeTests(unittest.TestCase):
         self.assertEqual(combo.lineEdit()._title_text_margins, original_margins)
         self.assertIn("color: #000000;", combo.lineEdit().styleSheet())
 
+    def test_combo_popup_background_follows_repeated_day_night_switches(self):
+        combo = SiCapsuleComboBox()
+        self.addCleanup(combo.deleteLater)
+        theme.raise_well_on_card(combo)
+        combo.addItems(["扫描一", "扫描二"])
+        combo.show()
+        for index, name in enumerate(("light", "dark", "light")):
+            theme.set_theme(name)
+            combo.setItemText(1, f"重命名 {index}")
+            combo.showPopup()
+            try:
+                self.app.processEvents()
+                background = combo._menu._background
+                self.assertEqual(background.palette().color(QPalette.Window).name().upper(), theme.BG_3)
+                editor = combo.lineEdit()
+                self.assertEqual(editor.style_data.text_background_color.name().upper(), theme.BG_1)
+                for item in combo._menu._widgets.values():
+                    color = item._name_label.palette().color(QPalette.WindowText)
+                    self.assertEqual(color.name().upper(), "#000000" if name == "light" else theme.TEXT_1)
+            finally:
+                combo.hidePopup()
+
     def test_repeated_switch_does_not_reload_application_or_palette_styles(self):
         root = QWidget()
         self.addCleanup(root.deleteLater)

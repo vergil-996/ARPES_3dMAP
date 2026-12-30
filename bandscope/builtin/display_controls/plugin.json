@@ -6,7 +6,7 @@
   "api_version": "2.0",
   "requires_app": ">=2.0.0,<3.0.0",
   "entry_point": "entry:DisplayControlsPlugin",
-  "description": "主页 builtin:home 页型与相机、色阶（累计直方图/色带截断）、不透明度曲线（PCHIP/直线/阶跃）、双端区间条中点浮框、时间轴与实时旋转旋钮。",
+  "description": "数据主页、独立三维场景页与相机、色阶（累计直方图/色带截断）、不透明度曲线（PCHIP/直线/阶跃）、双端区间条中点浮框、时间轴与实时旋转旋钮。",
   "author": "BandScope",
   "provides_services": [
     {
@@ -51,7 +51,8 @@
       "anchor:tool.focus"
     ],
     "page_types": [
-      "builtin:home"
+      "builtin:home",
+      "builtin:generic_scene3d"
     ],
     "agent_tools": [
       "builtin.display_controls:get_view_state",

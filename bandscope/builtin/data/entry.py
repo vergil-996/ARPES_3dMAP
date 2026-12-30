@@ -26,6 +26,7 @@ from bandscope.contracts.services import (
     EVENT_WORKSPACE_SOURCE_CHANGED,
     EVENT_WORKSPACE_VIEW_CLOSED,
     EVENT_WORKSPACE_VIEW_OPENED,
+    EXT_PAGE_TYPES,
     EXT_SETTINGS_PAGES,
     EXT_SOURCE_TRANSFORMS,
     SERVICE_CONTRACT_VERSION,
@@ -109,6 +110,7 @@ class DataComputePlugin(BandScopePlugin):
 
     def activate(self, ctx: PluginContext) -> None:
         settings = ctx.settings_store()
+        storage = ctx.get_service("kernel.storage_paths", required=False)
         derived_root = self._fixed_derived_root
         if derived_root is None:
             configured = settings.get("derived_root")
@@ -134,9 +136,12 @@ class DataComputePlugin(BandScopePlugin):
             compute=compute,
             logger=ctx.logger,
             derived_root=derived_root,
+            storage=storage,
             workspace_provider=workspace_provider,
             event_publisher=ctx.publish,
             transforms_provider=lambda: ctx.contributions(EXT_SOURCE_TRANSFORMS),
+            page_types_provider=lambda: ctx.contributions(EXT_PAGE_TYPES),
+            data_proxy=lambda: ctx.get_service(CORE_DATA),
             command_executor=_execute_plugin_command,
         )
         data.register_readers_with_kernel(ctx)
@@ -312,18 +317,27 @@ class DataComputePlugin(BandScopePlugin):
             display_name=None,
             activate=True,
             auto_open=True,
+            reader_id=None,
+            dataset_key=None,
+            dataset_keys=None,
+            reader_params=None,
             **_kwargs,
         ):
             # 1.x 加载数据文件即自动建立并激活主页；配方恢复/后台导入显式传 auto_open=False。
             if path is None or not str(path).strip():
                 return SourceReceipt(False, "invalid_params", "load_source 需要 path 参数。")
+            if dataset_key is not None and dataset_keys is not None:
+                return SourceReceipt(False, "invalid_params", "dataset_key 和 dataset_keys 只能提供一项。")
             receipt = data.load_source(
                 str(path),
                 display_name=display_name,
                 activate=bool(activate),
                 auto_open=bool(auto_open),
+                reader_id=reader_id,
+                dataset_keys=[dataset_key] if dataset_key is not None else dataset_keys,
+                reader_params=reader_params,
             )
-            if receipt.ok and bool(auto_open):
+            if receipt.source_id and bool(auto_open):
                 controller = self._ui_controller
                 if controller is not None:
                     try:

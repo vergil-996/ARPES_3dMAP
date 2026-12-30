@@ -277,6 +277,37 @@ class PersistencePhase5Tests(unittest.TestCase):
         self.assertEqual(len(workspace2.list_pages()), 1)
 
     # ------------------------------------------------------------------ G2-029
+    def test_moved_derived_source_requires_matching_hash_and_reader_then_restores_without_rewriting(self):
+        old = self.boot("previous")
+        fixture, _, _ = self._setup_home(old, "calibrated.npz", frame_index=1)
+        recipe = self.tmp_root / "external.bsview.json"
+        saved = old.services.lookup(CORE_PERSISTENCE).save_recipe(str(recipe))
+        self.assertTrue(saved.ok, saved.message)
+        original = recipe.read_bytes()
+        new = self.boot("next", activate=False)
+        service = new.services.lookup(CORE_PERSISTENCE)
+        workspace = new.services.lookup(CORE_WORKSPACE)
+        folder = Path(new.storage_paths.path("derived"))
+        folder.mkdir(parents=True, exist_ok=True)
+        moved = folder / "calibrated.npz"
+        os.replace(fixture["path"], moved)
+        content = moved.read_bytes()
+        moved.write_bytes(b"other")
+        self.assertFalse(service.load_recipe(str(recipe)).ok)
+        self.assertFalse(workspace.list_sources())
+        moved.write_bytes(content)
+        wrong = json.loads(original)
+        wrong["sources"][0]["source_provenance"]["reader_version"] = "999"
+        wrong["state_digest"] = schema8_state_digest(wrong)
+        invalid = self.tmp_root / "incompatible.bsview.json"
+        invalid.write_text(json.dumps(wrong), encoding="utf-8")
+        self.assertFalse(service.load_recipe(str(invalid)).ok)
+        self.assertFalse(workspace.list_sources())
+        restored = service.load_recipe(str(recipe))
+        self.assertTrue(restored.ok, restored.message)
+        self.assertEqual(Path(workspace.list_sources()[0].file_path), moved)
+        self.assertEqual(recipe.read_bytes(), original)
+
     def test_g2_029_state_digest_publication_and_source_integrity(self):
         runtime = self.boot("g029-a")
         fixture = write_synthetic_4d(self.tmp_root / "fixture.npz")
@@ -289,6 +320,8 @@ class PersistencePhase5Tests(unittest.TestCase):
         self.assertTrue(page.ok, page.message)
         persistence = runtime.services.lookup(CORE_PERSISTENCE)
         publication = make_publication()
+        publication["language"] = "de"
+        publication["overrides"]["xlabel_text"] = ""
         document = persistence.build_view_recipe(page.page_id)
         digest_plain = document["state_digest"]
         with_publication = persistence.build_view_recipe(page.page_id, publication=publication)
@@ -306,6 +339,9 @@ class PersistencePhase5Tests(unittest.TestCase):
         self.assertTrue(loaded.ok, loaded.message)
         restored = workspace2.list_pages()[0]
         self.assertEqual(persistence2.restored_publication(restored.page_id), publication)
+        # Exercise the actual plugin proxy after page IDs have been remapped.
+        export = runtime2.services.lookup("core.export")
+        self.assertEqual(export.capture_publication_snapshot(restored.page_id).restored_publication, publication)
 
         bad_publication = copy.deepcopy(with_publication)
         bad_publication["publication"]["style_id"] = "3d_not-a-style"
@@ -538,6 +574,32 @@ class PersistencePhase5Tests(unittest.TestCase):
         self.assertEqual(list(exported_titles[0]["positions"]["x"]), [0.25, -0.15])
 
     # ------------------------------------------------------------------ G2-030
+    def test_two_loaded_recipes_keep_separate_language_and_literal_titles(self):
+        source = self.boot("pub-source")
+        _, _, home = self._setup_home(source, "paired-source.npz", frame_index=1)
+        target = self.boot("pub-target", activate=False)
+        workspace = target.services.lookup(CORE_WORKSPACE)
+        persistence = target.services.lookup(CORE_PERSISTENCE)
+        export = target.services.lookup("core.export")
+        records = {}
+        for code in ("de", "zh"):
+            record = make_publication()
+            record.update(language=code, overrides={"title_text": "手写标题 " + code, "xlabel_text": ""})
+            document = source.services.lookup(CORE_PERSISTENCE).build_view_recipe(home.page_id, publication=record)
+            path = self.tmp_root / f"plot-{code}.bsview.json"
+            path.write_text(json.dumps(plain(document), ensure_ascii=False), encoding="utf-8")
+            loaded = persistence.load_recipe(str(path))
+            self.assertTrue(loaded.ok, loaded.message)
+            added = [page.page_id for page in workspace.list_pages() if page.page_id not in records]
+            self.assertEqual(len(added), 1)
+            records[added[0]] = record
+            self.assertEqual(persistence.restored_publication(), record)
+        for page_id, record in records.items():
+            self.assertEqual(export.capture_publication_snapshot(page_id).restored_publication, record)
+        first = next(iter(records))
+        self.assertTrue(workspace.delete_page(first).ok)
+        self.assertEqual(persistence.restored_publication(first), {})
+
     def test_g2_030_load_recipe_is_new_source_transaction_with_rollback(self):
         runtime = self.boot("g030-a")
         fixture = write_synthetic_4d(self.tmp_root / "shared.npz")

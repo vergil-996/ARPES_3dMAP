@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from bandscope.core.blender_recipe import BlenderRecipeDocument, blender_sidecar_path
 from bandscope.core.view_recipe import RecipeError, ViewRecipeDocument
-from bandscope.builtin.export.blender_export import BlenderExportJob
+from bandscope.builtin.export.blender_export import BlenderExportError, BlenderExportJob
 from bandscope.builtin.export.blender_jobs import BlenderProjectExportJob, BlenderProjectUpdateJob
 from bandscope.exporting.blender_project import (
     BlenderProjectError,
@@ -173,6 +173,25 @@ class BlenderRecipeExportTests(unittest.TestCase):
         self.assertEqual(final.read_bytes(), b"old-blend")
         self.assertEqual(scene.read_bytes(), b"old-scene")
         self.assertEqual(recipe.read_bytes(), old_recipe)
+
+    def test_failed_sidecar_restore_keeps_the_only_old_copy_and_reports_its_directory(self):
+        final = self.root / "demo.blend"
+        recipe = Path(blender_sidecar_path(final))
+        self.export(final, [self.snapshot()])
+        recipe.write_bytes(b"previous recipe")
+        real_replace = os.replace
+
+        def fail_install_and_restore(source, target):
+            if Path(target).resolve() == recipe.resolve():
+                raise OSError("sidecar locked")
+            return real_replace(source, target)
+
+        with self.assertRaises(BlenderExportError) as failure:
+            self.export(final, [self.snapshot()], overwrite=True, replace=fail_install_and_restore)
+        copies = list(self.root.glob("*/previous-output/" + recipe.name))
+        self.assertEqual(len(copies), 1)
+        self.assertEqual(copies[0].read_bytes(), b"previous recipe")
+        self.assertIn(str(copies[0].parent), str(failure.exception))
 
     def test_disabled_sidecar_export_rolls_back_then_removes_old_sidecar(self):
         final = self.root / "demo.blend"

@@ -23,6 +23,7 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from packaging.version import InvalidVersion, Version
 
+from bandscope.contracts.agent import ACTION_ACCESS_MIN_APP, ACTION_ACCESS_VERSION
 from bandscope.contracts.errors import BandScopeError, ErrorCode
 from bandscope.contracts.plugin import PluginManifestV2, PluginOrigin
 from bandscope.kernel import compat as compat_module
@@ -291,6 +292,18 @@ def _validate_selected(manifest: PluginManifestV2, selected: Mapping[str, bytes]
             ErrorCode.MANIFEST_INVALID,
             f"清单声明的交互自测文件未进入打包白名单：{manifest.selftest.interaction}",
         )
+    if manifest.selftest.numeric:
+        try:
+            spec = json.loads(selected[manifest.selftest.numeric].decode("utf-8-sig"))
+            if not isinstance(spec, dict):
+                raise ValueError("自测说明必须是对象")
+            # 旧包可能只含空的占位用例。不能把占位内容当成通过自测。
+            if "entry" in spec or spec.get("tests"):
+                numeric = spec.get("entry", "tests/selftest.py")
+                if not isinstance(numeric, str) or not numeric.endswith(".py") or numeric not in selected:
+                    raise ValueError(f"包内缺少数值自测入口 {numeric!r}")
+        except ValueError as exc:
+            raise PackagingError(ErrorCode.MANIFEST_INVALID, f"数值自测声明无效：{exc}") from exc
     for relative in selected:
         head = relative.split("/")[0]
         stem = head.split(".")[0]
@@ -310,6 +323,22 @@ def _read_project_for_build(project_dir: Path, app_version: str) -> Tuple[Plugin
     selected = select_packaged_files(files)
     if "plugin.json" not in selected:
         selected["plugin.json"] = (project_dir / "plugin.json").read_bytes()
+    if (not manifest.action_access_version and Version(app_version) >= Version(ACTION_ACCESS_MIN_APP)
+            and (manifest.contributes.agent_tools or manifest.contributes.canvas_tools
+                 or manifest.extensions.contributes)):
+        # 旧制品按登记记录迁移。新构建不能仅凭 agent_tools 默许外部使用。
+        # 只更改包内清单，保留源码原件与原来的更严格版本限制。
+        payload = json.loads(selected["plugin.json"].decode("utf-8-sig"))
+        payload["action_access"] = {"version": ACTION_ACCESS_VERSION, "actions": {}}
+        if not compat_module.requires_app_at_least(manifest.requires_app, ACTION_ACCESS_MIN_APP):
+            payload["requires_app"] = f">={ACTION_ACCESS_MIN_APP},{manifest.requires_app}"
+        checked = manifest_module.validate_manifest_payload(
+            payload, origin=PluginOrigin.LOCAL_UNSIGNED, app_version=app_version
+        )
+        if not checked.ok or checked.manifest is None:
+            raise PackagingError(ErrorCode.MANIFEST_INVALID, checked.message)
+        manifest = checked.manifest
+        selected["plugin.json"] = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     _validate_selected(manifest, selected)
     # 静态语法检查（不导入任何模块）。
     for relative, data in selected.items():

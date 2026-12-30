@@ -68,3 +68,6 @@ Claude-DeepSeek.bat
 /PyQt-SiliconUI-main/
 
 # tests/, scripts/, docs/ and packaging/ are shared project sources.
+
+# Local workspace instructions
+/AGENTS.md

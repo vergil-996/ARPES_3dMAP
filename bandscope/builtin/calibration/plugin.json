@@ -5,6 +5,21 @@
   "version": "2.0.0",
   "api_version": "2.0",
   "requires_app": ">=2.0.0,<3.0.0",
+  "action_access": {
+    "version": 1,
+    "actions": {
+      "builtin.calibration:momentum_calibration": "external",
+      "builtin.calibration:momentum_zero": "external",
+      "builtin.calibration:energy_calibration": "external",
+      "builtin.calibration:energy_zero": "external",
+      "builtin.calibration:export_calibrated": "external",
+      "builtin.calibration:list_calibration_solvers": "external",
+      "builtin.calibration:preview_calibration": "external",
+      "builtin.calibration:request_calibration_commit": "external",
+      "builtin.calibration:cancel_calibration": "external",
+      "builtin.calibration:slice_tool": "external"
+    }
+  },
   "entry_point": "entry:CalibrationPlugin",
   "description": "提供 Kx/Ky 动量两点定标（含 K0）与 E1/E2 能量两点定标（含 E0）入口、快照对话框、派生数据源登记与定标后 NPZ/MAT 导出。",
   "author": "BandScope",
@@ -48,7 +63,8 @@
   ],
   "contributes": {
     "ui_slots": [
-      "builtin.calibration:slice_calibration"
+      "builtin.calibration:slice_calibration",
+      "builtin.calibration:solver"
     ],
     "page_types": [],
     "canvas_tools": [
@@ -60,7 +76,11 @@
       "builtin.calibration:momentum_zero",
       "builtin.calibration:energy_calibration",
       "builtin.calibration:energy_zero",
-      "builtin.calibration:export_calibrated"
+      "builtin.calibration:export_calibrated",
+      "builtin.calibration:list_calibration_solvers",
+      "builtin.calibration:preview_calibration",
+      "builtin.calibration:request_calibration_commit",
+      "builtin.calibration:cancel_calibration"
     ],
     "settings_pages": [],
     "volume_display_hooks": [],

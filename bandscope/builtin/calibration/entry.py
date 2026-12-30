@@ -2,6 +2,7 @@
 """builtin.calibration 插件入口：定标入口动作、命令与 Agent 工具。"""
 from __future__ import annotations
 
+from functools import partial
 from typing import Any, Dict, Mapping, Optional
 
 from PyQt5.QtWidgets import QAction
@@ -51,6 +52,7 @@ __all__ = [
 
 SLOT_MOMENTUM_CALIBRATION = "builtin.calibration:momentum_calibration"
 SLOT_ENERGY_CALIBRATION = "builtin.calibration:energy_calibration"
+SLOT_SOLVER = "builtin.calibration:solver"
 
 COMMAND_OPEN_MOMENTUM = "builtin.calibration:open_momentum_dialog"
 COMMAND_OPEN_ENERGY = "builtin.calibration:open_energy_dialog"
@@ -90,6 +92,12 @@ def create_energy_calibration_action(ctx):
     )
 
 
+def create_solver_action(ctx):
+    from .solver_ui import solver_menu
+
+    return solver_menu(runtime_for_context(ctx))
+
+
 def _receipt_dict(result: Any) -> Dict[str, Any]:
     if isinstance(result, Mapping):
         return dict(result)
@@ -117,6 +125,24 @@ def make_agent_tools(runtime: Any):
     def _healthy() -> bool:
         return runtime is not None and not bool(getattr(runtime, "_closed", False))
 
+    page_field = {"type": "string", "description": "明确指定目标页，使用该页所属数据源的完整数据体"}
+    target_fields = {
+        "page_id": page_field,
+        "include_source_transforms": {
+            "type": "boolean",
+            "description": "仅限 as_new_source=true。保留该页已生效的源级变换（如去噪），没有生效变换时拒绝。",
+        },
+    }
+
+    def _target(body):
+        page_id = body.get("page_id") or None
+        options = {"page_id": page_id}
+        if body.get("include_source_transforms"):
+            if not body.get("as_new_source") or not page_id:
+                raise ValueError("带变换派生需要明确 page_id 和 as_new_source=true。")
+            options["snapshot"] = runtime.transformed_source(page_id)
+        return options
+
     def momentum_handler(payload=None):
         if not _healthy():
             return {"ok": False, "code": "stale_instance", "message": "定标插件已停用。"}
@@ -132,6 +158,7 @@ def make_agent_tools(runtime: Any):
             if zero_raw is not None:
                 zero_point = _point_arg(body, "zero_point")
             unit = str(body.get("unit") or "")
+            target_options = _target(body)
         except (TypeError, ValueError) as exc:
             return {"ok": False, "code": "invalid_params", "message": str(exc)}
         return _receipt_dict(
@@ -141,6 +168,7 @@ def make_agent_tools(runtime: Any):
                 target,
                 unit,
                 zero_point=zero_point,
+                **target_options,
                 activate=bool(body.get("activate", True)),
                 title=body.get("title") or None,
                 as_new_source=bool(body.get("as_new_source", False)),
@@ -153,11 +181,13 @@ def make_agent_tools(runtime: Any):
         body = payload if isinstance(payload, Mapping) else {}
         try:
             zero_point = _point_arg(body, "zero_point")
+            target_options = _target(body)
         except (TypeError, ValueError) as exc:
             return {"ok": False, "code": "invalid_params", "message": str(exc)}
         return _receipt_dict(
             runtime.apply_momentum_zero(
                 zero_point,
+                **target_options,
                 activate=bool(body.get("activate", True)),
                 title=body.get("title") or None,
                 as_new_source=bool(body.get("as_new_source", False)),
@@ -177,6 +207,7 @@ def make_agent_tools(runtime: Any):
             zero_raw = body.get("zero_index")
             zero_index = None if zero_raw is None else float(zero_raw)
             unit = str(body.get("unit") or "")
+            target_options = _target(body)
         except (TypeError, ValueError) as exc:
             return {"ok": False, "code": "invalid_params", "message": str(exc)}
         return _receipt_dict(
@@ -186,6 +217,7 @@ def make_agent_tools(runtime: Any):
                 target,
                 unit,
                 zero_index=zero_index,
+                **target_options,
                 activate=bool(body.get("activate", True)),
                 title=body.get("title") or None,
                 as_new_source=bool(body.get("as_new_source", False)),
@@ -200,9 +232,14 @@ def make_agent_tools(runtime: Any):
             zero_index = float(body.get("zero_index"))
         except (TypeError, ValueError):
             return {"ok": False, "code": "invalid_params", "message": "zero_index 必须是数值。"}
+        try:
+            target_options = _target(body)
+        except ValueError as exc:
+            return {"ok": False, "code": "invalid_params", "message": str(exc)}
         return _receipt_dict(
             runtime.apply_energy_zero(
                 zero_index,
+                **target_options,
                 activate=bool(body.get("activate", True)),
                 title=body.get("title") or None,
                 as_new_source=bool(body.get("as_new_source", False)),
@@ -216,7 +253,11 @@ def make_agent_tools(runtime: Any):
         path = str(body.get("path") or "").strip()
         if not path:
             return {"ok": False, "code": "invalid_params", "message": "缺少导出路径 path。"}
-        return _receipt_dict(runtime.export_calibrated(path))
+        try:
+            snapshot = runtime._source_snapshot(page_id=body.get("page_id") or None)
+        except Exception as exc:
+            return {"ok": False, "code": "input_unavailable", "message": str(exc)}
+        return _receipt_dict(runtime.export_calibrated(path, snapshot=snapshot))
 
     return (
         AgentToolContribution(
@@ -227,6 +268,7 @@ def make_agent_tools(runtime: Any):
             parameters_schema={
                 "type": "object",
                 "properties": {
+                    **target_fields,
                     "point_a": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
                     "point_b": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
                     "target_distance": {"type": "number"},
@@ -249,6 +291,7 @@ def make_agent_tools(runtime: Any):
             parameters_schema={
                 "type": "object",
                 "properties": {
+                    **target_fields,
                     "zero_point": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
                     "activate": {"type": "boolean"},
                     "as_new_source": {"type": "boolean"},
@@ -267,6 +310,7 @@ def make_agent_tools(runtime: Any):
             parameters_schema={
                 "type": "object",
                 "properties": {
+                    **target_fields,
                     "reference_index": {"type": "number"},
                     "second_index": {"type": "number"},
                     "target_spacing": {"type": "number"},
@@ -284,11 +328,12 @@ def make_agent_tools(runtime: Any):
         AgentToolContribution(
             tool_id="builtin.calibration:energy_zero",
             title="仅应用能量零点 E0",
-            description_plain="只平移能量轴使给定 E0 为零，保留当前比例与单位；默认原位更新，as_new_source=true 时另存为新的定标派生数据源。",
+            description_plain="平移能量轴使 E0 为零。原位更新影响整个来源，独立派生用 as_new_source=true、activate=false，保留去噪须给 page_id 和 include_source_transforms=true。",
             handler=energy_zero_handler,
             parameters_schema={
                 "type": "object",
                 "properties": {
+                    **target_fields,
                     "zero_index": {"type": "number"},
                     "activate": {"type": "boolean"},
                     "as_new_source": {"type": "boolean"},
@@ -302,19 +347,21 @@ def make_agent_tools(runtime: Any):
         AgentToolContribution(
             tool_id="builtin.calibration:export_calibrated",
             title="导出定标后的完整数据体",
-            description_plain="把当前（或最近定标得到的）完整数据体与坐标元数据导出为 .npz 或 .mat 文件。",
+            description_plain="把指定页所属来源的完整原始强度和最新坐标导出为 .npz 或 .mat 文件。导出派生结果须选择该派生来源的页面。",
             handler=export_handler,
             parameters_schema={
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "目标 .npz 或 .mat 文件路径"},
+                    "page_id": page_field,
+                    "path": {"type": "string", "description": "已授权目录中的 .npz 或 .mat 简单文件名，不含目录"},
                 },
                 "required": ["path"],
                 "additionalProperties": False,
             },
             op_class=AuthorizationClass.EXPORT,
-            examples=("导出定标数据体到临时目录的 calibrated.npz",),
+            examples=("导出指定来源的定标数据体到 calibrated.npz",),
         ),
+        *runtime.delegation.tools,
     )
 
 
@@ -346,6 +393,8 @@ class CalibrationPlugin(BandScopePlugin):
         for contribution in _slot_contributions():
             ctx.contribute(EXT_UI_SLOTS, contribution)
         self._ensure_commands()
+        ctx.subscribe("builtin.canvas.context_menu_requested", runtime.on_solver_menu_requested)
+        ctx.subscribe("builtin.canvas.context_menu_closed", runtime.on_solver_menu_closed)
         try:
             ctx.subscribe(EVENT_KERNEL_PLUGIN_ACTIVATED, self._on_kernel_event)
             ctx.subscribe(EVENT_KERNEL_PLUGIN_RELOADED, self._on_kernel_event)
@@ -398,6 +447,8 @@ class CalibrationPlugin(BandScopePlugin):
             (COMMAND_OPEN_MOMENTUM, "打开 Kx / Ky 两点定标对话框", _open_momentum),
             (COMMAND_OPEN_ENERGY, "打开能量两点定标对话框", _open_energy),
             (COMMAND_EXPORT_SOURCE, "导出数据源完整定标数据体", _export_source),
+            *((tool.command_id, tool.title, partial(runtime.delegation.execute, tool))
+              for tool in runtime.delegation.tools),
         )
         for command_id, title, handler in commands:
             existing = self._command_disposables.pop(command_id, None)
@@ -480,5 +531,13 @@ def _slot_contributions():
             ),
             enabled_when=VisibilityPredicate(predicate=_slice_calibration_enabled),
             widget_factory=create_slice_calibration_button,
+        ),
+        SlotContribution(
+            item_id=SLOT_SOLVER,
+            slot_id="canvas.context_menu",
+            anchor=AnchorSpec(relative_to="anchor:ctx.analysis_submenu", position="after"),
+            order=45.0,
+            when=VisibilityPredicate(has_source=True),
+            action_factory=create_solver_action,
         ),
     )

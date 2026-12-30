@@ -133,7 +133,14 @@ class WorkspaceUiFixture(unittest.TestCase):
         self.assertEqual([v.page_id for v in self.ws.list_views()], [page_b.page_id])
         self.assertEqual([v.page_id for v in self.ws.list_pages("A")], [page_a.page_id])
         self.assertEqual(self.env.canvas.attach_calls[-1][1], page_b.page_id)
-        self.assertIn(page_a.view_id, self.env.canvas.attached_views())
+        view_b = self.ws.active_view()
+        self.assertNotEqual(view_b.view_id, page_a.view_id)
+        self.assertEqual(self.env.canvas.attached_views(), (view_b.view_id,))
+        self.panel.source_bar.switcher.setCurrentIndex(self.panel.source_bar.switcher.findData("A"))
+        self.process()
+        self.assertEqual(self.grid.view_ids(), [page_a.view_id])
+        self.assertEqual(self.env.canvas.attached_views(), (page_a.view_id,))
+        self.assertEqual(self.ws.active_page().page_id, page_a.page_id)
 
     def test_empty_slot_picker_drop_and_close_via_grid(self):
         self.assertTrue(self.ws.register_source(source_id="A", display_name="甲").ok)

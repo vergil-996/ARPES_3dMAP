@@ -211,17 +211,13 @@ class SlicingRuntime:
         return None
 
     def page_for_reference(self, *, page_id: Optional[str] = None, view_id: Optional[str] = None):
-        if page_id and self._workspace is not None:
-            try:
-                page = self._workspace.get_page(str(page_id))
-                if page is not None:
-                    return page
-            except Exception:
-                pass
-        if view_id:
+        if view_id is not None:
             page = self.page_for_view(str(view_id))
-            if page is not None:
-                return page
+            if page_id is not None and getattr(page, "page_id", None) != page_id:
+                return None
+            return page
+        if page_id is not None:
+            return self._page_by_id_exact(page_id)
         return self.active_page()
 
     def view_ids_for_page(self, page_id: str) -> List[str]:
@@ -571,11 +567,7 @@ class SlicingRuntime:
 
     # ------------------------------------------------------------------ 草稿编辑（撤销 / 清除 / 改名）
     def _draft_target_page(self, page=None, view_id: Optional[str] = None):
-        target = page
-        if target is None and view_id:
-            target = self.page_for_reference(view_id=str(view_id))
-        if target is None:
-            target = self.active_page()
+        target = self.page_for_reference(page_id=getattr(page, "page_id", None), view_id=view_id)
         if target is None:
             return None
         if str(getattr(target, "page_kind", "") or "") == PAGE_KIND_PATH_SLICE:

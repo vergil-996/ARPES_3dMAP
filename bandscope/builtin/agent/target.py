@@ -68,7 +68,7 @@ def normalize_target(value: Any) -> Optional[Dict[str, Any]]:
         return None
     source_id = _text(value.get("source_id"), 128)
     page_id = _text(value.get("page_id"), 128)
-    if not source_id or not source_id.strip() or not page_id or not page_id.strip():
+    if source_id is None or (source_id and not source_id.strip()) or not page_id or not page_id.strip():
         return None
     page_title = _text(value.get("page_title"), 300)
     sample_alias = _text(value.get("sample_alias"), 200)
@@ -125,17 +125,14 @@ def page_exists(workspace: Any, source_id: str, page_id: str) -> bool:
     page = _page(workspace, page_id)
     if page is None:
         return False
-    page_source = getattr(page, "source_id", None)
-    if source_id and page_source is not None and str(page_source) != str(source_id):
-        return False
-    return True
+    return str(getattr(page, "source_id", None) or "") == str(source_id or "")
 
 
 def page_title(workspace: Any, source_id: str, page_id: str) -> str:
     page = _page(workspace, page_id)
     if page is None:
         return ""
-    if source_id and getattr(page, "source_id", None) not in (None, source_id):
+    if str(getattr(page, "source_id", None) or "") != str(source_id or ""):
         return ""
     return str(getattr(page, "title", "") or "").strip()
 
@@ -159,7 +156,7 @@ def current_display(workspace: Any) -> Optional[Dict[str, Any]]:
             page = _page(workspace, str(page_id))
     if page is None:
         return None
-    source_id = str(getattr(page, "source_id", "") or getattr(view, "source_id", "") or "")
+    source_id = str(getattr(page, "source_id", None) or "")
     page_id = str(getattr(page, "page_id", "") or "")
     if not page_id:
         return None
@@ -175,16 +172,14 @@ def current_display(workspace: Any) -> Optional[Dict[str, Any]]:
 def make_target(workspace: Any, source_id: Any, page_id: Any) -> Optional[Dict[str, Any]]:
     """Build a complete target record for an existing page, or None."""
     source_id, page_id = str(source_id or ""), str(page_id or "")
-    if not source_id or not page_id:
+    if not page_id or workspace is None:
         return None
-    if workspace is None:
-        return None
-    if source_id not in _source_map(workspace):
+    if source_id and source_id not in _source_map(workspace):
         return None
     page = _page(workspace, page_id)
     if page is None:
         return None
-    if getattr(page, "source_id", None) not in (None, source_id):
+    if str(getattr(page, "source_id", None) or "") != source_id:
         return None
     return normalize_target({
         "source_id": source_id,
@@ -307,11 +302,11 @@ def revision_of(
 def target_status(workspace: Any, binding: Optional["TaskBinding"], allowed_sources: Sequence[str] = ()) -> Tuple[str, str]:
     if binding is None:
         return TARGET_NONE, "missing"
-    if allowed_sources and binding.source_id not in set(allowed_sources):
+    if binding.source_id and allowed_sources and binding.source_id not in set(allowed_sources):
         return TARGET_UNCONFIRMED, "revoked"
     if not page_exists(workspace, binding.source_id, binding.page_id):
         sources = _source_map(workspace)
-        if binding.source_id not in sources:
+        if binding.source_id and binding.source_id not in sources:
             return TARGET_UNCONFIRMED, "source_closed"
         return TARGET_UNCONFIRMED, "page_deleted"
     return TARGET_OK, ""
@@ -321,10 +316,10 @@ def invalid_reason(workspace: Any, selected_sources: Sequence[str], binding: Opt
     """Why a task binding is no longer usable: '', revoked, page_deleted, source_closed."""
     if binding is None:
         return ""
-    if selected_sources and binding.source_id not in set(selected_sources):
+    if binding.source_id and selected_sources and binding.source_id not in set(selected_sources):
         return "revoked"
     sources = _source_map(workspace)
-    if workspace is not None and binding.source_id not in sources:
+    if binding.source_id and workspace is not None and binding.source_id not in sources:
         return "source_closed"
     if not page_exists(workspace, binding.source_id, binding.page_id):
         return "page_deleted"
@@ -422,7 +417,7 @@ class TaskBinding:
 
     def add_created_page(self, source_id: Any, page_id: Any) -> None:
         source_id, page_id = str(source_id or ""), str(page_id or "")
-        if source_id and page_id:
+        if page_id:
             self.created_pages.add((source_id, page_id))
 
     def is_current(self, workspace: Any) -> bool:

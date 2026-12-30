@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import unittest
+from dataclasses import replace
 
 import numpy as np
 
@@ -37,6 +38,35 @@ class Map2DMappingTests(unittest.TestCase):
         self.addCleanup(surface.close)
         snapshot = make_map_snapshot(**kwargs)
         return surface, snapshot
+
+    def test_snapshot_axis_order_moves_mask_with_data_once(self):
+        surface, base = self.make_surface()
+        for ny in (4, 5):
+            original = base.array[:ny]
+            axes = (base.axes[0], replace(base.axes[1], values=base.axes[1].values[:ny]))
+            valid = np.ones_like(original, dtype=bool)
+            valid[0, 1] = False
+            snapshot = replace(base, array=original.T, mask=valid.T, axes=axes,
+                               metadata={"array_axis_order": (0, 1)})
+            with self.subTest(shape=original.shape):
+                surface.set_map(snapshot)
+                image = surface.snapshot
+                self.assertEqual(image.metadata["array_axis_order"], (1, 0))
+                self.assertFalse(image.array.flags.writeable)
+                self.assertFalse(image.mask.flags.writeable)
+                np.testing.assert_array_equal(image.array, original)
+                np.testing.assert_array_equal(image.mask, valid)
+                surface.set_map(image)
+                np.testing.assert_array_equal(surface.snapshot.array, original)
+                np.testing.assert_array_equal(surface.snapshot.mask, valid)
+                # 旧页型已转置并声明图像顺序，但还带着输入快照的轴序元信息。
+                surface.set_map(replace(image, metadata={"array_axis_order": (0, 1), "image_order": "yx"}))
+                np.testing.assert_array_equal(surface.snapshot.array, original)
+                self.assertEqual(surface.snapshot.metadata["array_axis_order"], (1, 0))
+        with self.assertRaises(ValueError):
+            surface.set_map(replace(base, mask=np.ones((1, 1), dtype=bool)))
+        with self.assertRaises(ValueError):
+            surface.set_map(replace(base, metadata={"array_axis_order": (1, 1)}))
 
     def test_uses_real_figure_canvas_with_rounded_clip_and_agg(self):
         from bandscope.ui.mpl_canvas import BandScopeFigureCanvas

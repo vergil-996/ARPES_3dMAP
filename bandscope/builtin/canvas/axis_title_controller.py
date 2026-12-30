@@ -10,7 +10,7 @@
 时完全不干预原有操作。
 """
 from dataclasses import dataclass
-from typing import Callable, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple
 
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import (
@@ -24,11 +24,30 @@ from PyQt5.QtWidgets import (
 )
 
 import bandscope.ui.theme as theme
+from bandscope.core.axis_units import axis_label
 
 #: 编辑框返回该值表示「恢复默认文字」（撤销本轴的文字覆盖）。
 RESTORE_DEFAULT_TEXT = object()
 
 AXIS_KEYS = ("x", "y")
+
+
+def volume_axis_defaults(axes: Sequence[Any] = (), metadata: Any = None) -> Dict[str, str]:
+    """Use declared units and explicit index provenance, never infer units from numeric ranges."""
+    units = {}
+    for axis in axes or ():
+        unit = str(getattr(axis, "unit", "") or "").strip()
+        # VTK's built-in 3D glyphs omit both the Angstrom sign and superscripts.
+        # Transliterate the unit for automatic titles only, never edited labels.
+        if unit.replace("Å", "Å") in {"Å⁻¹", "Å^-1", "Å-1", "1/Å"}:
+            unit = "1/Angstrom"
+        units[str(getattr(axis, "role", "")).upper()] = unit
+    sources = metadata.get("coord_sources") if isinstance(metadata, Mapping) else None
+    sources = sources if isinstance(sources, Mapping) else {}
+    return {
+        role: axis_label(role, "index" if sources.get(role) == "index" else "file", units.get(role), name=base)
+        for role, base in (("X", "Kx"), ("Y", "Ky"), ("E", "E"))
+    }
 
 
 def axis_title_key(page_id, view, axes) -> Tuple[str, str, Tuple[str, ...]]:

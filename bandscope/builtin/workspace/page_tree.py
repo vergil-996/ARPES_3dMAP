@@ -742,7 +742,7 @@ class PageTreePanel(QWidget):
         panel_header.setContentsMargins(2, 0, 2, 0)
         panel_title = QLabel("工作区", self)
         panel_title.setObjectName("page_panel_title")
-        panel_caption = QLabel("PAGES", self)
+        panel_caption = QLabel("页面", self)
         panel_caption.setObjectName("page_panel_caption")
         panel_header.addWidget(panel_title, 1)
         panel_header.addWidget(panel_caption)
@@ -1022,16 +1022,37 @@ class PageTreePanel(QWidget):
         self.source_file.setToolTip(filename)
         dimensions = " × ".join(str(int(value)) for value in (shape or ()))
         details = " · ".join(value for value in (dimensions, str(backend or "")) if value)
-        self.source_meta.setText(str(assignment_summary or details))
+        self._raw_source_meta = str(assignment_summary or details)
         tooltip = [details, str(assignment_summary or "")]
         tooltip.extend(str(item) for item in warnings if item)
-        self.source_meta.setToolTip("\n".join(item for item in tooltip if item))
+        self._raw_source_tooltip = tuple(item for item in tooltip if item)
         self.source_state.setText("● 待确认" if needs_confirmation else "● 已载入")
         self.source_state.setStyleSheet(
             f"color: {theme.WARNING if needs_confirmation else theme.SUCCESS};"
         )
-        self.source_card.setToolTip("重新分配轴\n" + "\n".join(item for item in tooltip if item))
+        self.retranslate_ui()
         self.source_card.show()
+
+    def retranslate_ui(self):
+        if not hasattr(self, "_raw_source_meta"):
+            return
+        from bandscope.ui.i18n import display_text
+        from bandscope.core.i18n import current_language
+        import re
+
+        def localize(text):
+            if current_language() == "zh":
+                return text
+            if text == self._raw_source_meta:
+                text = re.sub(r":维(\d+)", r":D\1", text)
+                text = text.replace(":单例", ":" + display_text("单例"))
+                text = text.replace("时间:", display_text("时间") + ":")
+            return display_text(text)
+
+        self.source_meta.setText(localize(self._raw_source_meta))
+        tip = "\n".join(localize(item) for item in self._raw_source_tooltip)
+        self.source_meta.setToolTip(tip)
+        self.source_card.setToolTip(display_text("重新分配轴") + "\n" + tip)
 
     def clear_source_summary(self):
         self._source_id = None

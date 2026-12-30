@@ -6,8 +6,10 @@ bandscope.app.*，也不访问旧主窗口私有字段。
 """
 from __future__ import annotations
 
+from contextlib import nullcontext
 import json
 import os
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -15,6 +17,7 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
+from bandscope.exporting.file_commit import ExportCommit, observe_commit
 from bandscope.contracts.agent import (
     AgentToolContribution,
     AuthorizationClass,
@@ -22,7 +25,7 @@ from bandscope.contracts.agent import (
     AuthorizationLevel,
     SelfTestReport,
 )
-from bandscope.contracts.errors import ErrorCode
+from bandscope.contracts.errors import ErrorCode, NotAuthorizedError
 from bandscope.contracts.services import (
     CORE_CANVAS,
     CORE_COMPUTE,
@@ -36,7 +39,7 @@ from bandscope.contracts.services import (
 )
 from bandscope.kernel import compat as compat_module
 
-from . import contracts_introspection, operations, read_batch, target as target_module, tool_dispatch
+from . import contracts_introspection, operations, read_batch, runtime_conflicts, target as target_module, tool_dispatch
 from .task_state import (
     ATTENTION_ERROR,
     ATTENTION_IDLE,
@@ -48,31 +51,15 @@ from .task_state import (
 )
 from .auth import AuthorizationManager
 from .config import AgentConfig
-from .conflicts import (
-    ACTION_ALLOW,
-    ACTION_ASK,
-    ACTION_FORK_DRAFT,
-    ACTION_PAUSE_ASK,
-    ACTION_RENAME,
-    ConflictCoordinator,
-    Decision,
-    EFFECT_CREATE,
-    EFFECT_DATA,
-    EFFECT_DISPLAY,
-    EFFECT_EXPORT,
-    EFFECT_PLUGIN_PROJECT,
-    EFFECT_PLUGIN_TRIAL,
-    EFFECT_VIEW,
-    Operation,
-)
-from .jobs import JobRunner
-from .one_shot import FakeRunner, expected_rank_for, isolation_status, run_oneshot
+from .jobs import JobRunner, cancel_requested
+from .one_shot import FakeRunner, isolation_status, run_oneshot, select_input
 from .project_groups import ProjectGroupStore
-from .projects import ProjectService, TrialHost
+from .projects import ProjectService, TrialHost, project_activity
 from .recovery import admit
 from .sessions import (
     Session, SessionStore, auto_title, clean_history, jsonable, tool_entry,
 )
+from .skills import SkillStore
 from .target import (
     CURRENT_MISSING_MESSAGE,
     TaskBinding,
@@ -91,6 +78,10 @@ from .tools import TOOLS, Rejected, Tool, classify_op_class, failure, is_write
 #: 仅这两个内置工具的 FIRST_LOAD / RELOAD 由工程服务内部按「静态检查 + 离屏自测摘要」裁决；
 #: 任何经 agent.tools 贡献的工具（即使声明 FIRST_LOAD / RELOAD）都必须走统一授权门。
 BUILTIN_PROJECT_GATE_TOOLS = tool_dispatch.BUILTIN_PROJECT_GATE_TOOLS
+_CALIBRATION_WRITES = frozenset((
+    "builtin.calibration.energy_zero", "builtin.calibration.energy_calibration",
+    "builtin.calibration.momentum_zero", "builtin.calibration.momentum_calibration",
+))
 
 
 def _receipt_dict(receipt: Any) -> Dict[str, Any]:
@@ -182,14 +173,14 @@ def _snapshot_brief(snapshot: Any) -> Dict[str, Any]:
     array = np.asarray(getattr(snapshot, "array", np.asarray([])))
     kind_val = str(getattr(getattr(snapshot, "kind", ""), "value", getattr(snapshot, "kind", ""))).lower()
     raw_axes = list(getattr(snapshot, "axes", ()) or ())
+    order = operations.array_axis_order(snapshot, array.ndim)
+    values, mask = operations.arrays_in_axis_order(snapshot)
+    valid = np.isfinite(values)
+    if mask is not None:
+        valid &= mask
     axes: List[Dict[str, Any]] = []
     for idx, axis in enumerate(raw_axes):
-        expected_size: Optional[int] = None
-        if kind_val == "2d" and array.ndim == 2:
-            # Map2D array has shape (ny, nx); axes[0] is X (dim 1), axes[1] is Y (dim 0).
-            expected_size = int(array.shape[1 - idx]) if idx < 2 else None
-        elif idx < array.ndim:
-            expected_size = int(array.shape[idx])
+        expected_size = int(values.shape[idx]) if idx < values.ndim else None
         axes.append(_axis_brief(axis, expected_size=expected_size))
     info: Dict[str, Any] = {
         "available": True,
@@ -199,7 +190,8 @@ def _snapshot_brief(snapshot: Any) -> Dict[str, Any]:
         "data_generation": int(getattr(snapshot, "data_generation", 0) or 0),
         "shape": [int(size) for size in array.shape],
         "dtype": array.dtype.name,
-        "finite": int(np.count_nonzero(np.isfinite(array))),
+        "array_axis_order": list(order),
+        "finite": int(np.count_nonzero(valid)),
         "total": int(array.size),
         "axes": axes,
     }
@@ -223,8 +215,8 @@ def _snapshot_brief(snapshot: Any) -> Dict[str, Any]:
             "unit": scan_unit,
             "size": int(scan_values.size),
         }
-    if array.size and np.isfinite(array).any():
-        finite = array[np.isfinite(array)]
+    if array.size and valid.any():
+        finite = values[valid]
         info["minimum"] = float(np.min(finite))
         info["maximum"] = float(np.max(finite))
     return info
@@ -282,24 +274,36 @@ class AgentRuntime:
         self.persistence = persistence
         self.export = export
         self.auth = AuthorizationManager(settings_store=self.settings)
+        get_service = getattr(ctx, "get_service", None)
+        self.storage = get_service("kernel.storage_paths", required=False) if callable(get_service) else None
+        check_data = getattr(self.storage, "check_data", None)
         self.projects = ProjectService(
             self.data_dir,
             authorization=self.auth,
+            check_data=check_data,
             trial_host=trial_host,
             selftest_runner=selftest_runner,
             app_version=app_version or compat_module.KERNEL_APP_VERSION,
             bundled_root=Path(bundled_root) if bundled_root is not None else None,
             product_manifest_path=Path(product_manifest_path) if product_manifest_path is not None else None,
         )
-        self.sessions_store = SessionStore(Path(session_root) if session_root is not None else self.data_dir / "sessions")
-        self.project_groups = ProjectGroupStore(self.data_dir / "project_groups.json")
+        self.sessions_store = SessionStore(
+            Path(session_root) if session_root is not None else self.data_dir / "sessions",
+            check_storage=session_root is None and data_dir_value is not None,
+            check_data=check_data if session_root is None else None,
+        )
+        self.project_groups = ProjectGroupStore(self.data_dir / "project_groups.json", check_data=check_data)
         self._sessions: Dict[str, Session] = {}
         self.active_session_id: str = ""
-        self.conflicts = ConflictCoordinator()
+        self.conflicts = runtime_conflicts.RuntimeCoordinator()
+        self._conflict_lock = threading.RLock()
         self.jobs = JobRunner()
         self._drafts: Dict[str, str] = {}
         self._session_summaries: Dict[str, Dict[str, Any]] = {}
         self._session_sources: Dict[str, set] = {}
+        # A standalone scene has no source checkbox. Keep only its creating session's
+        # page IDs, separately from data grants, and drop them on recipient change.
+        self._session_scenes: Dict[str, set] = {}
         # Task-scoped artifact grants: (session_id, task_id, recipient_key) -> {"pages": set, "sources": set, "lineage": dict}
         # Kept strictly separate from manual user source selection (_session_sources).
         self._task_artifacts: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
@@ -309,14 +313,15 @@ class AgentRuntime:
         self._conflict_fork_notices: List[Dict[str, Any]] = []
         self._provider_store = provider_store
         self._config: Optional[AgentConfig] = None
-        self.skill_store: Any = None
+        self.skill_store = SkillStore(storage=self.storage)
         self._controllers: Dict[str, Any] = {}
         self._measure_results: Dict[str, Dict[str, Any]] = {}
         self._committed_results: Dict[Tuple[str, str], str] = {}
         self._reviews: Dict[str, Dict[str, Any]] = {}
         self._unresolved_conflicts: Dict[Tuple[str, str], Dict[str, Any]] = {}
         self._dispute_overrides: set = set()
-        self._request_cache: Dict[str, Tuple[Any, Dict[str, Any]]] = {}
+        self._request_cache: Dict[Any, Tuple[Any, ...]] = {}
+        self._request_lock = threading.Lock()
         self._images: Dict[str, bytes] = {}
         self._plot_refs: Dict[str, Dict[str, Any]] = {}
         self._current_caller_id: str = "agent"
@@ -324,11 +329,16 @@ class AgentRuntime:
         self._suppress_tool_record = False
         self.auth_generation: int = 0
         self._binding_generations: Dict[str, int] = {}
+        self._target_generations: Dict[str, int] = {}
+        self._source_revocations: Dict[Tuple[str, str], int] = {}
         self.read_batch_concurrency: Dict[str, int] = dict(read_batch.DEFAULT_CONCURRENCY)
         self.confirm_callback = confirm_callback
+        self.confirm_mcp_pair = None
+        self.mcp_pair_fallback = None
         self.confirm_mcp_image = None
         self.choice_callback = choice_callback
         self.export_dir: Optional[Path] = Path(export_dir) if export_dir is not None else None
+        self.export_generation = 0
         self.oneshot_runner_factory = oneshot_runner_factory
         self.oneshot_timeout = 30.0
         self.mcp_bridge: Any = None
@@ -354,6 +364,7 @@ class AgentRuntime:
                 settings=self.settings,
                 store=self._provider_store,
                 sessions=self.sessions_store,
+                skill_store=self.skill_store,
             )
         return self._config
 
@@ -476,6 +487,7 @@ class AgentRuntime:
                 pass
         self._drafts.clear()
         self._session_summaries.clear()
+        self._session_scenes.clear()
         self._mcp_pairs.clear()
         self._conflict_fork_notices.clear()
         self._measure_results.clear()
@@ -543,7 +555,8 @@ class AgentRuntime:
             except Exception:
                 pass
         session = self._sessions.pop(session_id, None)
-        self.conflicts.release_session(session_id)
+        with self._conflict_lock:
+            self.conflicts.release_session(session_id)
         for job in self.jobs.cancel_session(session_id):
             try:
                 job.cancel()
@@ -565,6 +578,9 @@ class AgentRuntime:
         return {"ok": session is not None, "session_id": session_id}
 
     def list_sessions_summary(self) -> List[Dict[str, Any]]:
+        grant = self._external_grant()
+        if grant is not None:
+            return [self._sessions[grant.session_id].summary()] if self._grant_active(grant) else []
         rows = [session.summary() for session in self._sessions.values()]
         rows.extend(self.sessions_store.disk_summaries(self._sessions))
         rows.sort(key=lambda row: float(row["updated"] or 0), reverse=True)
@@ -719,6 +735,7 @@ class AgentRuntime:
 
     def _clear_session_evidence_refs(self, session_id: str) -> None:
         sid = str(session_id or "")
+        self._session_scenes.pop(sid, None)
         for store in (self._measure_results, self._reviews, self._plot_refs):
             for key in [k for k, v in store.items() if isinstance(v, Mapping) and str(v.get("session_id") or "") == sid]:
                 item = store.pop(key, None)
@@ -750,6 +767,19 @@ class AgentRuntime:
             out.append(dict(record))
         return out
 
+    def release_recipient_access(self, session_id: str) -> None:
+        """Retain the local conversation, never transfer a previous provider's grants."""
+        self._revoke_mcp(session_id)
+        for source in self._session_sources.get(session_id) or ():
+            stamp = (session_id, source)
+            self._source_revocations[stamp] = self._source_revocations.get(stamp, 0) + 1
+        # Absence of a selection record denotes a caller outside the chat UI.
+        # Keep an explicit empty set, including when returning to a saved target.
+        self._session_sources[session_id] = set()
+        self._clear_session_evidence_refs(session_id)
+        self.clear_task_artifacts(session_id)
+        self.bump_binding_generation(session_id)
+
     def toggle_source(self, session_id: Optional[str], source_id: str, on: bool) -> List[str]:
         key = str(session_id or self.active_session_id or "")
         source_id = str(source_id or "")
@@ -760,9 +790,13 @@ class AgentRuntime:
             selected.add(source_id)
             self._task_artifact_revoked.discard((key, source_id))
         else:
+            if source_id in selected:
+                self._revoke_mcp(key)
             selected.discard(source_id)
             # Manual revocation immediately invalidates task-scoped grants derived from this source.
             self._task_artifact_revoked.add((key, source_id))
+            stamp = (key, source_id)
+            self._source_revocations[stamp] = self._source_revocations.get(stamp, 0) + 1
             self._revoke_task_artifacts_for_source(key, source_id)
         self._session_sources[key] = selected
         self._binding_generations[key] = int(self._binding_generations.get(key, 0)) + 1
@@ -841,10 +875,25 @@ class AgentRuntime:
             grant["lineage"][pid] = parent_pid
         return True
 
+    def start_conflict_task(self, session_id: str, task_id: str) -> bool:
+        """Explicit recovery may reopen a task. A delayed tool call cannot."""
+        session = self._sessions.get(session_id)
+        if session is None or not task_id:
+            return False
+        with self._conflict_lock:
+            return self.conflicts.ensure_task(session_id, task_id, session.target)
+
     def clear_task_artifacts(self, session_id: str, task_id: str = "") -> None:
-        """Immediately clear task-scoped artifact grants when a task ends or switches."""
+        """Release task grants and resource claims together, including cancelled tasks."""
         sid = str(session_id or "")
         tid = str(task_id or "")
+        with self._conflict_lock:
+            if tid:
+                self.conflicts.note_task_end(sid, tid)
+            elif sid:
+                self.conflicts.release_session(sid)
+                if sid in self._sessions:
+                    self.conflicts.register_session(sid)
         for k in list(self._task_artifacts):
             if k[0] == sid and (not tid or k[1] == tid):
                 self._task_artifacts.pop(k, None)
@@ -899,6 +948,9 @@ class AgentRuntime:
         if not source_id:
             return True
         sid = str(source_id).strip()
+        grant = self._external_grant()
+        if grant is not None and sid not in grant.sources:
+            return False
         if session is not None and (str(session.id), sid) in self._task_artifact_revoked:
             return False
         if self.source_selected(session, sid):
@@ -918,26 +970,65 @@ class AgentRuntime:
         if not page_id:
             return True
         pid = str(page_id).strip()
-        if session is None or session.id not in self._session_sources or self.workspace is None:
+        external = self._external_grant()
+        if external is not None:
+            page = self.workspace.get_page(pid) if self.workspace is not None else None
+            if page is None:
+                return False
+            sid = getattr(page, "source_id", None)
+            return self.can_access_source(session, sid, caller="mcp") if sid else pid in external.pages
+        if session is None or self.workspace is None:
+            return True
+        page = self.workspace.get_page(pid)
+        src = str(getattr(page, "source_id", "") or "")
+        if not src and operations.is_scene(self, page):
+            return caller == "agent" and (
+                pid in self._session_scenes.get(session.id, ())
+                or pid == (session.target or {}).get("page_id")
+            )
+        if session.id not in self._session_sources:
             return True
         grant = self._task_grant_for(session, caller=caller, task_id=task_id, recipient_key=recipient_key)
         if grant and pid in grant.get("pages", ()):
             # Double-check its source wasn't explicitly revoked.
-            page = self.workspace.get_page(pid)
-            src = str(getattr(page, "source_id", "") or "") if page is not None else ""
             if src and (str(session.id), src) in self._task_artifact_revoked:
                 return False
             return True
-        page = self.workspace.get_page(pid)
-        src = str(getattr(page, "source_id", "") or "") if page is not None else ""
         return self.can_access_source(session, src, caller=caller, task_id=task_id, recipient_key=recipient_key)
 
     def binding_generation(self, session_id: Optional[str] = None) -> int:
         key = str(session_id or self.active_session_id or "")
         return int(self._binding_generations.get(key, 0))
 
+    def explicit_page_binding(self, session_id: str, name: str, args: Mapping[str, Any]) -> Optional[tuple]:
+        """Only a single explicit, granted page can survive changes to unrelated checkboxes."""
+        if name == "run_plugin_action":
+            name, args = str(args.get("tool_id") or ""), args.get("params") or {}
+        operation = name.replace(":", ".")
+        if operation != "measure" and operation not in _CALIBRATION_WRITES:
+            return None
+        page_id = str(args.get("page_id") or "")
+        implicit = operation in _CALIBRATION_WRITES and not page_id
+        if implicit:
+            page_id = self.target_page_id({}, self._sessions.get(session_id)) or ""
+        if not page_id or self.workspace is None:
+            return None
+        page = self.workspace.get_page(page_id)
+        source_id = getattr(page, "source_id", None)
+        if not source_id or source_id not in self._session_sources.get(session_id, ()):
+            return None
+        stamp = ("explicit_page", operation, page_id, source_id, self._target_generations.get(session_id, 0),
+                 self._source_revocations.get((session_id, source_id), 0))
+        if operation in _CALIBRATION_WRITES:
+            source = next((s for s in self.workspace.list_sources() if s.source_id == source_id), None)
+            if implicit:
+                stamp = ("implicit_calibration", *stamp[1:], self.binding_generation(session_id))
+            return (*stamp, getattr(source, "data_generation", None), self.page_revision(page_id))
+        return stamp
+
     def bump_binding_generation(self, session_id: Optional[str] = None) -> int:
         key = str(session_id or self.active_session_id or "")
+        self._target_generations[key] = self._target_generations.get(key, 0) + 1
         val = int(self._binding_generations.get(key, 0)) + 1
         self._binding_generations[key] = val
         return val
@@ -960,6 +1051,9 @@ class AgentRuntime:
 
     def set_export_directory(self, path: Any) -> Dict[str, Any]:
         if path in (None, ""):
+            if self.export_dir is not None:
+                self.export_generation += 1
+                self._revoke_mcp()
             self.export_dir = None
             try:
                 self.config.set_directory(None)
@@ -972,6 +1066,9 @@ class AgentRuntime:
             return failure("invalid_directory", message="导出目录不存在或无法访问。")
         if not resolved.is_dir():
             return failure("invalid_directory", message="请选择一个存在的导出目录。")
+        if resolved != self.export_dir:
+            self.export_generation += 1
+            self._revoke_mcp()
         self.export_dir = resolved
         try:
             self.config.set_directory(str(resolved))
@@ -1003,15 +1100,54 @@ class AgentRuntime:
             return
         self._drafts[str(session_id)] = "" if text is None else str(text)
 
+    def _approve_mcp_client(self, client: str) -> Any:
+        from .mcp import approve_client
+        return approve_client(self, client)
+
     def pair_mcp_session(self, client: str) -> Any:
+        """In-process factory. The production bridge must first obtain local consent."""
         from .mcp import McpSession
         return McpSession(self, client)
 
     def mcp_pairs_for(self, session_id: Optional[str]) -> List[Any]:
-        return list(self._mcp_pairs.get(str(session_id or ""), ()))
+        return [g for g in self._mcp_pairs.get(str(session_id or ""), ()) if self._grant_active(g)]
 
     def _register_mcp_pair(self, session_id: str, grant: Any) -> None:
-        self._mcp_pairs.setdefault(str(session_id or ""), []).append(grant)
+        if self._closed or not session_id or session_id not in self._sessions:
+            grant.revoke()
+            return
+        grants = self._mcp_pairs.setdefault(session_id, [])
+        grants[:] = [g for g in grants if g.active]
+        if grant not in grants:
+            grants.append(grant)
+
+    def _revoke_mcp(self, session_id: Optional[str] = None) -> None:
+        for sid, grants in list(self._mcp_pairs.items()):
+            if session_id is None or sid == session_id:
+                for grant in grants:
+                    grant.revoke()
+                self._mcp_pairs.pop(sid, None)
+
+    def _grant_active(self, grant: Any) -> bool:
+        if self._closed or grant is None or not getattr(grant, "active", False):
+            return False
+        sid = grant.session_id
+        session = self._sessions.get(sid)
+        if not session or not any(g is grant for g in self._mcp_pairs.get(sid, ())):
+            return False
+        if (grant.level != self.auth.level_value()
+                or grant.project_id != (session.project_id or "")
+                or grant.directory != (str(Path(self.export_dir).resolve()) if self.export_dir else "")
+                or not grant.sources.issubset(self._session_sources.get(sid, ()))
+                or (grant.pages and (session.target or {}).get("page_id") not in grant.pages)):
+            grant.revoke()
+            return False
+        return True
+
+    @staticmethod
+    def _external_grant() -> Any:
+        call = tool_dispatch.current_call_context()
+        return call.mcp_grant if call else None
 
     def append_session_entry(self, session: Session, entry: Mapping[str, Any]) -> None:
         session.entries.append(dict(entry))
@@ -1035,8 +1171,6 @@ class AgentRuntime:
             return failure("no_source_page", message=CURRENT_MISSING_MESSAGE)
         target = make_target(self.workspace, display.get("source_id"), display.get("page_id"))
         if target is None:
-            target = normalize_target({**display, "pinned_at": time.time()})
-        if target is None:
             return failure("no_source_page", message=CURRENT_MISSING_MESSAGE)
         return self._bind_target(session, target)
 
@@ -1050,6 +1184,8 @@ class AgentRuntime:
         return self._bind_target(session, target)
 
     def _bind_target(self, session: Session, target: Dict[str, Any]) -> Dict[str, Any]:
+        if any(g.pages and target["page_id"] not in g.pages for g in self.mcp_pairs_for(session.id)):
+            self._revoke_mcp(session.id)
         session.target = target
         self.bump_binding_generation(session.id)
         # 显式指定页面时，会话可能已打开。只带入这一个来源，避免改动其他会话。
@@ -1081,7 +1217,7 @@ class AgentRuntime:
                 inner = getattr(receipt, "result", None)
                 body = _receipt_dict(inner) if inner is not None else _receipt_dict(receipt)
                 if isinstance(body, Mapping):
-                    selection_revision = int(body.get("creation_revision") or 0)
+                    selection_revision = int(body.get("revision", body.get("creation_revision")) or 0)
                     entries = body.get("entries")
                     if isinstance(entries, list):
                         for item in entries:
@@ -1164,6 +1300,39 @@ class AgentRuntime:
         selected = self._session_sources.get(session.id) if session is not None else None
         return selected is None or not source_id or str(source_id).strip() in selected
 
+    def _check_mcp_scope(self, session: Session, name: str, args: Mapping[str, Any],
+                         contribution: Any, grant: Any) -> None:
+        """Re-evaluate mutable session state after every local consent dialog."""
+        if not self._grant_active(grant):
+            raise Rejected("revoked", executed=False)
+        if args.get("project_id") and args["project_id"] != grant.project_id:
+            raise Rejected("not_authorized", reason="project_not_granted", executed=False)
+        if name in ("export_1d", "export_map") and not grant.directory:
+            raise Rejected("not_authorized", reason="directory_not_granted", executed=False)
+        if name == "run_oneshot_code" and not grant.directory and any(
+                output.get("filename") for output in args.get("outputs", ())):
+            raise Rejected("not_authorized", reason="directory_not_granted", executed=False)
+        if contribution is None:
+            return
+        for key in ("target_path", "path", "source_path"):
+            if args.get(key):
+                path = Path(str(args[key]))
+                if (not grant.directory or not path.is_absolute()
+                        or not path.resolve().is_relative_to(Path(grant.directory))):
+                    raise Rejected("not_authorized", reason="directory_not_granted", executed=False)
+        if self.workspace is None:
+            return
+        # A contribution without any page parameters may still read the active canvas.
+        # Task queries use their own origin-bound reference and must survive a focus change.
+        targets = ("page_id", "view_id", "source_id", "result_page_id", "source_page_id")
+        if not any(args.get(k) for k in targets) and not args.get("task_id"):
+            view = self.workspace.active_view()
+            active = self.workspace.active_page()
+            if (not self.can_access_page(session, getattr(view, "page_id", None), caller="mcp")
+                    or not self.can_access_page(session, getattr(active, "page_id", None), caller="mcp")
+                    or not self.can_access_source(session, getattr(view, "source_id", None), caller="mcp")):
+                raise Rejected("not_authorized", reason="implicit_target_not_granted", executed=False)
+
     def _check_tool_sources(
         self,
         session: Optional[Session],
@@ -1173,22 +1342,79 @@ class AgentRuntime:
         caller: str = "agent",
         task_id: str = "",
     ) -> None:
-        if not session or session.id not in self._session_sources or self.workspace is None:
+        canonical = name.replace(":", ".")
+        if canonical == "builtin.persistence.save_recipe":
+            # A recipe includes the ancestor chain, possibly across sources.
+            if not session or not self.workspace or not str(args.get("page_id") or "").strip():
+                raise Rejected("invalid_arguments", field="page_id", reason="missing_target", executed=False)
+            self.selected_sources(session.id)
+            current = str(args["page_id"]).strip()
+            seen = set()
+            while current:
+                if current in seen:
+                    raise Rejected("stale_target", field="page_id", reason="invalid_chain", executed=False)
+                seen.add(current)
+                if not self.can_access_page(session, current, caller=caller, task_id=task_id):
+                    raise Rejected("not_authorized", field="page_id", reason="recipe_scope", executed=False,
+                                   message="请先勾选目标页及其上游页面所需的数据源。")
+                page = self.workspace.get_page(current)
+                if page is None:
+                    raise Rejected("stale_target", field="page_id", executed=False)
+                current = str(getattr(page, "parent_page_id", "") or "")
+        if canonical in _CALIBRATION_WRITES or canonical in (
+            "builtin.calibration.preview_calibration", "builtin.calibration.request_calibration_commit",
+            "builtin.calibration.cancel_calibration", "builtin.calibration.export_calibrated",
+        ):
+            if not args.get("source_id") and not args.get("page_id"):
+                raise Rejected("invalid_arguments", field="source_id", reason="missing_target",
+                               message="定标必须明确指定 source_id 或 page_id。", executed=False)
+            if self.workspace is None or session is None:
+                raise Rejected("input_unavailable", reason="missing_workspace", executed=False)
+            page_id = args.get("page_id")
+            source_id = args.get("source_id")
+            if page_id:
+                page = self.workspace.get_page(page_id)
+                resolved = getattr(page, "source_id", None)
+                if not resolved or (source_id and resolved != source_id):
+                    raise Rejected("stale_target", field="page_id", executed=False)
+                source_id = resolved
+            if source_id not in self.available_source_ids():
+                raise Rejected("stale_target", field="source_id", executed=False)
+            if not self.can_access_source(session, source_id, caller=caller, task_id=task_id):
+                raise Rejected("not_authorized", field="source_id", executed=False)
+        if args.get("result_page_id") and self.workspace is not None:
+            result_page = self.workspace.get_page(args["result_page_id"])
+            if result_page is None:
+                raise Rejected("stale_target", field="result_page_id", executed=False)
+            if not self.can_access_page(session, result_page.page_id, caller=caller, task_id=task_id):
+                raise Rejected("not_authorized", field="result_page_id", executed=False)
+        if not session or self.workspace is None:
             return
+
+        def reject_target() -> None:
+            explicit = any(args.get(key) for key in ("page_id", "source_id", "view_id", "source_page_id",
+                                                      "parent_page_id", "other_page_id", "result_page_id"))
+            reason = ("explicit_target_not_granted" if explicit else
+                      "bound_target_revoked" if session.target else "implicit_target_not_granted")
+            raise Rejected("not_authorized", reason=reason, executed=False,
+                           message="请先在对话窗的「数据源」中勾选目标数据源。",
+                           next_action="请确认该会话获准使用的目标，再用明确的 page_id 重试。")
 
         def require_source(source_id: Any) -> None:
             if not self.can_access_source(session, source_id, caller=caller, task_id=task_id):
-                raise Rejected("not_authorized", message="请先在对话窗的「数据源」中勾选目标数据源。")
+                reject_target()
 
         def require_page(page_id: Any) -> None:
             if page_id and not self.can_access_page(session, str(page_id).strip(), caller=caller, task_id=task_id):
-                raise Rejected("not_authorized", message="请先在对话窗的「数据源」中勾选目标数据源。")
+                reject_target()
 
         require_source(args.get("source_id"))
-        if name.startswith("builtin.crop_selection:") and not args.get("view_id"):
-            require_page(getattr(self.workspace.active_view(), "page_id", None)
-                         or getattr(self.workspace.active_view(), "source_id", None))
-        pages = {str(args[key]).strip() for key in ("page_id", "parent_page_id", "other_page_id", "source_page_id") if args.get(key)}
+        if canonical.startswith("builtin.crop_selection.") and not (args.get("view_id") or args.get("page_id")):
+            active = self.workspace.active_view()
+            require_page(getattr(active, "page_id", None))
+            require_source(getattr(active, "source_id", None))
+        pages = {str(args[key]).strip() for key in ("page_id", "parent_page_id", "other_page_id",
+                                                     "source_page_id", "result_page_id") if args.get(key)}
         if name in ("describe_page", "observe_plot", "measure", "preview", "commit_result",
                     "inspect_controls", "operate_control", "run_selection_edc", "export_1d", "export_map",
                     "oneshot_input"):
@@ -1205,11 +1431,20 @@ class AgentRuntime:
                     require_page(active_pid)
                 else:
                     require_source(getattr(active_v, "source_id", None))
-        if name == "create_result" and not args.get("source_id") and not args.get("parent_page_id"):
+        # Standalone scene geometry is fully specified in the request. No active
+        # sample is read or inherited. Explicit page, source and view checks still apply.
+        if (name == "create_result" and not args.get("source_id") and not args.get("parent_page_id")
+                and operations.scene_provider(self, args.get("page_kind")) is None):
             active_p = self.workspace.active_page()
             active_pid = getattr(active_p, "page_id", None)
             if active_pid:
-                require_page(active_pid)
+                if not self.can_access_page(session, active_pid, caller=caller, task_id=task_id):
+                    raise Rejected(
+                        "not_authorized", reason="implicit_target_not_granted", field="parent_page_id", executed=False,
+                        message="没有提供结果的来源，未授权的当前页面不能作为默认目标。",
+                        next_action="若从已获准的页面计算，请把该页面的 page_id 填在 create_result 顶层 parent_page_id，"
+                                    "source_id 填同一页面的来源。多批数据可分别登记到各自的父页。无需勾选无关页面。",
+                    )
             else:
                 require_source(getattr(active_p, "source_id", None))
         for page_id in pages:
@@ -1217,12 +1452,20 @@ class AgentRuntime:
                 require_page(page_id)
         views = {str(args[key]).strip() for key in ("view_id", "other_view_id", "target_view_id") if args.get(key)}
         if views:
+            matched = set()
             for view in self.workspace.list_views():
                 if view.view_id in views:
+                    matched.add(view.view_id)
+                    if (view.view_id == args.get("view_id") and args.get("page_id")
+                            and getattr(view, "page_id", None) != args["page_id"]
+                            and name != "manage_view"):
+                        raise Rejected("stale_target", field="view_id", executed=False)
                     if getattr(view, "page_id", None):
                         require_page(view.page_id)
                     else:
                         require_source(view.source_id)
+            if matched != views:
+                raise Rejected("view_not_found", field="view_id", executed=False)
 
     def _session_or_active(self, session_id: Optional[str] = None) -> Optional[Session]:
         if session_id:
@@ -1289,41 +1532,51 @@ class AgentRuntime:
         return None
 
     def _snapshot_for_page(self, page_id: str) -> Tuple[Any, Optional[str]]:
-        for view in self._page_views(page_id):
-            view_id = str(getattr(view, "view_id", "") or "")
-            if not view_id:
-                continue
+        """Render models can be maps, curves or bundles. Only expose a matching numeric snapshot."""
+        page = self.workspace.get_page(page_id) if self.workspace is not None else None
+        if page is None:
+            return None, None
+        view_ids = [str(view.view_id) for view in self._page_views(page_id) if getattr(view, "view_id", None)]
+        if operations.is_scene(self, page):
+            # Geometry must never be measured as if it were a parent volume.
+            return None, view_ids[0] if view_ids else None
+        for view_id in view_ids:
             if self.canvas is not None:
                 try:
                     snapshot = self.canvas.capture_view_snapshot(view_id)
                 except Exception:
-                    snapshot = None
-                if snapshot is not None:
-                    return snapshot, view_id
-            provider_snapshot = self._provider_snapshot(page_id)
-            if provider_snapshot is not None:
-                return provider_snapshot, view_id
-            if self.data is not None:
-                try:
-                    snapshot = self.data.capture_view_data(view_id=view_id, scope="displayed_current")
-                except Exception:
-                    snapshot = None
-                if snapshot is not None:
+                    continue
+                if operations.page_snapshot_compatible(page, snapshot):
                     return snapshot, view_id
         provider_snapshot = self._provider_snapshot(page_id)
-        if provider_snapshot is not None:
-            return provider_snapshot, None
+        primary_view = view_ids[0] if view_ids else None
+        if operations.page_snapshot_compatible(page, provider_snapshot):
+            return provider_snapshot, primary_view
         if self.data is not None:
-            try:
-                snapshot = self.data.capture_view_data(page_id=page_id, scope="displayed_current")
-            except Exception:
-                snapshot = None
-            if snapshot is not None:
-                return snapshot, None
+            for view_id in [*view_ids, None]:
+                target = {"view_id": view_id} if view_id else {"page_id": page_id}
+                try:
+                    snapshot = self.data.capture_view_data(scope="displayed_current", **target)
+                except Exception:
+                    continue
+                if operations.page_snapshot_compatible(page, snapshot):
+                    return snapshot, view_id or primary_view
         return None, None
 
     # ------------------------------------------------------------------ 动态工具目录
-    def _live_contributions(self) -> List[AgentToolContribution]:
+    def _action_access(self) -> Any:
+        getter = getattr(self.ctx, "get_service", None)
+        return getter("kernel.action_access", required=False) if getter else None
+
+    def _allows_action(self, item: Any, channel: Optional[str] = None) -> bool:
+        access = self._action_access()
+        if access is None:
+            return True
+        if not channel:
+            channel = "external" if self._external_grant() is not None else "internal"
+        return bool(access.allows(item, channel))
+
+    def _live_contributions(self, channel: Optional[str] = None) -> List[AgentToolContribution]:
         if self.ctx is None:
             return []
         try:
@@ -1332,7 +1585,7 @@ class AgentRuntime:
             return []
         contributions: List[AgentToolContribution] = []
         for item in items:
-            if isinstance(item, AgentToolContribution):
+            if isinstance(item, AgentToolContribution) and self._allows_action(item, channel):
                 contributions.append(item)
         return contributions
 
@@ -1370,11 +1623,11 @@ class AgentRuntime:
         )
         return tool
 
-    def catalog(self) -> Dict[str, Dict[str, Any]]:
+    def catalog(self, *, channel: Optional[str] = None) -> Dict[str, Dict[str, Any]]:
         entries: Dict[str, Dict[str, Any]] = {}
         for name, spec in TOOLS.items():
             entries[name] = {"tool": spec, "contribution": None, "source": "builtin", "op_class": spec.op_class or AuthorizationClass.READ}
-        for item in self._live_contributions():
+        for item in self._live_contributions(channel):
             tool = self._tool_from_contribution(item)
             entries[item.tool_id] = {
                 "tool": tool,
@@ -1405,10 +1658,12 @@ class AgentRuntime:
             )
         return result
 
-    def mcp_tools(self) -> Dict[str, Tool]:
-        """Legacy MCP tool surface: excludes new Phase 1 tools and keeps 2-arg read_project_file."""
+    def mcp_tools(self, *, grant: Any = None) -> Dict[str, Tool]:
+        """No grant is the offline upper bound. Live connections always supply their own."""
+        if grant is not None and not self._grant_active(grant):
+            return {}
         tools: Dict[str, Tool] = {}
-        for name, entry in self.catalog().items():
+        for name, entry in self.catalog(channel="external").items():
             if name in ("search_project_files", "edit_project_file"):
                 continue
             spec: Tool = entry["tool"]
@@ -1427,7 +1682,7 @@ class AgentRuntime:
         return tools
 
     def catalog_for_mcp(self) -> Dict[str, Dict[str, Any]]:
-        entries = self.catalog()
+        entries = self.catalog(channel="external")
         tools = self.mcp_tools()
         result: Dict[str, Dict[str, Any]] = {}
         for name, tool in tools.items():
@@ -1441,7 +1696,10 @@ class AgentRuntime:
 
     # ------------------------------------------------------------------ 授权裁决
     def set_authorization_level(self, level: Any) -> Dict[str, Any]:
+        previous = self.auth.level_value()
         value = self.auth.set_level(level)
+        if previous != value.value:
+            self._revoke_mcp()
         self.auth_generation += 1
         self._publish("builtin.agent.authorization_changed", {"level": value.value})
         self._refresh_pet()
@@ -1468,12 +1726,21 @@ class AgentRuntime:
         except Exception:
             pass
 
+    approved_tool_call = runtime_conflicts.approved_tool_call
+
     def _confirm(self, prompt: Mapping[str, Any]) -> bool:
+        approval = runtime_conflicts.APPROVAL.get()
+        if approval is not None and approval.consume(self, prompt):
+            return True
+        grant = self._external_grant()
         callback = self.confirm_callback
+        if grant is not None and self.mcp_bridge is not None:
+            callback = self.mcp_pair_fallback
         if callback is None:
             return False
         try:
-            return bool(callback(dict(prompt)))
+            approved = callback(dict(prompt)) is True
+            return approved and (grant is None or self._grant_active(grant))
         except Exception:
             return False
 
@@ -1504,6 +1771,25 @@ class AgentRuntime:
         *,
         caller: str = "agent",
     ) -> None:
+        if (caller == "agent" and name in ("write_project_file", "delete_project_file")
+                and session is not None):
+            # Unbound, taskless service calls predate the conversation picker. An
+            # actual controller or explicit task may only modify its own project.
+            call = tool_dispatch.current_call_context()
+            ctrl = self._controllers.get(session.id)
+            if ctrl is not None or (call and call.task_id):
+                if getattr(ctrl, "builtin", None) == "plan" or getattr(ctrl, "plan_pending", False):
+                    raise Rejected("not_authorized", reason="plan_mode", executed=False)
+                pid = str(args.get("project_id") or "").strip()
+                bound = str(session.project_id or "").strip()
+                creating = (not bound and name == "write_project_file"
+                            and args.get("path") == "plugin.json" and args.get("baseline") == ""
+                            and session.work_mode == "authoring" and not self.projects.exists(pid))
+                if not creating and (not bound or pid != bound):
+                    raise Rejected("not_authorized", executed=False,
+                                   reason="project_mismatch" if bound else "project_not_bound",
+                                   message="请先在当前对话绑定要修改的作品，原工程未改动。",
+                                   next_action="选择工程后重新读取文件和摘要，再提交修改。")
         is_ranged_read = (name == "read_project_file" and ("start_line" in args or "end_line" in args))
         is_read_tool = name in ("read_project_file", "search_project_files")
         if name != "edit_project_file" and not is_read_tool:
@@ -1575,44 +1861,218 @@ class AgentRuntime:
         return None
 
     # ------------------------------------------------------------------ 工具执行
+    def _invocation_validity(self, name: str, args: Mapping[str, Any], session: Session,
+                             grant: Any) -> Any:
+        """Hold the original authorization for kernel handles, independent of later focus changes."""
+        sid = session.id
+        epoch = self.auth_generation
+        pages = set()
+        sources = set()
+        targets = [args]
+        if name == "run_plugin_action":
+            targets.append(args.get("params"))
+        elif name == "operate_control" and str(args.get("control_id", "")).startswith("tool:"):
+            targets.append(operations._parse_control_value(args.get("value")))
+        for target in targets:
+            if not isinstance(target, Mapping):
+                continue
+            if target.get("source_id"):
+                sources.add(str(target["source_id"]))
+            for key in ("page_id", "parent_page_id", "other_page_id", "source_page_id", "result_page_id"):
+                if target.get(key):
+                    pages.add(str(target[key]))
+        if self.workspace is not None:
+            for page_id in pages:
+                page = self.workspace.get_page(page_id)
+                if getattr(page, "source_id", None):
+                    sources.add(page.source_id)
+        # Reject unselected explicit targets before kernel admission. Kernel validity
+        # also covers later revocation and must not be used to infer the first denial.
+        unselected = [source for source in sources if not self.source_selected(session, source)]
+        if unselected:
+            revoked = any((sid, source) in self._task_artifact_revoked for source in unselected)
+            if revoked:
+                raise Rejected("not_authorized", executed=False, reason="source_revoked", retryable=False,
+                               message="用户已撤回目标来源授权。仅用户再次主动在「数据源」中勾选后，才可重新读取。",
+                               next_action="请停止请求该来源，排除其旧证据，继续处理其他已授权来源。"
+                                           "若用户后续重新授权，核对页面和版本，重新发起测量。")
+            raise Rejected("not_authorized", executed=False,
+                           reason="explicit_target_not_granted",
+                           message="请先在对话窗的「数据源」中勾选目标数据源。",
+                           next_action="勾选后请用明确的 page_id 重试这一步。")
+        stamps = {source: self._source_revocations.get((sid, source), 0) for source in sources}
+
+        def valid() -> bool:
+            if self._closed or self._sessions.get(sid) is not session or self.auth_generation != epoch:
+                return False
+            if grant is not None and not self._grant_active(grant):
+                return False
+            return all(self._source_revocations.get((sid, source), 0) == stamp
+                       and self.source_selected(session, source)
+                       and (grant is None or source in grant.sources)
+                       for source, stamp in stamps.items())
+
+        return valid
+
     def execute_tool(self, name: str, args: Optional[Mapping[str, Any]] = None, *,
                      session_id: Optional[str] = None, conflict_override: bool = False,
                      measurement_snapshot: Any = None, caller: str = "agent",
-                     caller_id: Optional[str] = None,
+                     caller_id: Optional[str] = None, mcp_grant: Any = None,
+                     mcp_request_id: Optional[str] = None,
+                     export_generation: Optional[int] = None,
                      cancel_token: Any = None, search_deadline: Optional[float] = None,
                      record_call: Optional[bool] = None, call_id: str = "",
                      task_id: str = "") -> Dict[str, Any]:
         if self._closed:
-            return {"ok": False, "error_code": "stale_instance", "message": "Agent 插件实例已停用。"}
-        should_record = (
-            (not getattr(self, "_suppress_tool_record", False))
-            if record_call is None
-            else bool(record_call)
-        )
-        entries = self.catalog()
+            return failure("stale_instance", executed=False)
+        parent = tool_dispatch.current_call_context()
+        if parent and parent.mcp_grant is not None:
+            caller, caller_id = parent.caller, parent.caller_id
+            session_id, mcp_grant = parent.session_id, parent.mcp_grant
+            record_call = False
+        external = caller == "mcp"
+        if external and (not self._grant_active(mcp_grant) or session_id != mcp_grant.session_id
+                         or caller_id != mcp_grant.connection_id):
+            return failure("not_authorized", reason="invalid_connection", executed=False)
         session = self._session_or_active(session_id)
+        if session is None:
+            return failure("not_found", reason="unknown_session", executed=False)
+        ctx = tool_dispatch.CallContext(
+            session_id=session.id, task_id=str(task_id or ""), caller=caller,
+            caller_id=str(caller_id or caller), call_id=str(call_id or ""),
+            record_call=record_call is not False, conflict_override=bool(conflict_override),
+            cancel_token=cancel_token, search_deadline=search_deadline,
+            mcp_grant=mcp_grant, mcp_request_id=mcp_request_id,
+            export_generation=export_generation)
+        if task_id and self.conflicts.finished(session.id, task_id):
+            if name in ("export_1d", "export_map") and caller == "agent":
+                historical = operations.finished_export_receipt(self, session, ctx, name, args or {})
+                if historical is not None:
+                    return historical
+            return failure("task_stopped", executed=False)
+        if (session.id not in self._session_sources
+                and ((name == "inspect_controls" and session.id in self._controllers)
+                     or (name == "create_result" and isinstance(args, Mapping)
+                         and operations.scene_provider(self, args.get("page_kind")) is not None))):
+            # A live controller can dispatch before its data-picker widget has opened.
+            self.selected_sources(session.id)
+        approval = runtime_conflicts.APPROVAL.get()
+        if approval is not None and approval.issued_here(parent):
+            approval.bind(self, ctx, name, args or {})
+        if name == "operate_control" and isinstance(args, Mapping) and isinstance(args.get("control_id"), str):
+            args = dict(args, control_id=args["control_id"].strip())
+        try:
+            access = self._action_access()
+            scope = access.invocation(
+                "external" if external else "internal", caller_id=ctx.caller_id, session_id=session.id,
+                valid=self._invocation_validity(name, args or {}, session, mcp_grant),
+            ) if access is not None else nullcontext()
+            with tool_dispatch.call_context_scope(ctx), scope:
+                result = self._execute_bound(name, args, session=session, call=ctx,
+                                             measurement_snapshot=measurement_snapshot)
+        except Rejected as exc:
+            result = exc.receipt()
+        except NotAuthorizedError:
+            result = failure("not_authorized", reason="revoked",
+                             message="本次调用的授权已失效。", executed=False,
+                             next_action="请先检查该会话当前获准的数据和操作范围。")
+        if external and record_call is not False and self._sessions.get(session.id) is session:
+            entry = tool_entry(name, dict(args or {}), result, origin="mcp", client=mcp_grant.client,
+                               summary=str(result.get("message") or ""), time=time.time())
+            self.append_session_entry(session, entry)
+        return result
+
+    def plugin_control_binding(self, session_id, args):
+        """Freeze effective parameters, provider and data version for one chat decision."""
+        session = self._sessions[session_id]
+        wrapped, (source, page, revision) = operations.plugin_control_request(self, session, args)
+        record = next((s for s in self.workspace.list_sources() if s.source_id == source), None)
+        access = self._action_access()
+        return (wrapped, source, page, revision, getattr(record, "data_generation", None),
+                access.revision() if access is not None else None,
+                id(self._plugin_tools().get(wrapped["tool_id"])))
+
+    def _execute_bound(self, name: str, args: Optional[Mapping[str, Any]], *,
+                       session: Session, call: tool_dispatch.CallContext, measurement_snapshot: Any) -> Dict[str, Any]:
+        caller, task_id = call.caller, call.task_id
+        if cancel_requested(call.cancel_token):
+            return failure("cancelled", executed=False)
+        cancel_token, search_deadline = call.cancel_token, call.search_deadline
+        should_record = call.record_call and caller != "mcp" and not getattr(self, "_suppress_tool_record", False)
+        entries = self.catalog()
         plan = tool_dispatch.resolve_catalog_entry(entries, name, args or {}, caller=caller)
+        control_plan = None
+        if (caller == "agent" and call.call_id and plan.status == "execute" and name == "operate_control"
+                and str(plan.args.get("control_id") or "").startswith("tool:")):
+            # Preserve the controller's call ID. A recursive execute_tool would create
+            # an unrelated call context, which cannot consume this one-shot approval.
+            control_plan = plan
+            self._check_tool_sources(session, name, plan.args, caller=caller, task_id=task_id)
+            wrapped, control_scope = operations.plugin_control_request(self, session, plan.args)
+            plan = tool_dispatch.resolve_catalog_entry(entries, "run_plugin_action", wrapped, caller=caller)
         if plan.status != "execute":
+            if (plan.receipt or {}).get("error_code") in ("not_found", "unknown_tool"):
+                denied = self._unavailable_action(plan.name)
+                if denied["error_code"] == "not_authorized" or name == "run_plugin_action":
+                    return denied
             return dict(plan.receipt or failure("unknown_tool", message=f"未知工具：{name}"))
         name = plan.name
         args = plan.args
         contribution = plan.contribution
-        spec = plan.spec
+        if name in ("preview", "commit_result"):
+            args = operations.resolve_result_target(self, session, args)
+        if name == "create_result":
+            args = self._resolve_creation_lineage(args, session, caller)
+        runtime_conflicts.resolve_target(self, session, name, args, contribution)
+        if contribution is not None and contribution.applicable_page_kinds is not None:
+            pid = self.target_page_id(args, session)
+            page = self.workspace.get_page(pid) if self.workspace is not None and pid else None
+            if getattr(page, "page_kind", None) not in contribution.applicable_page_kinds:
+                return failure("unsupported_page_kind", field="page_id", executed=False)
+        if caller == "agent" and getattr(self.config, "chat_only", False) and not plan.spec.interaction:
+            return failure("not_authorized", reason="chat_only", executed=False)
+        if name == "run_selection_edc" and args.get("register"):
+            controller = self._controllers.get(session.id)
+            if getattr(controller, "builtin", None) == "plan" or getattr(controller, "plan_pending", False):
+                return failure("plan_pending", field="register", executed=False)
         op_class = plan.op_class
+        guard = runtime_conflicts.DispatchGuard(self, session, call) if (
+            control_plan is not None or op_class != AuthorizationClass.READ or is_write(name, args)) else None
+        if guard:
+            guard.check()
         plugin_request = plan.plugin_request
+        if call.mcp_request_id and (plugin_request or args.get("request_id")) not in (None, "", call.mcp_request_id):
+            return failure("request_conflict", reason="ambiguous_request_id", executed=False)
         try:
+            if caller == "mcp":
+                self._check_mcp_scope(session, name, args, contribution, call.mcp_grant)
             self._check_project_boundary(session, name, args, caller=caller)
             self._check_tool_sources(session, name, args, caller=caller, task_id=task_id)
         except Rejected as exc:
             return exc.receipt()
+        if name == "operate_control" and not args.get("page_id"):
+            page_id = self.target_page_id(args, session)
+            if not page_id:
+                return failure("page_not_found", executed=False)
+            args["page_id"] = page_id
         self._tool_calls += 1
         self._refresh_pet("working")
 
-        plan = tool_dispatch.evaluate_authorization(
-            plan,
-            auth_decide=self.auth.decide,
-            auth_level_value=self.auth.level_value,
-        )
+        try:
+            plan = tool_dispatch.evaluate_authorization(
+                plan, auth_decide=self.auth.decide, auth_level_value=self.auth.level_value)
+            if control_plan is not None:
+                outer = tool_dispatch.evaluate_authorization(
+                    control_plan, auth_decide=self.auth.decide, auth_level_value=self.auth.level_value)
+                # A denial at either level wins. If only the outer operation
+                # would ask, retain that check even for a read-only contribution.
+                if outer.status == "ui_confirm_required" and (
+                        not outer.requires_ui_confirm or plan.status == "execute"):
+                    plan = outer
+        except Exception:
+            return failure("not_authorized", reason="authorization_unavailable", executed=False)
+        if plan.status not in ("execute", "interaction", "ui_confirm_required"):
+            return failure("not_authorized", reason="invalid_decision", executed=False)
         if plan.status == "interaction":
             interaction_id = "interaction-" + uuid.uuid4().hex[:12]
             self._interactions[interaction_id] = {
@@ -1637,79 +2097,163 @@ class AgentRuntime:
             if plan.confirm_prompt is not None:
                 confirmed = False
                 if plan.requires_ui_confirm:
-                    confirmed = self._request_confirmation(plan.confirm_prompt)
+                    prompt = plan.confirm_prompt
+                    if control_plan is not None:
+                        prompt = dict(prompt, tool="operate_control", control_action=name)
+                    confirmed = self._request_confirmation(prompt)
                 if not confirmed:
-                    result = dict(plan.receipt or {})
+                    result = dict(plan.receipt or failure("not_authorized"))
+                    result.setdefault("executed", False)
                     self._record_tool_call(session, name, args, result, record_call=should_record)
                     return result
                 # Re-verify binding/mode/plan after interactive confirmation.
                 try:
+                    if caller == "mcp":
+                        self._check_mcp_scope(session, name, args, contribution, call.mcp_grant)
                     self._check_project_boundary(session, name, args, caller=caller)
+                    self._check_tool_sources(session, name, args, caller=caller, task_id=task_id)
                 except Rejected as exc:
                     result = exc.receipt()
                     self._record_tool_call(session, name, args, result, record_call=should_record)
                     return result
             else:
-                result = dict(plan.receipt or {})
+                result = dict(plan.receipt or failure("not_authorized"))
+                result.setdefault("executed", False)
                 self._record_tool_call(session, name, args, result, record_call=should_record)
                 return result
 
-        conflict = self._conflict_gate(session, name, args, force=bool(conflict_override))
-        if conflict is not None:
-            self._record_tool_call(session, name, args, conflict, record_call=should_record)
-            self._refresh_pet()
-            return conflict
+        if caller == "mcp" and not self._grant_active(call.mcp_grant):
+            return failure("revoked", executed=False)
+        if contribution is not None and not self._allows_action(contribution):
+            return failure("not_authorized", reason="action_unavailable", executed=False)
 
-        call_ctx = tool_dispatch.CallContext(
-            session_id=session.id if session is not None else str(session_id or ""),
-            task_id=str(task_id or ""),
-            caller=str(caller or "agent"),
-            caller_id=str(caller_id or caller or "agent"),
-            call_id=str(call_id or ""),
-            record_call=should_record,
-            conflict_override=bool(conflict_override),
-            cancel_token=cancel_token,
-            search_deadline=search_deadline,
-        )
-        with tool_dispatch.call_context_scope(call_ctx):
-            try:
-                if contribution is not None:
-                    def invoke():
-                        call_args = dict(args)
-                        blocked = tool_dispatch.validate_crop_contribution_args(
-                            name,
-                            call_args,
-                            page_revision=self.page_revision,
-                            target_page_id=lambda a: self.target_page_id(a, session),
-                            check_revision=operations._check_revision,
-                        )
-                        if blocked is not None:
-                            return blocked
+        def dispatch() -> Dict[str, Any]:
+            if guard:
+                guard.check()
+            if cancel_requested(call.cancel_token):
+                return failure("cancelled", executed=False)
+            if name in runtime_conflicts.PROJECT_WRITES:
+                self._check_project_boundary(session, name, args, caller=caller)
+            if contribution is not None:
+                call_args = dict(args)
+                if op_class == AuthorizationClass.EXPORT and caller == "agent":
+                    # Only the host may resolve a chat-supplied filename. Command
+                    # implementations also serve the manual UI and expect a path.
+                    blocked = self._prepare_export_paths(call_args)
+                    if blocked is not None:
+                        return blocked
+                blocked = tool_dispatch.validate_crop_contribution_args(
+                    name, call_args, live_page_state=self._live_page_state,
+                    target_page_id=lambda a: self.target_page_id(a, session),
+                    check_revision=operations._check_revision,
+                )
+                if blocked is not None:
+                    return blocked
+                access = self._action_access()
+                try:
+                    with access.bind(contribution) if access is not None else nullcontext():
+                        if (op_class == AuthorizationClass.EXPORT and caller == "agent"
+                                and call_args.get("target_path") and call_args.get("format_id")
+                                and call_args.get("page_id")):
+                            target = Path(call_args["target_path"])
+                            with observe_commit(call_args["page_id"], call_args["format_id"], target) as commit:
+                                result = self._run_contribution(contribution, call_args)
+                            if result.get("error_code") == "write_unknown":
+                                return self._reconcile_export(commit, call, session) or result
+                            if commit.digest and result.get("ok"):
+                                return self._verified_export(commit, result)
+                            return result
                         return self._run_contribution(contribution, call_args)
+                except NotAuthorizedError:
+                    raise Rejected("not_authorized", reason="action_unavailable", executed=False)
+            handler = getattr(self, "_tool_" + name, None)
+            if handler is None:
+                return failure("unknown_tool", message=f"工具 {name} 未实现。", executed=False)
+            if name == "measure" and measurement_snapshot is not None:
+                return operations.measure(self, session, args, captured=measurement_snapshot)
+            if name == "search_project_files":
+                return self._tool_search_project_files(
+                    args, session, cancel_token=cancel_token, deadline=search_deadline)
+            return handler(args, session)
 
-                    if plugin_request and op_class != AuthorizationClass.READ:
-                        key = f"plugin:{session.id if session else ''}:{plugin_request}"
-                        result = operations._idempotent(self, key, {"tool": name, "params": args}, invoke)
-                    else:
-                        result = invoke()
-                else:
-                    handler = getattr(self, "_tool_" + name, None)
-                    if handler is None:
-                        result = failure("unknown_tool", message=f"工具 {name} 未实现。")
-                    elif name == "measure" and measurement_snapshot is not None:
-                        result = operations.measure(self, session, args, captured=measurement_snapshot)
-                    elif name == "search_project_files":
-                        result = self._tool_search_project_files(
-                            args, session, cancel_token=cancel_token, deadline=search_deadline
-                        )
-                    else:
-                        result = handler(args, session)
+        def invoke() -> Dict[str, Any]:
+            if guard:
+                guard.check()
+            if cancel_requested(call.cancel_token):
+                return failure("cancelled", executed=False)
+            old_page = (self.target_page_id(args, session) if name in ("manage_view", "operate_control")
+                        else args.get("page_id"))
+            reservations = []
+            blocked = self._conflict_gate(session, name, args, force=call.conflict_override,
+                                          contribution=contribution, reservations=reservations)
+            if blocked is not None:
+                return blocked
+            fork = args.get("page_id") if old_page and old_page != args.get("page_id") else ""
+            if not fork and not reservations:
+                return dispatch()
+            try:
+                if caller == "mcp":
+                    self._check_mcp_scope(session, name, args, contribution, call.mcp_grant)
+                self._check_tool_sources(session, name, args, caller=caller, task_id=task_id)
+                if contribution is not None and not self._allows_action(contribution):
+                    raise Rejected("not_authorized", reason="action_unavailable", executed=False)
+                receipt = dispatch()
             except Rejected as exc:
-                result = exc.receipt()
-            except Exception as exc:  # noqa: BLE001 - 工具执行错误转为结构化失败回执
-                self._last_error = str(exc)[:300]
-                result = {"ok": False, "error_code": "action_failed", "message": f"工具执行失败：{exc}"[:300]}
+                receipt = exc.receipt()
+            except Exception:
+                receipt = failure("write_unknown", retryable=False)
+            if (not receipt.get("ok") and not receipt.get("executed") and not receipt.get("partial")
+                    and receipt.get("error_code") != "write_unknown"):
+                with self._conflict_lock:
+                    for claim in reservations:
+                        claim.rollback()
+            if fork:
+                if receipt.get("ok") and guard:
+                    try:
+                        guard.check()
+                    except Rejected as exc:
+                        # The copy was already written. Do not bind the stale task or replay the write.
+                        return failure(exc.code, executed=True, partial=True, retryable=False,
+                                       message="已写入独立页，但任务或授权已变化，未改绑。")
+                return self._finish_page_fork(session, old_page, fork, receipt, call)
+            return receipt
+
+        try:
+            if contribution is not None and op_class != AuthorizationClass.READ:
+                request_id = plugin_request or call.mcp_request_id
+                identity = {"tool": name, "params": args}
+                if op_class == AuthorizationClass.EXPORT:
+                    identity["directory"] = str(self.export_dir or "")
+                result = operations._idempotent(
+                    self, request_id, identity, invoke, instance=contribution)
+            elif (name in ("manage_view", "create_result", "export_1d", "export_map")
+                  or (name == "run_oneshot_code" and any(item.get("filename") for item in args["outputs"]))
+                  or (caller == "mcp" and name in ("write_project_file", "delete_project_file"))):
+                request_id = args.get("request_id") or call.mcp_request_id
+                identity = {"tool": name, "params": dict(args)}
+                if name in ("export_1d", "export_map", "run_oneshot_code"):
+                    identity["directory"] = str(self.export_dir or "")
+                result = operations._idempotent(self, request_id, identity, invoke)
+            elif name == "operate_control" and str(args.get("control_id", "")).startswith("param:"):
+                # Include any automatic page duplication in the same idempotent write.
+                identity = {"tool": name, "params": dict(args, page_id=self.target_page_id(args, session))}
+                request_id = args.pop("request_id", None) or call.mcp_request_id
+                try:
+                    result = operations._idempotent(self, request_id, identity, invoke)
+                finally:
+                    args["request_id"] = request_id
+            else:
+                result = invoke()
+        except Rejected as exc:
+            result = exc.receipt()
+        except Exception as exc:  # noqa: BLE001 - 工具执行错误转为结构化失败回执
+            self._last_error = str(exc)[:300]
+            result = {"ok": False, "error_code": "action_failed", "message": f"工具执行失败：{exc}"[:300]}
         result = self._normalize_result(result)
+        if control_plan is not None:
+            result["control_id"] = control_plan.args["control_id"]
+            result.setdefault("source_id", control_scope[0])
+            result.setdefault("page_id", control_scope[1])
         self._after_tool(session, name, args, result, caller=caller, task_id=task_id)
         self._record_tool_call(session, name, args, result, record_call=should_record)
         self._refresh_pet()
@@ -1775,190 +2319,140 @@ class AgentRuntime:
         return [dict(item) for item in self._interactions.values() if not item.get("resolved")]
 
     def _run_contribution(self, contribution: AgentToolContribution, args: Mapping[str, Any]) -> Dict[str, Any]:
+        def dispatch_error(message: Any) -> Dict[str, Any]:
+            if contribution.op_class == AuthorizationClass.READ:
+                return failure("action_failed", message=str(message)[:300])
+            return failure("write_unknown", reason="lost_action_receipt", retryable=False,
+                           message=str(message)[:300], next_action="写入结果待核对。请先读取目标状态，勿自动重试。")
+
         if contribution.handler is not None:
             try:
                 returned = contribution.handler(dict(args))
-            except Exception as exc:  # noqa: BLE001
-                return {"ok": False, "error_code": "action_failed", "message": str(exc)[:300]}
-            return self._normalize_result(returned)
-        if contribution.command_id and self.shell is not None:
+            except Exception as exc:
+                return dispatch_error(exc)
+            if returned is None:
+                return dispatch_error("动作未返回回执。")
+            payload = self._normalize_result(returned)
+        elif contribution.command_id and self.shell is not None:
             try:
                 receipt = self.shell.execute_command(contribution.command_id, **dict(args))
-            except Exception as exc:  # noqa: BLE001
-                return {"ok": False, "error_code": "action_failed", "message": str(exc)[:300]}
+            except Exception as exc:
+                return dispatch_error(exc)
             payload = _receipt_dict(receipt)
+            if not payload.get("ok") and payload.get("code") in (
+                    "not_authorized", "unknown_command", "command_unavailable"):
+                payload["executed"] = False
             inner = getattr(receipt, "result", None)
-            if inner is not None:
+            if isinstance(inner, (list, tuple)) and contribution.op_class == AuthorizationClass.READ:
+                # Read commands may return a collection (e.g. available
+                # formats) inside a successful command receipt.
+                payload["result"] = jsonable(inner)
+            elif inner is not None:
                 result = payload["result"] = _receipt_dict(inner)
                 if payload.get("ok") and result.get("ok") is False:
                     payload.update(ok=False, code=result.get("code") or "action_failed",
                                    error_code=result.get("error_code") or result.get("code")
                                    or "action_failed", message=result.get("message", ""))
+                    for key in ("executed", "retryable", "partial", "saved_files", "page_registered"):
+                        if key in result:
+                            payload[key] = result[key]
             payload["command_id"] = contribution.command_id
-            return payload
-        return {"ok": False, "error_code": "input_unavailable", "message": "该工具没有可执行的 handler 或外壳命令。"}
+        else:
+            return failure("input_unavailable", message="该工具没有可执行的 handler 或外壳命令。", executed=False)
+        if (not payload.get("ok") and payload.get("executed") is not False
+                and (payload.get("error_code") or payload.get("code")) == "command_failed"):
+            return dispatch_error(payload.get("message") or "无法核实命令结果。")
+        return payload
 
     # ------------------------------------------------------------------ 冲突协调
-    def _conflict_gate(self, session: Optional[Session], name: str, args: Mapping[str, Any],
-                       *, force: bool = False) -> Optional[Dict[str, Any]]:
-        if session is None or force:
-            return None
-        effect = ""
-        shared_key = ""
-        payload: Any = None
-        auto_name = False
-        if name == "manage_view":
-            action = str(args.get("action") or "")
-            effect = EFFECT_VIEW if action not in ("rename", "delete_page") else EFFECT_DISPLAY
-        elif name == "operate_control":
-            control_id = str(args.get("control_id") or "")
-            key = control_id[len("param:"):] if control_id.startswith("param:") else control_id
-            lowered = key.lower()
-            if any(token in lowered for token in ("denoise", "去噪", "background", "enhance")):
-                effect = EFFECT_DATA
-                binding = self.session_binding(session) or current_display(self.workspace)
-                source_id = str(args.get("source_id") or getattr(binding, "source_id", "") or "")
-                page_id = str(args.get("page_id") or getattr(binding, "page_id", "") or "")
-                shared_key = source_id + "|" + page_id
-                payload = {"control_id": control_id, "value": args.get("value")}
-            elif (lowered in ("rotation_deg", "e_flipped", "z_rotated")
-                  or lowered.startswith(("colormap", "display", "camera", "color", "levels"))):
-                binding = self.session_binding(session) or current_display(self.workspace)
-                page_id = str(args.get("page_id") or getattr(binding, "page_id", "") or "")
-                if page_id:
-                    effect = EFFECT_DISPLAY
-                    payload = {"control_id": control_id, "value": args.get("value")}
-        elif name == "create_result":
-            effect = EFFECT_CREATE
-        elif name in ("write_project_file", "edit_project_file", "delete_project_file"):
-            effect = EFFECT_PLUGIN_PROJECT
-            shared_key = str(args.get("project_id") or "")
-        elif name in ("load_project", "reload_project", "rollback_project"):
-            effect = EFFECT_PLUGIN_TRIAL
-            shared_key = str(args.get("project_id") or "")
-        elif name in ("export_1d", "export_map"):
-            effect = EFFECT_EXPORT
-            shared_key = str(args.get("filename") or "")
-            payload = shared_key
-            auto_name = True
-        elif name in ("commit_result", "run_selection_edc"):
-            if name == "commit_result" or bool(args.get("register")):
-                effect = EFFECT_CREATE
-        elif name == "run_plugin_action" or ":" in name or name.startswith("builtin."):
-            target_tool_id = str(args.get("tool_id") or "") if name == "run_plugin_action" else name
-            target_params = args.get("params") if name == "run_plugin_action" and isinstance(args.get("params"), Mapping) else args
-            target_contrib = self._plugin_tools().get(target_tool_id)
-            if target_contrib is not None and target_contrib.op_class != AuthorizationClass.READ:
-                if target_tool_id.startswith(("builtin.denoise.", "builtin.calibration:", "builtin.local_enhancement:")):
-                    effect = EFFECT_DATA
-                    binding_tmp = self.session_binding(session) or current_display(self.workspace)
-                    source_id = str(target_params.get("source_id") or getattr(binding_tmp, "source_id", "") or "")
-                    page_id_tmp = str(target_params.get("page_id") or getattr(binding_tmp, "page_id", "") or "")
-                    shared_key = source_id + "|" + page_id_tmp
-                    payload = {"tool_id": target_tool_id, "params": dict(target_params)}
-                elif target_tool_id.startswith(("builtin.crop_selection:", "builtin.display_controls:")):
-                    effect = EFFECT_DISPLAY
-                    payload = {"tool_id": target_tool_id, "params": dict(target_params)}
-                elif target_tool_id.startswith(("builtin.slicing:", "builtin.spectral_analysis:")):
-                    effect = EFFECT_CREATE
-                elif target_contrib.op_class == AuthorizationClass.EXPORT:
-                    effect = EFFECT_EXPORT
-                    shared_key = str(target_params.get("target_path") or target_params.get("path") or "")
-                    payload = shared_key
-        if not effect:
-            return None
-        binding = self.session_binding(session) or current_display(self.workspace)
-        task_id = str((session.task or {}).get("id") if isinstance(session.task, Mapping) else session.id)
-        self.conflicts.ensure_task(session.id, task_id, binding)
-        op = Operation(
-            session_id=session.id,
-            task_id=task_id,
-            effect=effect,
-            source_id=str(getattr(binding, "source_id", "") or ""),
-            page_id=str(args.get("page_id") or getattr(binding, "page_id", "") or ""),
-            shared_key=shared_key,
-            payload=payload,
-            auto_name=auto_name,
-        )
+    def _conflict_gate(self, session: Optional[Session], name: str, args: Dict[str, Any],
+                       *, force: bool = False, probe: bool = False, contribution: Any = None, reservations=None
+                       ) -> Optional[Dict[str, Any]]:
+        if session is None or self._sessions.get(session.id) is not session:
+            return runtime_conflicts.hold("session_closed")
+        call = tool_dispatch.current_call_context()
+        force = bool(force and call and call.caller == "agent")
         try:
-            decision = self.conflicts.decide(op)
-        except Exception:
-            return None
-        if decision.action == ACTION_ALLOW:
-            return None
-        if decision.action == ACTION_RENAME and name in ("export_1d", "export_map") and decision.new_name:
-            # 自动改名：只改当前调用工作副本里的文件名，绝不覆盖已有文件。
+            if name in runtime_conflicts.PROJECT_WRITES:
+                if self.conflicts.finished(*runtime_conflicts.task_key(session, call)):
+                    return runtime_conflicts.hold("task_stopped")
+                from .project_conflict import project_conflict_gate
+
+                return project_conflict_gate(self, session, name, args, force=force, probe=probe,
+                                             reservations=reservations)
+            op = runtime_conflicts.make_operation(self, session, name, args, contribution, call)
+            if op is None:
+                return None
+            with self._conflict_lock:
+                return runtime_conflicts.decide(self, op, name, args, force=force, probe=probe,
+                                                reservations=reservations)
+        except Rejected as exc:
+            return exc.receipt()
+        except Exception as exc:
+            self._last_error = str(exc)[:300]
+            return runtime_conflicts.hold("coordination_failed", "暂时无法安全核对冲突，已暂停这一步。")
+
+    def _finish_page_fork(self, session, old_page, fork, receipt, call):
+        result = dict(receipt)
+        if (not result.get("ok") and not result.get("executed") and not result.get("partial")
+                and result.get("error_code") != "write_unknown"):
             try:
-                args["filename"] = Path(decision.new_name).name
+                removed = _receipt_dict(self.workspace.delete_page(fork))
+                if removed.get("ok"):
+                    result["executed"] = False
+                    return result
             except Exception:
                 pass
-            return None
-        if decision.action in (ACTION_PAUSE_ASK, ACTION_ASK, ACTION_FORK_DRAFT):
-            if decision.action == ACTION_ASK and decision.reason in ("task_stopped", "session_closed"):
-                code = "task_stopped" if decision.reason == "task_stopped" else "session_closed"
-                return {
-                    "ok": False,
-                    "error_code": code,
-                    "executed": False,
-                    "reason": decision.reason,
-                    "action": decision.action,
-                    "conflict_action": decision.action,
-                    "conflict_reason": decision.reason,
-                    "message": decision.message or "这一步不会执行。",
-                    "next_action": decision.next_action or "停止这次操作，不要改动任何内容。",
-                }
-            return {
-                "ok": False,
-                "error_code": "conflict_hold",
-                "action": decision.action,
-                "conflict_action": decision.action,
-                "conflict_reason": decision.reason,
-                "reason": decision.reason,
-                "executed": False,
-                "requires_user": True,
-                "message": decision.message or "这一步与其他会话有冲突，需要你确认。",
-                "hint": decision.message or "",
-                "next_action": decision.next_action or "",
-            }
-        if str(decision.action) == "fork" and name in ("manage_view", "operate_control"):
-            page_id_value = str(args.get("page_id") or getattr(binding, "page_id", "") or "")
-            workspace = self.workspace
-            if page_id_value and workspace is not None:
-                try:
-                    receipt = workspace.duplicate_page(page_id_value, open_view=False, activate=False,
-                                                       title=None)
-                    payload = _receipt_dict(receipt)
-                    if payload.get("ok") and payload.get("page_id"):
-                        args["page_id"] = str(payload.get("page_id"))
-                        self._conflict_fork_notices.append({
-                            "session_id": session.id,
-                            "from_page_id": page_id_value,
-                            "to_page_id": str(payload.get("page_id")),
-                            "message": decision.message,
-                        })
-                        return None
-                except Exception:
-                    pass
-            return {
-                "ok": False,
-                "error_code": "conflict_hold",
-                "action": ACTION_PAUSE_ASK,
-                "conflict_action": ACTION_PAUSE_ASK,
-                "conflict_reason": decision.reason,
-                "reason": decision.reason,
-                "executed": False,
-                "requires_user": True,
-                "message": decision.message or "这次显示调整需要先生成独立页面。",
-                "next_action": decision.next_action or "",
-            }
-        return None
+            result.update(partial=True, executed=True)
+        result.update(forked_page=True, source_page_id=old_page, page_id=fork)
+        message = "已创建独立页面，原页保持不变。"
+        self._conflict_fork_notices.append({
+            "session_id": session.id, "from_page_id": old_page, "to_page_id": fork, "message": message,
+        })
+        if result.get("ok"):
+            result["message"] = message + str(result.get("message") or "")
+            rebound = False
+            if (call.caller == "agent" and session.target and session.target.get("page_id") == old_page
+                    and self._sessions.get(session.id) is session):
+                target = make_target(self.workspace, session.target.get("source_id"), fork)
+                if target and self.can_access_page(session, fork):
+                    session.target = target
+                    self.bump_binding_generation(session.id)
+                    rebound = True
+            with self._conflict_lock:
+                self.conflicts.page_forked(runtime_conflicts.task_key(session, call), old_page, fork,
+                                            rebound=rebound)
+        return result
 
     def conflict_block(self, session_id: Optional[str], name: str, args: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
-        """Re-evaluate a waiting conflict call without executing it."""
-        session = self._session_or_active(session_id)
+        """Pure probe for wait/recovery. Never perform or reserve a proposed write."""
+        session = self._sessions.get(session_id or self.active_session_id)
         if session is None:
-            return None
-        return self._conflict_gate(session, name, dict(args or {}))
+            return runtime_conflicts.hold("session_closed")
+        try:
+            if name == "operate_control":
+                control_id = str(args.get("control_id") or "").strip()
+                args = dict(args, control_id=control_id)
+                if control_id.startswith("tool:"):
+                    name = control_id[5:]
+                    params = operations._parse_control_value(args.get("value"))
+                    page_id = self.target_page_id(args, session)
+                    page = self.workspace.get_page(page_id) if page_id and self.workspace else None
+                    item = self._plugin_tools().get(name)
+                    if page is None or item is None:
+                        return failure("not_authorized", executed=False)
+                    args = operations._control_params(self, session, item, params, page_id,
+                                                      getattr(page, "source_id", None) or "")
+            plan = tool_dispatch.resolve_catalog_entry(self.catalog(), name, args or {}, caller="agent")
+            if plan.status != "execute":
+                return dict(plan.receipt or failure("invalid_arguments", executed=False))
+            runtime_conflicts.resolve_target(self, session, plan.name, plan.args, plan.contribution)
+            return self._conflict_gate(session, plan.name, plan.args, probe=True,
+                                       contribution=plan.contribution)
+        except Rejected as exc:
+            return exc.receipt()
+        except Exception:
+            return runtime_conflicts.hold("coordination_failed")
 
     def conflict_fork_notices(self) -> List[Dict[str, Any]]:
         notices = list(self._conflict_fork_notices)
@@ -1986,6 +2480,14 @@ class AgentRuntime:
     ) -> None:
         if session is None:
             return
+        if (caller == "agent" and result.get("page_registered") and result.get("page_id")
+                and not result.get("reused") and not result.get("source_id")
+                and (name == "create_result"
+                     or (name == "manage_view" and args.get("action") == "duplicate")
+                     or (name == "operate_control" and args.get("control_id") == "action:duplicate"))):
+            created = self.workspace.get_page(result["page_id"])
+            if operations.is_scene(self, created) and not created.source_id:
+                self._session_scenes.setdefault(session.id, set()).add(created.page_id)
         # Register host-confirmed newly created pages/results for this task ONLY
         # (including partial success where page_registered=True even if ok=False).
         is_creation_receipt = bool(
@@ -2032,15 +2534,33 @@ class AgentRuntime:
     def _tool_observe_plot(self, args: Mapping[str, Any], session: Optional[Session]) -> Dict[str, Any]:
         return operations.observe_plot(self, session, args)
 
-    def prepare_measurement(self, session_id, args):
-        """Pin displayed data on the UI thread before handing numerical work to a job."""
+    def prepare_measurement(self, session_id, args, *, task_id="", call_id=""):
+        """Pin authorized UI data before handing numerical work to a worker."""
         session = self._session_or_active(session_id)
-        if not self.auth.decide(AuthorizationClass.READ).allowed:
-            return None
-        self._check_tool_sources(session, "measure", args)
+        if session is None or self._closed:
+            raise Rejected("session_closed", executed=False)
+        if task_id and self.conflicts.finished(session.id, task_id):
+            raise Rejected("task_stopped", executed=False)
+        try:
+            decision = self.auth.decide(AuthorizationClass.READ)
+        except Exception:
+            raise Rejected("not_authorized", reason="authorization_unavailable", executed=False)
+        if not decision.allowed:
+            approval = runtime_conflicts.APPROVAL.get()
+            if (approval is None or decision.decision != AuthorizationDecision.ASK
+                    or tool_dispatch.current_call_context() is not None):
+                return None
+            call = tool_dispatch.CallContext(session_id=session.id, task_id=task_id, call_id=call_id)
+            approval.bind(self, call, "measure", args)
+            with tool_dispatch.call_context_scope(call):
+                if not approval.consume(self, {"kind": "tool_confirm", "tool": "measure"}):
+                    return None
+        self._check_tool_sources(session, "measure", args, task_id=task_id)
         _, _, page_id, revision = operations._target(self, session, args)
         operations._check_revision(args.get("revision"), revision)
         args.update(page_id=page_id, revision=revision)
+        if args.get("operation") in ("scan_peaks", "scan_quantile"):
+            return operations.raw_scan_snapshot(self, page_id)
         return operations._snapshot(self, page_id)
 
     def _tool_measure(self, args: Mapping[str, Any], session: Optional[Session]) -> Dict[str, Any]:
@@ -2080,20 +2600,55 @@ class AgentRuntime:
             return source_allowed(item)
 
         sources = [_record(item) for item in (self.workspace.list_sources() or ()) if source_allowed(item)]
-        pages = [_record(item) for item in (self.workspace.list_pages() or ()) if page_allowed(item)]
+        pages = [_record(item, omit_params=operations.is_scene(self, item))
+                 for item in (self.workspace.list_pages() or ()) if page_allowed(item)]
         views = [_record(item) for item in (self.workspace.list_views() or ()) if page_allowed(item)]
         active_view = self.workspace.active_view()
         active_page = self.workspace.active_page()
-        return {
+        result = {
             "ok": True,
             "sources": sources,
             "pages": pages,
             "views": views,
             "active_view": _record(active_view) if page_allowed(active_view) else None,
-            "active_page": _record(active_page) if page_allowed(active_page) else None,
+            "active_page": (_record(active_page, omit_params=operations.is_scene(self, active_page))
+                            if page_allowed(active_page) else None),
             "view_count": len(views),
             "empty_view_count": sum(1 for item in views if str(item.get("view_state")) in ("empty", "ViewState.EMPTY")),
         }
+        if caller == "agent" and session is not None and task_id and not sources and not pages:
+            result["selection_hint"] = (
+                "本对话目前没有可见来源或页面。如果用户要分析或保存已打开的图，请先请用户在本对话"
+                "的「数据源」菜单勾选目标，得到答复后重新查询工作区。不要从其他会话、插件或文件"
+                "推测未授权的目标。用户仅要求口述预览时可直接按提供的读数演算。")
+        if caller == "agent" and session is not None and task_id and pages:
+            key = runtime_conflicts.task_key(session, ctx)
+            visible = {v.get("page_id") for v in views}
+            with self._conflict_lock:
+                result["task_copy_ids"] = [
+                    p["page_id"] for p in pages if p.get("page_id") and self.conflicts.owns_page(
+                        key, p["page_id"], runtime_conflicts.copy_scope(self, key, p.get("source_id")))]
+                closed = [p["page_id"] for p in pages if p.get("page_id") not in visible
+                          and self.conflicts.closed_during_task(key, p.get("page_id"))]
+                if closed:
+                    result["closed_during_task"] = closed
+        if not sources and not pages and caller == "agent":
+            result["next_action"] = (
+                "当前对话未获可用数据。空列表只代表对话可见范围，不能判断用户是否已打开样品。"
+                "需要已有数据时，请用户在对话窗的「数据源」菜单勾选目标，再重新查询。"
+            )
+        return result
+
+    def _visible_target(self, session: Optional[Session]) -> Optional[Dict[str, Any]]:
+        if session is None or not session.target or self.workspace is None:
+            return None
+        target = session.target
+        page_id = target.get("page_id")
+        page = self.workspace.get_page(page_id) if page_id else None
+        if (page is None or (getattr(page, "source_id", "") or "") != (target.get("source_id") or "")
+                or not self.can_access_page(session, page_id)):
+            return None
+        return dict(target)
 
     def _tool_describe_page(self, args: Mapping[str, Any], session: Optional[Session]) -> Dict[str, Any]:
         if self.workspace is None:
@@ -2114,9 +2669,10 @@ class AgentRuntime:
         if live["view_id"] and not info.get("available"):
             info["view_id"] = live["view_id"]
         available_actions = sorted(self._plugin_tools().keys())
+        scene = operations.is_scene(self, page)
         result = {
             "ok": True,
-            "page": _record(page),
+            "page": _record(page, omit_params=scene),
             "page_id": page_id,
             "source_id": str(getattr(page, "source_id", "") or ""),
             "kind": str(getattr(page, "page_kind", "") or ""),
@@ -2127,10 +2683,19 @@ class AgentRuntime:
             "selection_revision": live["selection_revision"],
             "available_actions": available_actions,
             "revision": live["revision"],
-            "bound_target": session.target if session is not None else None,
+            "bound_target": self._visible_target(session),
         }
         if live["frame_indices"]:
             result["frame_indices"] = live["frame_indices"]
+        if scene:
+            result["scene_summary"] = operations.scene_summary(page)
+        # The selected page may support more formats than its static provider declaration.
+        try:
+            formats = list(self.export.list_formats(page_id) or ())
+        except Exception:
+            formats = []
+        if formats:
+            result["supported_formats"] = formats
         return result
 
     def _tool_manage_view(self, args: Mapping[str, Any], session: Optional[Session]) -> Dict[str, Any]:
@@ -2159,7 +2724,12 @@ class AgentRuntime:
         if action == "duplicate":
             if not page_id:
                 return failure("no_source_page", message="当前没有可复制的页面。")
-            return _call(
+            ctx = tool_dispatch.current_call_context()
+            key = (runtime_conflicts.task_key(session, ctx)
+                   if session and ctx and ctx.caller == "agent" and ctx.task_id else None)
+            source = getattr(workspace.get_page(page_id), "source_id", None) if key else None
+            scope = runtime_conflicts.copy_scope(self, key, source) if source else None
+            receipt = _call(
                 workspace.duplicate_page,
                 page_id,
                 open_view=bool(args.get("open_view", True)),
@@ -2167,6 +2737,15 @@ class AgentRuntime:
                 title=args.get("title") or None,
                 fail_on_view_limit=bool(args.get("fail_on_view_limit", False)),
             )
+            pid = receipt.get("page_id")
+            if scope and pid and pid != page_id and (receipt.get("ok") or receipt.get("page_registered")):
+                page = workspace.get_page(pid)
+                if (page and page.source_id == source and page.provenance.get("duplicated_from") == page_id
+                        and self.can_access_page(session, pid, task_id=ctx.task_id)):
+                    with self._conflict_lock:
+                        if scope == runtime_conflicts.copy_scope(self, key, source):
+                            self.conflicts.copied(key, pid, scope)
+            return receipt
         if action in ("new", "open"):
             if not page_id:
                 return failure("no_source_page", message="当前没有可打开的页面。")
@@ -2193,7 +2772,13 @@ class AgentRuntime:
         if action == "close":
             if not view_id:
                 return failure("view_not_found")
-            return _call(workspace.close_view, view_id)
+            receipt = _call(workspace.close_view, view_id)
+            closed = receipt.get("page_id")
+            if session and closed and receipt.get("ok") and not self._page_views(closed):
+                with self._conflict_lock:
+                    self.conflicts.last_view_closed(
+                        runtime_conflicts.task_key(session, tool_dispatch.current_call_context()), closed)
+            return receipt
         if action == "swap":
             view_a = view_id
             view_b = str(args.get("other_view_id") or "")
@@ -2229,6 +2814,46 @@ class AgentRuntime:
             return {"ok": True, "code": "ok", "message": "已请求画布重绘。", "view_id": view_id}
         return failure("invalid_arguments", field="action", message=f"未知视图操作：{action}")
 
+    def _resolve_creation_lineage(self, args: Mapping[str, Any], session: Session, caller: str) -> Dict[str, Any]:
+        """Resolve required source lineage before permission, conflict and replay checks."""
+        resolved = dict(args)
+        if self.workspace is None:
+            return resolved
+        parent = args.get("parent_page_id") or args.get("page_id")
+        source = args.get("source_id")
+        if parent and args.get("page_id") and parent != args["page_id"]:
+            raise Rejected("stale_target", reason="ambiguous_parent", field="parent_page_id", executed=False,
+                           next_action="请核对实际输入页面，page_id 和 parent_page_id 必须指向同一页。")
+        if not parent and not source:
+            provider = operations.page_provider(self, args.get("page_kind"))
+            if provider is None or not getattr(provider, "requires_source", True):
+                return resolved  # Standalone results may have no data lineage.
+            if caller == "agent":
+                target = session.target or {}
+                parent, source = target.get("page_id"), target.get("source_id")
+                if not parent and not source:
+                    selected = self.selected_sources(session.id)
+                    if not selected:
+                        raise Rejected("not_authorized", reason="missing_source", executed=False,
+                                       next_action="请先在对话窗「数据源」中勾选目标样品，再核对来源页面。")
+                    if len(selected) == 1:
+                        candidates = [p for p in self.workspace.list_pages()
+                                      if p.source_id == selected[0] and not p.parent_page_id]
+                        if len(candidates) == 1:
+                            parent, source = candidates[0].page_id, selected[0]
+            if not parent and not source:
+                raise Rejected("invalid_arguments", reason="ambiguous_source", field="parent_page_id", executed=False,
+                               next_action="请核对 get_workspace 中的可用页面，明确传入实际来源的 parent_page_id 或 source_id。")
+        if parent:
+            page = self.workspace.get_page(parent)
+            if page is None or (source and page.source_id != source):
+                raise Rejected("stale_target", reason="source_page_mismatch", field="parent_page_id", executed=False)
+            resolved["parent_page_id"] = parent
+            source = page.source_id
+        if source:
+            resolved["source_id"] = source
+        return resolved
+
     def _tool_create_result(self, args: Mapping[str, Any], session: Optional[Session]) -> Dict[str, Any]:
         if self.workspace is None:
             return failure("input_unavailable", message="工作区服务不可用。")
@@ -2241,6 +2866,7 @@ class AgentRuntime:
         source_id = args.get("source_id")
         parent_page_id = args.get("parent_page_id")
         params = dict(args.get("params") or {})
+        params = operations.bind_measured_series(self, session, args, params)
         try:
             receipt = self.workspace.create_page(
                 page_kind,
@@ -2255,9 +2881,15 @@ class AgentRuntime:
         except Exception as exc:  # noqa: BLE001
             return failure("action_failed", message=str(exc)[:300])
         payload = _receipt_dict(receipt)
-        if payload.get("ok") and payload.get("page_id") and session is not None:
-            if payload.get("source_id"):
-                session.target = session.target or None
+        if payload.get("page_registered") and payload.get("page_id"):
+            # A registered background page can outlive a failed viewport
+            # allocation. Report its actual lineage for reconciliation.
+            try:
+                registered_page = self.workspace.get_page(payload["page_id"])
+                payload["parent_page_id"] = registered_page.parent_page_id
+            except Exception:
+                # The initial receipt is still authoritative for the write.
+                payload["lineage_unavailable"] = True
         return payload
 
     def _registered_page_kinds(self) -> List[str]:
@@ -2280,17 +2912,79 @@ class AgentRuntime:
         if self.ctx is not None:
             try:
                 for provider in self.ctx.contributions(EXT_PAGE_TYPES) or ():
-                    providers.append({
+                    item = {
                         "page_kind": str(getattr(provider, "page_kind", "") or ""),
                         "display_name": str(getattr(provider, "display_name", "") or ""),
                         "requires_source": bool(getattr(provider, "requires_source", True)),
+                        "accepts_measured_series": getattr(provider, "accepts_measured_series", False) is True,
                         "surface_kind": str(getattr(provider, "surface_kind", "") or ""),
                         "export_formats": list(getattr(provider, "export_formats", ()) or ()),
                         "is_missing_plugin_placeholder": bool(getattr(provider, "is_missing_plugin_placeholder", False)),
-                    })
+                    }
+                    if (getattr(provider, "declarative_scene_3d", False) is True
+                            and operations.scene_provider(self, item["page_kind"]) is provider):
+                        item["declarative_scene_3d"] = True
+                    providers.append(item)
             except Exception:
                 providers = []
         return {"ok": True, "page_kinds": kinds, "providers": providers}
+
+    def _verified_export(self, commit: ExportCommit, result: Mapping[str, Any], *,
+                         reused: bool = False) -> Dict[str, Any]:
+        """Bind the receipt to bytes from the exporter, even when transport succeeds."""
+        if (self.export_dir is None or commit.target.parent != self.export_dir
+                or not commit.verified()):
+            return failure("write_unknown", reason="export_changed", executed=not reused,
+                           retryable=False, filename=commit.target.name,
+                           message="文件已变化或无法回读。请核对实际产物，不要自动重写。")
+        return dict(result, filename=commit.target.name, format=commit.format_id,
+                    export_digest=commit.digest, executed=not reused, reused=reused)
+
+    def _reuse_export(self, result: Mapping[str, Any]) -> Dict[str, Any]:
+        filename = result.get("filename")
+        if (self.export_dir is None or not isinstance(filename, str) or not filename
+                or Path(filename).name != filename or filename in (".", "..")):
+            return failure("write_unknown", reason="export_unverified", executed=False, retryable=False)
+        commit = ExportCommit("", str(result.get("format") or ""), self.export_dir / filename,
+                              str(result.get("export_digest") or ""))
+        return self._verified_export(commit, result, reused=True)
+
+    def _reconcile_export(self, commit: ExportCommit, call: Optional[tool_dispatch.CallContext],
+                          session: Optional[Session]) -> Optional[Dict[str, Any]]:
+        """Recover a lost acknowledgement only for this still-authorized commit."""
+        if self.export_dir != commit.target.parent:
+            return None
+        if call is not None:
+            if (cancel_requested(call.cancel_token)
+                    or (call.export_generation is not None and call.export_generation != self.export_generation)
+                    or (call.mcp_grant is not None and not self._grant_active(call.mcp_grant))):
+                return None
+            if not self.can_access_page(session, commit.page_id, caller=call.caller, task_id=call.task_id):
+                return None
+        if not commit.verified():
+            return None
+        try:
+            size = commit.target.stat().st_size
+        except OSError:
+            return None
+        return {"ok": True, "executed": True, "reconciled": True, "format": commit.format_id,
+                "export_digest": commit.digest,
+                "filename": commit.target.name, "path": str(commit.target), "bytes_written": size,
+                "message": "导出回执中断，已回读并核对本次写入的文件内容。无需再次导出。"}
+
+    def _prepare_export_paths(self, params: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Resolve explicit file destinations without changing the model's arguments."""
+        for field in ("target_path", "path"):
+            if field not in params:
+                continue
+            request = {"filename": params[field], "page_id": params.get("page_id")}
+            path, error = self._export_target(request)
+            if error is not None:
+                return error
+            params[field] = str(path)
+        if "overwrite" in params:
+            params["overwrite"] = False
+        return None
 
     def _export_target(self, args: Mapping[str, Any]) -> Tuple[Optional[Path], Optional[Dict[str, Any]]]:
         if self.export_dir is None:
@@ -2307,7 +3001,8 @@ class AgentRuntime:
                 "next_action": "请先选择有效的导出目录，或跳过本次导出。",
             }
         filename = str(args.get("filename") or "").strip()
-        if not filename or os.path.basename(filename) != filename or any(sep in filename for sep in ("/", "\\")):
+        if (not filename or filename in (".", "..") or os.path.basename(filename) != filename
+                or any(sep in filename for sep in ("/", "\\", ":", "\x00"))):
             return None, {"ok": False, "error_code": "invalid_arguments", "field": "filename",
                           "executed": False, "message": "filename 必须是简单文件名，不能包含目录。"}
         base = self.export_dir.resolve()
@@ -2322,7 +3017,9 @@ class AgentRuntime:
         if target.exists():
             return None, {"ok": False, "error_code": ErrorCode.FILE_EXISTS.value,
                           "executed": False,
-                          "message": f"目标文件已存在，不覆盖：{target.name}", "path": str(target)}
+                          "message": f"目标文件已存在，本次没有写入：{target.name}。同名不能证明已交付。",
+                          "next_action": "已获准另存时请换新名称，否则询问用户。未经核实的旧文件不计入成功。",
+                          "path": str(target)}
         return target, None
 
     def check_export_precondition(self, args: Mapping[str, Any], session_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
@@ -2373,13 +3070,40 @@ class AgentRuntime:
             formats = list(self.export.list_formats(page_id) or ())
         except Exception:
             formats = []
-        try:
-            receipt = self.export.export_page(page_id, fmt, str(target), overwrite=False)
-        except Exception as exc:  # noqa: BLE001
-            return failure("action_failed", message=str(exc)[:300])
+        call = tool_dispatch.current_call_context()
+        token = call.cancel_token if call else None
+        if cancel_requested(token):
+            return failure("cancelled", executed=False)
+        self._check_tool_sources(session, "export_1d", args)
+        if (self.export_dir is None or target.parent != self.export_dir.resolve()
+                or (call and call.export_generation is not None and call.export_generation != self.export_generation)
+                or (call and call.mcp_grant is not None and not self._grant_active(call.mcp_grant))):
+            return failure("not_authorized", reason="export_scope_changed", executed=False)
+        with observe_commit(page_id, fmt, target) as commit:
+            try:
+                receipt = self.export.export_page(page_id, fmt, str(target), overwrite=False)
+            except Exception as exc:  # The exporter may have committed before losing its reply.
+                # Dispatch is certain. Only a verified commit can establish success.
+                return self._reconcile_export(commit, call, session) or failure(
+                    "write_unknown", message=str(exc)[:300], retryable=False, path=str(target),
+                    filename=target.name, executed=True,
+                    next_action="请先核对文件内容，不能根据同名文件判断已完成，也不要自动改名重写。")
+        if receipt is None:
+            return self._reconcile_export(commit, call, session) or failure(
+                "write_unknown", reason="missing_receipt", retryable=False, filename=target.name)
         payload = _receipt_dict(receipt)
-        payload["path"] = str(target)
-        payload["format"] = fmt
+        payload.update(path=str(target), format=fmt, filename=target.name)
+        if payload.get("ok"):
+            if not target.is_file():
+                return failure("write_unknown", reason="missing_export", path=str(target),
+                               filename=target.name, retryable=False)
+            payload.update(executed=True, bytes_written=target.stat().st_size)
+            if commit.digest:
+                return self._verified_export(commit, payload)
+        elif payload.get("code") == ErrorCode.FILE_EXISTS.value:
+            payload.update(executed=False)
+        elif target.is_file():
+            payload.update(executed=True, partial=True, retryable=False)
         if not payload.get("ok") and formats:
             payload.setdefault("supported_formats", formats)
         return payload
@@ -2393,40 +3117,48 @@ class AgentRuntime:
     def _tool_list_plugin_actions(self, args: Mapping[str, Any], session: Optional[Session]) -> Dict[str, Any]:
         items = []
         for item in self._live_contributions():
-            try:
-                items.append(item.to_dict())
-            except Exception:
-                continue
+            row = item.to_dict()
+            if args.get("summary"):
+                row = {key: row[key] for key in (
+                    "tool_id", "title", "description_plain", "op_class", "applicable_page_kinds")}
+            items.append(row)
         return {"ok": True, "tools": items, "count": len(items)}
 
     def _tool_describe_plugin_action(self, args: Mapping[str, Any], session: Optional[Session]) -> Dict[str, Any]:
-        tool_id = str(args.get("tool_id") or "").strip()
-        for item in self._live_contributions():
-            if item.tool_id == tool_id:
-                return {"ok": True, "tool": item.to_dict()}
-        if tool_id in TOOLS:
-            spec = TOOLS[tool_id]
-            return {
-                "ok": True,
-                "tool": {
-                    "tool_id": tool_id,
-                    "title": tool_id,
-                    "description_plain": spec.description,
-                    "parameters_schema": spec.schema(),
-                    "op_class": (spec.op_class or AuthorizationClass.READ).value,
-                    "interaction": bool(spec.interaction),
-                },
-            }
-        return failure("not_found", message=f"找不到工具 {tool_id}。")
+        tool_id = args["tool_id"].strip()
+        entry = self.catalog().get(tool_id)
+        if self._external_grant() is not None and tool_id in tool_dispatch.MCP_FORBIDDEN_PROJECT_TOOLS:
+            return failure("not_authorized", reason="caller_not_allowed", executed=False)
+        if entry is None:
+            return self._unavailable_action(tool_id)
+        item = entry["contribution"]
+        if item is not None:
+            return {"ok": True, "tool": item.to_dict()}
+        spec = entry["tool"] if self._external_grant() is None else self.mcp_tools().get(tool_id)
+        return {"ok": True, "tool": {
+            "tool_id": tool_id, "title": tool_id, "description_plain": spec.description,
+            "parameters_schema": spec.schema(),
+            "op_class": (spec.op_class or AuthorizationClass.READ).value,
+            "interaction": bool(spec.interaction),
+        }}
+
+    def _unavailable_action(self, tool_id: str) -> Dict[str, Any]:
+        if self.ctx is not None:
+            for item in self.ctx.contributions(EXT_AGENT_TOOLS) or ():
+                if getattr(item, "tool_id", None) == tool_id and not self._allows_action(item):
+                    return failure("not_authorized", reason="action_unavailable", executed=False)
+        return failure("not_found", message="插件动作不存在或已停用。", executed=False)
 
     def _tool_inspect_plugin_contracts(self, args: Mapping[str, Any], session: Optional[Session]) -> Dict[str, Any]:
-        text = contracts_introspection.inspect_plugin_contracts(str(args.get("topic") or ""), ctx=self.ctx)
-        return {"ok": True, "text": text}
+        return contracts_introspection.lookup_contracts(str(args.get("topic") or ""), ctx=self.ctx)
 
     def _tool_query_plugin_api(self, args: Mapping[str, Any], session: Optional[Session]) -> Dict[str, Any]:
-        topic = str(args.get("section") or args.get("query") or "")
-        text = contracts_introspection.inspect_plugin_contracts(topic.strip(), ctx=self.ctx)
-        return {"ok": True, "text": text}
+        section = str(args.get("section") or "").strip()
+        query = str(args.get("query") or "").strip()
+        found = self._tool_inspect_plugin_contracts({"topic": section or query}, session)
+        if found.get("error_code") == "not_found" and section and query and query != section:
+            return self._tool_inspect_plugin_contracts({"topic": query}, session)
+        return found
 
     def installed_project_versions(self, project_ids: Iterable[str]) -> Dict[str, str]:
         """只在刷新作品列表、创建或恢复工程卡片时批量查询一次。"""
@@ -2441,17 +3173,19 @@ class AgentRuntime:
             pass
         return {}
 
-    def installed_project_info(self, project_id: str) -> Dict[str, Any]:
+    def installed_project_info(self, project_id: str, *, require_verified: bool = False) -> Dict[str, Any]:
         """查询单个工程的已安装详情（含来源与是否允许随工程卸载）。"""
         pid = str(project_id or "").strip()
         if not pid or self.shell is None:
-            return {"installed": False, "plugin_id": pid}
+            return {} if require_verified else {"installed": False, "plugin_id": pid}
         try:
             reply = self.shell.execute_command("builtin.shell:project_installed_info", project_id=pid)
             if reply.ok and isinstance(reply.result, Mapping):
                 return dict(reply.result)
         except (AttributeError, RuntimeError):
             pass
+        if require_verified:
+            return {}
         # 兼容仅提供 project_versions 的宿主替身：只能确定版本号，不允许默认联动卸载。
         version = str(self.installed_project_versions([pid]).get(pid) or "").strip()
         if not version:
@@ -2507,10 +3241,18 @@ class AgentRuntime:
                                           timeout=float(args.get("timeout", 45.0) or 45.0))
 
     def _tool_list_projects(self, args: Mapping[str, Any], session: Optional[Session]) -> Dict[str, Any]:
+        grant = self._external_grant()
+        if grant is not None:
+            return {"ok": True, "projects": [self.projects.summary(grant.project_id)] if grant.project_id else []}
         return self.projects.list_projects()
 
     def _tool_find_project(self, args: Mapping[str, Any], session: Optional[Session]) -> Dict[str, Any]:
-        return self.projects.find_project(str(args.get("name") or ""))
+        result = self.projects.find_project(str(args.get("name") or ""))
+        grant = self._external_grant()
+        if grant is not None:
+            matches = [p for p in result["matches"] if p.get("plugin_id") == grant.project_id]
+            return {"ok": True, "matches": matches, "count": len(matches)}
+        return result
 
     def _tool_search_project_files(
         self,
@@ -2532,13 +3274,32 @@ class AgentRuntime:
             deadline=deadline,
         )
 
+    def _project_file_receipt(self, result: Dict[str, Any], session: Optional[Session]) -> Dict[str, Any]:
+        """Report the bound project's current trial separately from its file version."""
+        call = tool_dispatch.current_call_context()
+        pid = str(result.get("project_id") or "")
+        if (not result.get("ok") or not pid or session is None or session.project_id != pid
+                or call is None or call.caller != "agent" or call.session_id != session.id):
+            return result
+        state = project_activity(self, pid)
+        state["scope"] = "编辑中的工程文件"
+        if state["installed"] is False and state["trial_active"] is False:
+            state["scope"] += "。没有可对照的安装版或试用实例。仅报告已核实的文件内容和改动，不推断界面显示。"
+        annotated = {**result, "project_state": state}
+        if "start_line" in result:
+            from .project_search import MAX_RECEIPT_BYTES, compact_json_bytes
+            if compact_json_bytes(annotated) > MAX_RECEIPT_BYTES:
+                return result
+        return annotated
+
     def _tool_read_project_file(self, args: Mapping[str, Any], session: Optional[Session]) -> Dict[str, Any]:
-        return self.projects.read_file(
+        result = self.projects.read_file(
             str(args.get("project_id") or ""),
             str(args.get("path") or ""),
             start_line=args.get("start_line"),
             end_line=args.get("end_line"),
         )
+        return self._project_file_receipt(result, session)
 
     def _tool_edit_project_file(self, args: Mapping[str, Any], session: Optional[Session]) -> Dict[str, Any]:
         session_id = session.id if session is not None else ""
@@ -2547,8 +3308,11 @@ class AgentRuntime:
         rel = str(args.get("path") or "")
         baseline = str(args.get("baseline") or "")
         edits = list(args.get("edits") or ())
+        append_lines = list(args.get("append_lines") or ())
         cache_key = f"edit_project_file:{session_id}:{request_id}"
         payload = {"project_id": pid, "path": rel, "baseline": baseline, "edits": edits}
+        if append_lines:
+            payload["append_lines"] = append_lines
         cached = self._request_cache.get(cache_key)
         if cached is not None:
             from .recovery import fingerprint
@@ -2563,7 +3327,7 @@ class AgentRuntime:
                 )
             replayed = dict(prev_receipt)
             replayed["replayed"] = True
-            return replayed
+            return self._project_file_receipt(replayed, session)
 
         pending_writes = getattr(self, "_pending_project_edits", None)
         if pending_writes is None:
@@ -2589,6 +3353,7 @@ class AgentRuntime:
             rel,
             baseline,
             edits,
+            append_lines=append_lines,
             request_id=request_id,
             before_commit=_before_commit,
         )
@@ -2603,7 +3368,7 @@ class AgentRuntime:
                 entry["status"] = "write_unknown"
         else:
             pending_writes.pop((session_id, request_id), None)
-        return result
+        return self._project_file_receipt(result, session)
 
     def verify_pending_project_edit(
         self,
@@ -2617,21 +3382,46 @@ class AgentRuntime:
             project_id, path, expected_new_digest, revision=revision
         )
 
+    def _bound_project_write(self, args: Mapping[str, Any], *, deleting: bool = False) -> str:
+        baseline = str(args.get("baseline") or "")
+        grant = self._external_grant()
+        if grant is None:
+            return baseline
+        pid, rel = args["project_id"], args["path"]
+        if not self._grant_active(grant) or not grant.project_id or pid != grant.project_id:
+            raise Rejected("not_authorized", reason="project_not_granted", executed=False)
+        root = self.projects.project_dir(pid)
+        target = root / rel
+        if (not root.is_dir() or root.is_symlink() or not target.resolve().is_relative_to(root.resolve())
+                or any(p.is_symlink() for p in (target, *target.parents) if p.is_relative_to(root))):
+            raise Rejected("not_authorized", reason="invalid_project_path", executed=False)
+        if not deleting and not baseline:
+            # Check a project baseline before checking absence. A concurrently created
+            # file changes that baseline and must not be overwritten by an empty one.
+            expected = self.projects.store.digest(pid)
+            if not target.exists():
+                return expected
+        if not grant.has_file_baseline(pid, rel, baseline):
+            raise Rejected("not_authorized", reason="complete_file_read_required", field="baseline",
+                           executed=False, next_action="请在当前连接完整读取此文件，再使用其 file_digest。")
+        return baseline
+
     def _tool_write_project_file(self, args: Mapping[str, Any], session: Optional[Session]) -> Dict[str, Any]:
-        return self.projects.write_file(
+        result = self.projects.write_file(
             str(args.get("project_id") or ""),
             str(args.get("path") or ""),
             str(args.get("content") or ""),
-            str(args.get("baseline") or ""),
+            self._bound_project_write(args),
             fix_of=str(args.get("fix_of") or ""),
             request_id=str(args.get("request_id") or ""),
         )
+        return self._project_file_receipt(result, session)
 
     def _tool_delete_project_file(self, args: Mapping[str, Any], session: Optional[Session]) -> Dict[str, Any]:
         return self.projects.delete_file(
             str(args.get("project_id") or ""),
             str(args.get("path") or ""),
-            str(args.get("baseline") or ""),
+            self._bound_project_write(args, deleting=True),
             request_id=str(args.get("request_id") or ""),
         )
 
@@ -2642,17 +3432,21 @@ class AgentRuntime:
         return self.projects.check(str(args.get("project_id") or ""))
 
     def _tool_load_project(self, args: Mapping[str, Any], session: Optional[Session]) -> Dict[str, Any]:
+        from .project_conflict import trial_guard
+
         return self.projects.load_project(
             str(args.get("project_id") or ""),
             str(args.get("confirmed_content_sha256") or ""),
-            confirm_callback=self._confirm,
+            confirm_callback=self._confirm, before_trial=trial_guard(self, session),
         )
 
     def _tool_reload_project(self, args: Mapping[str, Any], session: Optional[Session]) -> Dict[str, Any]:
+        from .project_conflict import trial_guard
+
         return self.projects.reload_project(
             str(args.get("project_id") or ""),
             str(args.get("confirmed_content_sha256") or ""),
-            confirm_callback=self._confirm,
+            confirm_callback=self._confirm, before_trial=trial_guard(self, session),
         )
 
     def _tool_rollback_project(self, args: Mapping[str, Any], session: Optional[Session]) -> Dict[str, Any]:
@@ -2670,82 +3464,111 @@ class AgentRuntime:
         return self.projects.rollback_project(target_id)
 
     def _resolve_oneshot_input(self, spec: Mapping[str, Any], session: Optional[Session] = None) -> Mapping[str, Any]:
-        self._check_tool_sources(session, "oneshot_input", spec)
-        one_kind = str(spec.get("kind") or "")
-        page_id = spec.get("page_id")
-        source_id = spec.get("source_id")
-        snapshot: Any = None
-        if not page_id and not source_id:
-            page_id = self.target_page_id(spec, session)
-        if page_id:
-            snapshot, _view_id = self._snapshot_for_page(str(page_id))
-        elif source_id and self.workspace is not None:
-            for view in self.workspace.list_views() or ():
-                if str(getattr(view, "source_id", "") or "") == str(source_id):
-                    view_id = str(getattr(view, "view_id", "") or "")
-                    if not view_id:
-                        continue
-                    if self.canvas is not None:
-                        try:
-                            snapshot = self.canvas.capture_view_snapshot(view_id)
-                        except Exception:
-                            snapshot = None
-                        if snapshot is not None and str(getattr(snapshot, "source_id", "") or "") == str(source_id):
-                            break
-                        snapshot = None
-        if snapshot is None:
-            raise Rejected("input_unavailable", name=spec.get("name"), message="无法取得输入数据快照。")
-        array = np.array(getattr(snapshot, "array", np.asarray([])), dtype=np.float64, copy=True)
-        axes = []
-        for axis in getattr(snapshot, "axes", ()) or ():
-            values = np.asarray(getattr(axis, "values", np.asarray([])), dtype=np.float64)
-            axes.append({
-                "role": str(getattr(axis, "role", "") or getattr(axis, "label", "") or ""),
-                "label": str(getattr(axis, "label", "") or ""),
-                "unit": str(getattr(axis, "unit", "") or ""),
-                "values": values,
-                "indices": np.arange(values.size, dtype=np.int64),
-            })
-        scan = getattr(snapshot, "scan", None)
-        if scan is not None and array.ndim == 4:
-            values = np.asarray(getattr(scan, "values", np.asarray([])), dtype=np.float64)
-            axes.append({
-                "role": "T",
-                "label": str(getattr(scan, "label", "") or "T"),
-                "unit": str(getattr(scan, "unit", "") or ""),
-                "values": values,
-                "indices": np.arange(values.size, dtype=np.int64),
-            })
-        ranges = spec.get("ranges")
-        if isinstance(ranges, Mapping):
-            for position, axis in enumerate(list(axes)):
-                bounds = ranges.get(axis["role"])
-                if not isinstance(bounds, (list, tuple)) or len(bounds) != 2:
-                    continue
-                low, high = float(bounds[0]), float(bounds[1])
-                lo, hi = min(low, high), max(low, high)
-                values = axis["values"]
-                mask = (values >= lo) & (values <= hi)
-                keep = np.nonzero(mask)[0]
-                if keep.size == 0:
-                    raise Rejected("input_unavailable", name=spec.get("name"), reason="empty_range")
-                if keep.size != values.size:
-                    array = np.take(array, keep, axis=position)
-                    axis["values"] = values[keep]
-                    axis["indices"] = axis["indices"][keep]
-        expected_rank = expected_rank_for(one_kind)
-        if expected_rank is not None and array.ndim != expected_rank:
-            raise Rejected("input_unavailable", name=spec.get("name"),
-                           reason="rank_mismatch", expected_rank=expected_rank, actual_rank=int(array.ndim))
-        return {"data": array, "axes": axes}
+        """Bind a measurement or exact page before passing arrays to the isolated worker."""
+        target = dict(spec)
+        rid = spec.get("result_id")
+        if rid:
+            saved = self._measure_results.get(rid)
+            if saved is None:
+                raise Rejected("not_found", field="result_id", executed=False)
+            operations._check_ref_owner(saved, self, session)
+            target.setdefault("page_id", saved["page_id"])
+        if not target.get("page_id") and target.get("source_id"):
+            views = self.workspace.list_views() if self.workspace is not None else ()
+            pages = {v.page_id for v in views if getattr(v, "source_id", None) == target["source_id"]
+                     and getattr(v, "page_id", None)}
+            if len(pages) != 1:
+                raise Rejected("input_unavailable", field="page_id", reason="no_unique_source_page",
+                               next_action="请指定该源的目标 page_id。")
+            target["page_id"] = pages.pop()
+        self._check_tool_sources(session, "oneshot_input", target)
+        page, source_id, page_id, revision = operations._target(self, session, target)
+        operations._check_revision(spec.get("revision"), revision)
+        snapshot = operations._snapshot(self, page_id)
+        if ((getattr(snapshot, "page_id", None) and snapshot.page_id != page_id)
+                or (source_id and getattr(snapshot, "source_id", "") != source_id)):
+            raise Rejected("stale_target", reason="target_changed", executed=False)
+        if rid:
+            result = operations._ensure_result_access(
+                self, session, rid, page_id, revision,
+                current_data_generation=operations._snapshot_data_generation(snapshot))
+            if str(result.get("source_id") or "") != source_id:
+                raise Rejected("stale_target", reason="source_changed", executed=False)
+            curve, image = result.get("curve"), result.get("map")
+            if curve:
+                role = "T" if result["operation"] in ("scan", "scan_peaks", "scan_quantile") else result["measured"]["axis"]
+                info = result["axis_info"].get(role, {})
+                axes = [dict(role=role, label=curve["xlabel"], values=curve["x"],
+                             unit=curve.get("x_unit", info.get("unit", "")))]
+                return select_input(spec, np.asarray(curve["y"], dtype=np.float64), axes)
+            if image:
+                axes = [dict(role=role, values=image[key], label=image[key + "label"], unit=image[key + "_unit"])
+                        for key, role in zip(("x", "y"), image["axes"])]
+                return select_input(spec, np.asarray(image["data"], dtype=np.float64), axes)
+            raise Rejected("input_unavailable", field="result_id", reason="result_has_no_array")
+        if spec.get("kind") == "volume4d" and np.ndim(snapshot.array) == 3:
+            # A displayed frame may represent the entire scan's coordinate
+            # system. Verify that relationship without relying on the page type.
+            params = operations._page_params(page)
+            metadata = snapshot.metadata or {}
+            if (not source_id or snapshot.scan is None or snapshot.frame_index is None
+                    or snapshot.time_interval is not None or params.get("crop_regions")
+                    or operations._authoritative_rotation(snapshot, params)
+                    or any(metadata.get(k) for k in ("crop_bounds", "slice", "applied_transforms", "denoise"))):
+                raise Rejected("input_unavailable", reason="requires_full_scan_page", executed=False,
+                               next_action="请指定已授权的完整扫描原图。裁剪、旋转或派生页不能替代原图。")
+            raw = operations.raw_scan_snapshot(self, page_id)
+            if (raw.source_id != source_id or operations._snapshot_data_generation(raw)
+                    != operations._snapshot_data_generation(snapshot)):
+                raise Rejected("stale_target", reason="raw_source_mismatch", executed=False)
+            operations._validate_snapshot(page, raw)
+            same_axes = len(snapshot.axes) == len(raw.axes) == 3 and all(
+                a.role == b.role and a.unit == b.unit and np.array_equal(a.values, b.values)
+                for a, b in zip(snapshot.axes, raw.axes))
+            if (not same_axes or raw.scan is None or raw.scan.scan_type != snapshot.scan.scan_type
+                    or raw.scan.unit != snapshot.scan.unit or not 0 <= snapshot.frame_index < raw.scan.frame_count
+                    or not np.array_equal(raw.scan.values, snapshot.scan.values)):
+                raise Rejected("input_unavailable", reason="requires_full_scan_page", executed=False,
+                               next_action="当前帧的坐标与原扫描不一致，请核对完整扫描的页面和轴。")
+            snapshot = raw
+            self._check_tool_sources(session, "oneshot_input", target)
+            _, current_source, current_page, current_revision = operations._target(
+                self, session, dict(target, page_id=page_id, source_id=source_id))
+            if current_source != source_id or current_page != page_id:
+                raise Rejected("stale_target", reason="target_changed", executed=False)
+            operations._check_revision(revision, current_revision)
+        array, mask = operations.arrays_in_axis_order(snapshot)
+        axes = [dict(role=str(axis.role), label=str(axis.label), unit=str(axis.unit), values=axis.values)
+                for axis in snapshot.axes[:array.ndim]]
+        if array.ndim == 4:
+            scan = getattr(snapshot, "scan", None)
+            if scan is None or scan.frame_count != array.shape[-1]:
+                raise Rejected("input_unavailable", reason="scan_length_mismatch")
+            axes.append(dict(role="T", label=scan.label, unit=scan.unit, values=scan.values))
+        return select_input(spec, array, axes, mask)
 
     def _tool_run_oneshot_code(self, args: Mapping[str, Any], session: Optional[Session]) -> Dict[str, Any]:
+        call = tool_dispatch.current_call_context()
+        export_dir = self.export_dir
+        generation = self.auth_generation
+        binding = self.binding_generation(session.id) if session else None
+
+        def cancelled() -> bool:
+            return (self._closed or generation != self.auth_generation or export_dir != self.export_dir
+                    or (session is not None and (session.id not in self._sessions
+                                                or binding != self.binding_generation(session.id)))
+                    or (call is not None and (cancel_requested(call.cancel_token)
+                                              or (call.mcp_grant is not None
+                                                  and not self._grant_active(call.mcp_grant)))))
+
         return run_oneshot(
             dict(args),
             resolve_inputs=lambda spec: self._resolve_oneshot_input(spec, session),
             runner_factory=self.oneshot_runner_factory,
+            storage=self.storage,
             timeout=self.oneshot_timeout,
-            export_dir=self.export_dir,
+            export_dir=export_dir,
+            cancelled=cancelled,
         )
 
     def _can_access_job(self, job: Any, session: Optional[Session]) -> bool:
@@ -2982,6 +3805,8 @@ class AgentRuntime:
         clients = []
         for session_id, grants in self._mcp_pairs.items():
             for grant in grants or ():
+                if not self._grant_active(grant):
+                    continue
                 try:
                     name = str(getattr(grant, "client", "") or getattr(grant, "client_name", "") or "")
                 except Exception:
@@ -3280,7 +4105,8 @@ class AgentRuntime:
             from .mcp_bridge import WindowBridge
         except Exception as exc:  # noqa: BLE001
             return failure("surface_unavailable", message=f"无法加载本地 MCP 桥接：{exc}")
-        bridge = WindowBridge(None, self.pair_mcp_session, self._report_mcp_tool)
+        self.mcp_pair_fallback = self.confirm_callback
+        bridge = WindowBridge(None, self._approve_mcp_client, self._report_mcp_tool)
         try:
             name = bridge.open()
         except Exception as exc:  # noqa: BLE001
@@ -3296,6 +4122,9 @@ class AgentRuntime:
     def stop_mcp(self) -> None:
         bridge, self.mcp_bridge = self.mcp_bridge, None
         self.mcp_target = ""
+        self._revoke_mcp()
+        self.confirm_mcp_pair = None
+        self.mcp_pair_fallback = None
         self.confirm_mcp_image = None
         if bridge is not None:
             try:
@@ -3307,18 +4136,8 @@ class AgentRuntime:
             except Exception:
                 pass
 
-    def pair_mcp_session(self, client: str) -> Any:
-        from .mcp import McpSession
-        grant = McpSession(self, client)
-        try:
-            self._register_mcp_pair(self.active_session_id, grant)
-        except Exception:
-            pass
-        return grant
-
     def _report_mcp_tool(self, name: str, args: Mapping[str, Any], data: Mapping[str, Any]) -> None:
-        session = self.active_session()
-        self._record_tool_call(session, name, args, data)
+        """Protocol observer only. execute_tool records against the bound session."""
 
     def bind_mcp_bootstrap(self) -> None:
         """Register the --agent-mcp handler with the kernel bootstrap."""
@@ -3343,14 +4162,19 @@ def unregister_disposable(unregister: Any) -> Any:
     return Disposable(lambda: unregister(), label="agent-mcp-bootstrap")
 
 
-def _record(item: Any) -> Any:
+def _record(item: Any, *, omit_params: bool = False) -> Any:
     if item is None:
         return None
     if isinstance(item, Mapping):
         return jsonable(dict(item))
     result: Dict[str, Any] = {}
     for name in getattr(item, "__dataclass_fields__", {}) or {}:
-        result[name] = jsonable(getattr(item, name))
+        value = getattr(item, name)
+        if name == "provenance" and omit_params:
+            # Scene buffers may contain thousands of coordinates. Return the summary
+            # in describe_page instead of duplicating all geometry in every listing.
+            value = {k: v for k, v in value.items() if k != "params"}
+        result[name] = jsonable(value)
     if not result:
         return jsonable(item)
     return result

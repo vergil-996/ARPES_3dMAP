@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("MPLBACKEND", "Agg")
@@ -22,7 +23,6 @@ from bandscope.contracts.services import (
     CORE_SHELL,
     CORE_WORKSPACE,
     EXT_UI_SLOTS,
-    MAX_VIEWS,
     ViewState,
 )
 from bandscope.kernel.lifecycle import KernelRuntime
@@ -163,17 +163,40 @@ class DenoiseProbeTests(unittest.TestCase):
         self.assertEqual([page.page_id for page in workspace.list_pages()], pages_before)
         self.assertEqual(len(workspace.list_views()), len(views_before) + 1)
 
-        # 补满到 6 格后再次点击：view_limit 且不覆盖既有视图。
-        while len(workspace.list_views()) < MAX_VIEWS:
-            added = workspace.open_empty_view(activate=False)
-            self.assertTrue(added.ok, added.message)
-        at_limit = [v.view_id for v in workspace.list_views()]
-        button.click()
-        process_events(self.app)
-        receipt = self._receipts(runtime, PROBE_EMPTY_VIEW_ID)[-1]
+        # 由同一外部按钮扩至第七格，不得复用或覆盖早先的槽位。
+        at_limit = views_before + [new_view_id]
+        for count in range(len(at_limit) + 1, 8):
+            button.click()
+            process_events(self.app)
+            receipts = self._receipts(runtime, PROBE_EMPTY_VIEW_ID)
+            self.assertEqual(len(receipts), count - len(views_before))
+            receipt = receipts[-1]
+            self.assertTrue(receipt["ok"], receipt)
+            self.assertTrue(receipt["view_opened"])
+            self.assertNotIn(receipt["view_id"], at_limit)
+            at_limit.append(receipt["view_id"])
+            self.assertEqual([v.view_id for v in workspace.list_views()], at_limit)
+            self.assertEqual(workspace.active_view().view_id, at_limit[-1])
+            self.assertEqual(workspace.active_view().view_state, ViewState.EMPTY)
+        self.assertEqual(len(at_limit), 7)
+        self.assertEqual(workspace._view_grid.visible_view_ids(), at_limit)
+
+        # 仅资源拒绝时返回 view_limit，保留焦点、页面与全部绑定。
+        before_denial = workspace.list_views()
+        with mock.patch.object(workspace, "_view_admission", return_value=False) as deny:
+            button.click()
+            process_events(self.app)
+        deny.assert_called_once()
+        self.assertEqual(deny.call_args.args[0]["view_count"], len(at_limit))
+        denied = self._receipts(runtime, PROBE_EMPTY_VIEW_ID)
+        self.assertEqual(len(denied), len(receipts) + 1)
+        receipt = denied[-1]
         self.assertFalse(receipt["ok"], receipt)
         self.assertEqual(receipt["code"], "view_limit")
         self.assertFalse(receipt["page_registered"])
+        self.assertFalse(receipt["view_opened"])
+        self.assertFalse(receipt["focused"])
+        self.assertEqual(workspace.list_views(), before_denial)
         self.assertEqual([v.view_id for v in workspace.list_views()], at_limit)
         self.assertEqual([page.page_id for page in workspace.list_pages()], pages_before)
         bound = next(v for v in workspace.list_views() if v.view_id == home.view_id)
@@ -250,22 +273,51 @@ class DenoiseProbeTests(unittest.TestCase):
         self.assertFalse(duplicate_raw.array.flags.writeable)
         self.assertTrue(np.shares_memory(original_raw.array, duplicate_raw.array))
 
-        # 满 6 格时仍登记副本但不新开视图。
-        while len(workspace.list_views()) < MAX_VIEWS:
+        # 插入空格时不改变焦点，让外部按钮在第十三格复制刚刚修改的副本。
+        for _ in range(len(workspace.list_views()), 12):
             added = workspace.open_empty_view(activate=False)
             self.assertTrue(added.ok, added.message)
+        self.assertEqual(workspace.active_view().view_id, dup_view_id)
         views_at_limit = [v.view_id for v in workspace.list_views()]
-        pages_at_limit = [page.page_id for page in workspace.list_pages()]
         button.click()
         process_events(self.app)
-        receipt = self._receipts(runtime, PROBE_DUPLICATE_ID)[-1]
+        receipts = self._receipts(runtime, PROBE_DUPLICATE_ID)
+        self.assertEqual(len(receipts), 2)
+        opened = receipts[-1]
+        self.assertTrue(opened["ok"], opened)
+        self.assertTrue(opened["page_registered"])
+        self.assertTrue(opened["view_opened"])
+        self.assertNotIn(opened["view_id"], views_at_limit)
+        self.assertNotIn(opened["page_id"], (home.page_id, dup_page_id))
+        views_at_limit.append(opened["view_id"])
+        self.assertEqual(len(views_at_limit), 13)
+        self.assertEqual(workspace._view_grid.visible_view_ids(), views_at_limit)
+        self.assertEqual(workspace.active_view().page_id, opened["page_id"])
+        self.assertCountEqual(canvas.attached_views(), [home.view_id, dup_view_id, opened["view_id"]])
+        np.testing.assert_array_equal(
+            canvas._views[opened["view_id"]].controller.surface._snapshot.array,
+            fixture["data"][..., 2],
+        )
+
+        # 资源不足时仍登记一个副本，但不新开视图、不改变原有绑定。
+        before_denial = workspace.list_views()
+        pages_at_limit = [page.page_id for page in workspace.list_pages()]
+        with mock.patch.object(workspace, "_view_admission", return_value=False) as deny:
+            button.click()
+            process_events(self.app)
+        deny.assert_called_once()
+        self.assertEqual(deny.call_args.args[0]["view_count"], len(views_at_limit))
+        denied = self._receipts(runtime, PROBE_DUPLICATE_ID)
+        self.assertEqual(len(denied), len(receipts) + 1)
+        receipt = denied[-1]
         self.assertFalse(receipt["ok"], receipt)
         self.assertEqual(receipt["code"], "view_limit")
         self.assertTrue(receipt["page_registered"])
         self.assertFalse(receipt["view_opened"])
         self.assertIsNotNone(receipt["page_id"])
         self.assertIsNotNone(workspace.get_page(receipt["page_id"]))
-        self.assertEqual(len(workspace.list_views()), MAX_VIEWS)
+        self.assertEqual(len(workspace.list_views()), 13)
+        self.assertEqual(workspace.list_views(), before_denial)
         self.assertEqual([v.view_id for v in workspace.list_views()], views_at_limit)
         self.assertEqual(
             [page.page_id for page in workspace.list_pages()],

@@ -36,6 +36,9 @@ class CallContext:
     conflict_override: bool = False
     cancel_token: Any = None
     search_deadline: Optional[float] = None
+    mcp_grant: Any = None
+    mcp_request_id: Optional[str] = None
+    export_generation: Optional[int] = None
 
 
 _CURRENT_CONTEXT: contextvars.ContextVar[Optional[CallContext]] = contextvars.ContextVar(
@@ -305,7 +308,7 @@ def validate_crop_contribution_args(
     name: str,
     call_args: Dict[str, Any],
     *,
-    page_revision: Callable[[str], Any],
+    live_page_state: Callable[[str], Mapping[str, Any]],
     target_page_id: Callable[[Mapping[str, Any]], Any],
     check_revision: Callable[[Any, Any], None],
 ) -> Optional[Dict[str, Any]]:
@@ -324,15 +327,15 @@ def validate_crop_contribution_args(
         if "batch_bounds" in call_args:
             if not all(call_args.get(k) for k in ("revision", "view_id", "page_id")):
                 return failure("invalid_arguments", message="批量框选需要 view_id、page_id、revision。", executed=False)
-            check_revision(call_args["revision"], page_revision(str(call_args["page_id"])))
-        elif call_args.get("revision"):
-            target_pid = str(call_args.get("page_id") or target_page_id(call_args) or "")
-            if target_pid:
-                check_revision(call_args["revision"], page_revision(target_pid))
     elif name == "builtin.crop_selection:commit_draft_selections":
         if not all(call_args.get(k) for k in ("revision", "view_id", "page_id")):
             return failure("invalid_arguments", message="提交临时选区需要 view_id、page_id、revision。", executed=False)
-        check_revision(call_args["revision"], page_revision(str(call_args["page_id"])))
+    if name in ("builtin.crop_selection:add_selection", "builtin.crop_selection:commit_draft_selections"):
+        if call_args.get("revision"):
+            page_id = str(call_args.get("page_id") or target_page_id(call_args) or "")
+            state = live_page_state(page_id)
+            check_revision(call_args["revision"], state["revision"])
+            call_args["expected_revision"] = state["selection_revision"]
     return None
 
 

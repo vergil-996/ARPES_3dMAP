@@ -75,7 +75,7 @@ class DisplayControlsManifestTests(unittest.TestCase):
         )
         contributes = data["contributes"]
         self.assertEqual(set(contributes["ui_slots"]), set(EXPECTED_SLOTS))
-        self.assertEqual(contributes["page_types"], ["builtin:home"])
+        self.assertEqual(contributes["page_types"], ["builtin:home", "builtin:generic_scene3d"])
 
     def test_entry_symbol_defined_at_module_top_level(self):
         tree = ast.parse((DISPLAY_DIR / "entry.py").read_text(encoding="utf-8"))
@@ -115,7 +115,10 @@ class DisplayControlsActivationTests(unittest.TestCase):
         self.addCleanup(kernel.shutdown)
 
         providers = list(kernel.contributions(EXT_PAGE_TYPES))
-        self.assertEqual([p.page_kind for p in providers], ["builtin:home"])
+        self.assertEqual([p.page_kind for p in providers], ["builtin:home", "builtin:generic_scene3d"])
+        self.assertFalse(providers[1].requires_source)
+        self.assertTrue(providers[1].can_duplicate)
+        self.assertEqual(providers[1].surface_kind, "custom_widget")
         provider = providers[0]
         self.assertTrue(provider.requires_source)
         self.assertTrue(provider.can_duplicate)

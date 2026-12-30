@@ -308,6 +308,9 @@ def _run_smoke(config: Mapping[str, Any]) -> Dict[str, Any]:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    from bandscope.kernel.platform_info import warm_platform_info
+
+    warm_platform_info()
     arguments = list(sys.argv[1:] if argv is None else argv)
     if not arguments:
         return 2

@@ -6,7 +6,7 @@
   "api_version": "2.0",
   "requires_app": ">=2.0.0,<3.0.0",
   "entry_point": "entry:WorkspacePlugin",
-  "description": "多数据源会话切换、页面树与 6 格视图网格、Level 1 空视图槽与 Level 2 自定义页面宿主。",
+  "description": "多数据源会话切换、页面树与动态视图网格、Level 1 空视图槽与 Level 2 自定义页面宿主。",
   "author": "BandScope",
   "provides_services": [
     {

@@ -634,17 +634,13 @@ class LocalEnhancementRuntime:
             return None
 
     def page_for_reference(self, *, page_id: Optional[str] = None, view_id: Optional[str] = None):
-        if page_id and self._workspace is not None:
-            try:
-                page = self._workspace.get_page(str(page_id))
-                if page is not None:
-                    return page
-            except Exception:
-                pass
-        if view_id:
+        if view_id is not None:
             page = self.page_for_view(str(view_id))
-            if page is not None:
-                return page
+            if page_id is not None and getattr(page, "page_id", None) != page_id:
+                return None
+            return page
+        if page_id is not None:
+            return self._page_by_id_exact(page_id)
         return self.active_page()
 
     def context_menu_page_id(self) -> Optional[str]:
@@ -999,16 +995,15 @@ class LocalEnhancementRuntime:
         self._publish("builtin.local_enhancement.selection_changed", {"page_id": str(getattr(page, "page_id", "")), "target_id": str(target_id or "")})
         return True
 
-    def add_region(self, *, page_id: Optional[str] = None):
-        page = None
-        if page_id is not None:
-            page = self._page_by_id_exact(page_id)
-            if page is None:
-                return None
-        current = self._with_active(create=True, page=page)
-        if current is None:
+    def add_region(self, *, page_id: Optional[str] = None, initial_bounds=None, name=None, selection_id=None):
+        page = self._page_by_id_exact(page_id) if page_id is not None else self.active_page() or self.active_view_page()
+        if page is None:
             return None
-        page, context, state = current
+        context = self.context_for(page)
+        if context is None:
+            return None
+        # 在副本中一次构造完整区域，避免推送空状态或默认盒后再覆盖调用者的修改。
+        state = ensure_state(self.params_for(page), context)
         if region_limit_reached(state):
             # G4-020：保留 32 个区域上限，但到顶必须明确提示并让入口禁用，不静默返回。
             self._notice(
@@ -1025,6 +1020,11 @@ class LocalEnhancementRuntime:
             self.sync_cards()
             return None
         region = add_region(state, context)
+        if initial_bounds is not None:
+            update_region_bounds(region, logical_bounds(context, initial_bounds))
+            region["source_selection_id"] = selection_id
+            if name and str(name).strip():
+                region["name"] = str(name).strip()
         if state.get("background_locked_range") is not None:
             # 全局锁开启时，新增区域立即锁定自己当前的实测范围。
             fields = resolve_display_fields(context, state, background_range=None)
@@ -1032,11 +1032,13 @@ class LocalEnhancementRuntime:
         page_id = str(getattr(page, "page_id", ""))
         self.stats.invalidate(page_id)
         self.notify_page_changed(page, state)
-        self._activate_edit_tool_for_page(page)
+        if initial_bounds is None:
+            self._activate_edit_tool_for_page(page)
         self.sync_views_for_page(page_id)
         self.sync_cards()
         self._publish_display_style_sync(page, context, state)
-        self.show_popup_for_view(self._view_id_for_page(page) or None, page=page)
+        if initial_bounds is None:
+            self.show_popup_for_view(self._view_id_for_page(page) or None, page=page)
         self._publish(
             "builtin.local_enhancement.region_added",
             {"page_id": page_id, "region_id": region["region_id"]},
@@ -1093,12 +1095,12 @@ class LocalEnhancementRuntime:
         self._sync_popup(page=page, context=_context, state=state)
         return True
 
-    def toggle_lock(self, locked: Optional[bool] = None) -> bool:
+    def toggle_lock(self, locked: Optional[bool] = None, *, page_id: Optional[str] = None) -> bool:
         """1.x 全局锁定：背景 + 全部区域各自按当前实测范围冻结／一起解除。
 
         无论当前选中区域、是否处于「全部显示」，按钮与 Agent 工具都走这一入口。
         """
-        page = self.active_page() or self.active_view_page()
+        page = self._page_by_id_exact(page_id) if page_id is not None else self.active_page() or self.active_view_page()
         if page is None:
             return False
         context = self.context_for(page)

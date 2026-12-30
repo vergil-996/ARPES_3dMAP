@@ -16,8 +16,9 @@ MAX_GROUPS = 200
 class ProjectGroupStore:
     """持久化于 Agent 数据目录下的 ``project_groups.json``。"""
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, check_data=None) -> None:
         self.path = Path(path)
+        self._check_data = check_data
         self._loaded = False
         self._groups: List[Dict[str, str]] = []
         self._assignments: Dict[str, str] = {}
@@ -66,7 +67,7 @@ class ProjectGroupStore:
                 if key in seen_ids:
                     self._expanded[key] = bool(flag)
 
-    def _save(self) -> None:
+    def _save(self) -> bool:
         payload = {
             "version": VERSION,
             "groups": list(self._groups),
@@ -74,6 +75,8 @@ class ProjectGroupStore:
             "expanded": dict(self._expanded),
         }
         try:
+            if self._check_data:
+                self._check_data()
             self.path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self.path.with_suffix(".tmp")
             tmp.write_text(
@@ -81,8 +84,10 @@ class ProjectGroupStore:
                 encoding="utf-8",
             )
             os.replace(tmp, self.path)
-        except OSError:
-            pass
+        except (OSError, ValueError):
+            self._loaded = False
+            return False
+        return True
 
     def reload(self) -> None:
         self._loaded = False
@@ -113,8 +118,7 @@ class ProjectGroupStore:
         group = {"id": gid, "name": clean}
         self._groups.append(group)
         self._expanded[gid] = True
-        self._save()
-        return dict(group)
+        return dict(group) if self._save() else None
 
     def rename_group(self, group_id: str, name: str) -> bool:
         self._ensure_loaded()
@@ -127,8 +131,7 @@ class ProjectGroupStore:
                 if item["name"] == clean:
                     return True
                 item["name"] = clean
-                self._save()
-                return True
+                return self._save()
         return False
 
     def delete_group(self, group_id: str) -> bool:
@@ -145,8 +148,7 @@ class ProjectGroupStore:
             if assigned != gid
         }
         self._expanded.pop(gid, None)
-        self._save()
-        return True
+        return self._save()
 
     def assign_project(self, project_id: str, group_id: Optional[str]) -> bool:
         self._ensure_loaded()
@@ -157,13 +159,13 @@ class ProjectGroupStore:
         if not gid:
             if pid in self._assignments:
                 self._assignments.pop(pid, None)
-                self._save()
+                return self._save()
             return True
         if not any(item["id"] == gid for item in self._groups):
             return False
         if self._assignments.get(pid) != gid:
             self._assignments[pid] = gid
-            self._save()
+            return self._save()
         return True
 
     def is_expanded(self, group_id: str, *, default: bool = True) -> bool:

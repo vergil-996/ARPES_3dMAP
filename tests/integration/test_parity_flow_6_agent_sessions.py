@@ -444,8 +444,15 @@ class Flow6AgentTests(unittest.TestCase):
             ]},
             {"content": "已跳过冲突操作。"},
         ])
-        self.assertTrue(ctrl_b.send("修改同一设置").get("ok"))
-        state = ctrl_b.wait_idle(5)
+        # If the provider cannot make an independent copy, keep the original
+        # settings and ask. A successful fork has its own positive control.
+        workspace = mock.Mock(wraps=self.ar.workspace)
+        workspace.duplicate_page.return_value = {"ok": False}
+        with mock.patch.object(self.ar, "workspace", workspace):
+            self.assertTrue(ctrl_b.send("修改同一设置").get("ok"))
+            state = ctrl_b.wait_idle(5)
+        workspace.duplicate_page.assert_called_once_with(
+            page_a.page_id, open_view=False, activate=False, title=None)
         self.assertEqual(state, "waiting_question")
         card = next(
             c for c in ctrl_b.cards.values()
@@ -591,8 +598,24 @@ class Flow6AgentTests(unittest.TestCase):
         # plugin selftest recovery: selftest_required -> selftest passes -> load -> edit invalidates -> retest
         self.ar.set_authorization_level("auto")
         project_id = "flow6.probe"
+        self.assertEqual(controller.session.work_mode, "analysis")
+        rejected = self.ar.execute_tool("write_project_file", {
+            "project_id": project_id, "path": "plugin.json", "baseline": "",
+            "content": "{}", "request_id": "unbound-before-authoring",
+        })
+        self.assertEqual(rejected["error_code"], "not_authorized")
+        self.assertFalse(self.ar.projects.exists(project_id))
+        self.assertTrue(controller.set_work_mode("authoring").get("ok"))
         created = write_probe_project(self.ar, project_id=project_id, marker="flow6-v1")
-        digest = created["digest"]
+        self.assertEqual(controller.session.project_id, project_id)
+        self.assertNotIn("probe.run", self.ar.catalog())
+        # 模拟制作者在本地卡片选择内置助手。制作和试用本身不授予调用权。
+        access = self.runtime.active_instance("builtin.agent").context.get_service("kernel.action_access")
+        choice = self.ar.projects.set_action_scope(
+            project_id, "probe.run", "internal", baseline=created["digest"], access=access,
+        )
+        self.assertTrue(choice["ok"], choice)
+        digest = choice["project"]["digest"]
         blocked = self.ar.execute_tool("load_project", {"project_id": project_id})
         self.assertFalse(blocked["ok"])
         self.assertEqual(blocked["error_code"], ErrorCode.SELFTEST_REQUIRED.value)
@@ -604,6 +627,7 @@ class Flow6AgentTests(unittest.TestCase):
         self.assertIsNotNone(self.runtime.active_instance(project_id))
         preview = self.ar.execute_tool("probe.run", {})
         self.assertTrue(preview["ok"], preview)
+        self.assertNotIn("probe.run", self.ar.catalog_for_mcp())
         self.assertEqual(preview.get("marker"), "flow6-v1")
         current = self.ar.execute_tool(
             "read_project_file", {"project_id": project_id, "path": "entry.py"}

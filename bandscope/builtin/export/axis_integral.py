@@ -360,15 +360,9 @@ def _encode(payload: Mapping[str, Any], fmt: str, suggested_name: str) -> Export
             data=buffer.getvalue(),
         )
     if fmt in ("csv", "txt"):
-        import tempfile
-
         from bandscope.exporting import tabular_export
 
-        with tempfile.TemporaryDirectory(prefix="bandscope-axis-export-") as folder:
-            path = os.path.join(folder, "table." + fmt)
-            tabular_export.save_dict_to_path(path, dict(payload))
-            with open(path, encoding="utf-8", newline="") as handle:
-                text = handle.read()
+        text = tabular_export.format_tabular_text(payload, format_id=fmt)
         return ExportPayload(
             format_id=fmt,
             suggested_filename=suggested_name,

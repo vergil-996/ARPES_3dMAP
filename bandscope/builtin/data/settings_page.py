@@ -51,15 +51,16 @@ class DataSettingsPage(QWidget):
         form.setVerticalSpacing(12)
         self.backend = QComboBox(self)
         self.backend.setObjectName("builtin_data_backend_combo")
-        self.backend.addItems(list(BACKEND_MODES))
-        gpu_index = self.backend.findText("NVIDIA GPU")
+        for value in BACKEND_MODES:
+            self.backend.addItem(value, value)
+        gpu_index = self.backend.findData("NVIDIA GPU")
         gpu_available = self._gpu_available()
         if gpu_index >= 0:
             self.backend.model().item(gpu_index).setEnabled(gpu_available)
             if not gpu_available:
                 self.backend.setItemData(gpu_index, GPU_UNAVAILABLE_TEXT, Qt.ToolTipRole)
         mode = self._backend_mode()
-        self.backend.setCurrentText(mode if mode in BACKEND_MODES else "Auto")
+        self.backend.setCurrentIndex(self.backend.findData(mode if mode in BACKEND_MODES else "Auto"))
         form.addRow("后端", self.backend)
         layout.addLayout(form)
         self.gpu_label = None
@@ -74,7 +75,7 @@ class DataSettingsPage(QWidget):
         layout.addWidget(self.status_label)
         layout.addStretch(1)
 
-        self.backend.currentTextChanged.connect(self._on_backend_changed)
+        self.backend.currentIndexChanged.connect(lambda _: self._on_backend_changed(self.backend.currentData()))
         self._refresh_status()
 
     # -- 查询 ---------------------------------------------------------------
@@ -151,11 +152,11 @@ class DataSettingsPage(QWidget):
         self._refresh_status()
 
     def _select_mode(self, mode: str) -> None:
-        if self.backend.currentText() == mode:
+        if self.backend.currentData() == mode:
             return
         self.backend.blockSignals(True)
         try:
-            self.backend.setCurrentText(mode)
+            self.backend.setCurrentIndex(self.backend.findData(mode))
         finally:
             self.backend.blockSignals(False)
 

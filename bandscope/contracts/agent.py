@@ -129,6 +129,11 @@ def requires_selftest(op_class: AuthorizationClass, level: AuthorizationLevel) -
     return authorization_decision(op_class, level) is AuthorizationDecision.AUTO_IF_SELFTEST
 
 
+ACTION_SCOPES = ("manual", "internal", "external")
+ACTION_ACCESS_VERSION = 1
+ACTION_ACCESS_MIN_APP = "2.3.0"
+
+
 @dataclass(frozen=True)
 class AgentToolContribution:
     """``agent.tools`` 扩展点的贡献项。
@@ -151,6 +156,10 @@ class AgentToolContribution:
     examples: Tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
+        # JSON-backed plugins may supply the public string value. Normalize
+        # it once so authorization and catalog serialization agree.
+        if not isinstance(self.op_class, AuthorizationClass):
+            object.__setattr__(self, "op_class", AuthorizationClass(self.op_class))
         if (self.handler is None) == (self.command_id is None):
             raise ValueError("AgentToolContribution 必须且只能提供 handler 或 command_id 之一")
         if self.command_id is not None and not self.command_id.strip():

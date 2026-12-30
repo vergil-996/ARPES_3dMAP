@@ -6,10 +6,10 @@ import copy
 import json
 import os
 import sys
-import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -17,7 +17,7 @@ os.environ.setdefault("MPLBACKEND", "Agg")
 
 import numpy as np
 from PyQt5.QtCore import QCoreApplication, QEvent, Qt
-from PyQt5.QtWidgets import QApplication
+from PyQt5.QtWidgets import QApplication, QWidget
 
 from bandscope.contracts.data import AxisSpec, DataKind, DataScope, DataSnapshot
 from bandscope.contracts.errors import ErrorCode
@@ -184,7 +184,11 @@ class ProbeExportProvider:
         return snapshot
 
     def create_view_controller(self, view_id, page, parent_widget, ctx):
-        return None
+        widget = QWidget(parent_widget)
+        return SimpleNamespace(
+            widget=lambda: widget, dispose=widget.deleteLater,
+            export_view_state=lambda: {}, restore_view_state=lambda state: None,
+        )
 
     def serialize_page(self, page):
         provenance = getattr(page, "provenance", {}) or {}
@@ -756,6 +760,19 @@ class ExportPluginRuntimeTests(unittest.TestCase):
         self.assertEqual(len(groups), 1)
         self.assertEqual(groups[0]["document"]["primary_source_id"], source_id)
         self.assertEqual(groups[0]["states"][0]["target_page_id"], "home")
+        from bandscope.exporting.publication_models import OutputOptions, resolve_style
+        from bandscope.exporting.recipe_export import publication_record
+
+        for code in ("de", None):
+            record = publication_record(resolve_style("3d", "3d_minimal"),
+                                        {"xlabel_text": ""}, OutputOptions(language=code))
+            if code is None:
+                record.pop("language")
+            alternative_snapshot = copy.copy(snapshot)
+            alternative_snapshot.view_recipe = dict(legacy, publication=record)
+            alternative = build_blender_recipe(BlenderProjectRequest([alternative_snapshot]))
+            group = blender_support.merge_blender_recipe_document(alternative)[0]
+            self.assertEqual(group["states"][0]["publication"], record)
 
         workspace = runtime.services.lookup(CORE_WORKSPACE)
         before = len(workspace.list_pages())

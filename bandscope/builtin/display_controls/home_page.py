@@ -29,6 +29,7 @@ from bandscope.core.interval_binding import (
 )
 from bandscope.core.slice_locator_scene import SliceLocatorScene
 from bandscope.rendering.drawing_geometry import display_map
+from bandscope.rendering.rotation_grid import RotationGrid
 
 #: 数据服务从页面 params 读取的显示状态键（与 ``builtin.data`` 的 _KNOWN_DISPLAY_KEYS 对齐）。
 _DISPLAY_KEYS = (
@@ -372,7 +373,13 @@ def _rotate_single_slice(snapshot, data, page_id):
         region = [slice(bounds[i], bounds[i + 1] + 1) for i in (0, 2, 4)]
     region[axis] = slice(index, index + 1)
     slab = rotate_volume_xy(volume, angle, region=tuple(region))
-    return replace(snapshot, array=slab.squeeze(axis), metadata={**meta, "rotation_applied": True})
+    metadata = {**meta, "rotation_applied": True}
+    if axis == 2:
+        origin = (region[0].start or 0, region[1].start or 0)
+        metadata["rotation_grid"] = RotationGrid(
+            np.ascontiguousarray(volume[:, :, index]), angle, origin, slab.shape[:2]
+        ).masked()
+    return replace(snapshot, array=slab.squeeze(axis), metadata=metadata)
 
 
 def _apply_slice_2d_regions(snapshot: Any, params: Mapping[str, Any], page: Any, data: Any) -> Any:
@@ -415,6 +422,12 @@ def _apply_slice_2d_regions(snapshot: Any, params: Mapping[str, Any], page: Any,
     metadata["crop_bounds"] = tuple(crop_bounds)
     metadata["crop_regions_applied"] = len(regions)
     metadata["result_shape"] = tuple(int(size) for size in data_out.shape)
+    grid = metadata.get("rotation_grid")
+    if isinstance(grid, RotationGrid):
+        valid = replayed.get("spatial_valid_mask")
+        metadata["rotation_grid"] = replace(
+            grid, origin=(crop_bounds[0], crop_bounds[2]), size=data_out.shape,
+        ).masked(valid if valid is not None else np.isfinite(data_out))
     mask = getattr(snapshot, "mask", None)
     new_mask = None
     if mask is not None and np.asarray(mask).shape == np.asarray(snapshot.array).shape:
@@ -670,6 +683,8 @@ class HomePageProvider:
     page_kind = "builtin:home"
     display_name = "主页"
     requires_source = True
+    # 页内原始帧和单层切片由数据服务解析，本提供者再将其映射到显示网格。
+    uses_source_snapshot = True
     can_duplicate = True
     surface_kind = "3d"
     export_formats: tuple = ("npz", "mat")
@@ -702,6 +717,15 @@ class HomePageProvider:
         raw = init_args.get("params") if isinstance(init_args, Mapping) else {}
         return _normalize_home_params(raw)
 
+    def apply_page_regions(self, page, data, snapshot):
+        """仅重放页内选取范围，保留物理数值与坐标顺序。"""
+        params = _page_params(page)
+        if not params.get("crop_regions"):
+            return snapshot
+        if snapshot.kind is DataKind.MAP_2D:
+            return _apply_slice_2d_regions(snapshot, params, page, data)
+        return self._volume_model(page, data, snapshot, dict(params, rotation_deg=0.0))
+
     def compute_render_model(self, page: Any, data: Any, cancel: Any) -> Any:
         if cancel is not None:
             checker = getattr(cancel, "raise_if_cancelled", None)
@@ -712,11 +736,16 @@ class HomePageProvider:
             raise ContractError(ErrorCode.INPUT_UNAVAILABLE, "主页渲染需要 core.data 服务。")
         snapshot = data.capture_view_data(page_id=page_id, scope="displayed_current")
         params = _page_params(page)
+        xy_context = None
         if isinstance(snapshot, DataSnapshot) and snapshot.kind is DataKind.MAP_2D:
             # 单层切片页上的二维裁剪 / 置空必须落到渲染结果里，不能只登记参数。
             snapshot = _rotate_single_slice(snapshot, data, page_id)
             snapshot = _apply_slice_2d_regions(snapshot, params, page, data)
             snapshot = self._apply_page_denoise(page_id, snapshot)
+            plane = (snapshot.metadata or {}).get("slice") or {}
+            if (isinstance(plane, Mapping) and plane.get("axis") == "E"
+                    and (params.get("local_enhancement") or params.get("display_style"))):
+                xy_context = _slice_2d_context(snapshot, page, data)
         if isinstance(snapshot, DataSnapshot):
             snapshot = display_map(snapshot)
         keys = (
@@ -732,7 +761,10 @@ class HomePageProvider:
             return snapshot
         array = np.asarray(snapshot.array)
         if snapshot.kind is not DataKind.VOLUME_3D or array.ndim != 3:
-            metadata = integrate_metadata(params, array.shape, context=None, base=snapshot.metadata)
+            metadata = integrate_metadata(
+                params, array.shape, context=xy_context, base=snapshot.metadata,
+                transpose_fields=xy_context is not None,
+            )
             return replace(snapshot, metadata=metadata)
         return self._volume_model(page, data, snapshot, params)
 
@@ -779,10 +811,17 @@ class HomePageProvider:
             "e_flip": bool(getattr(snapshot, "e_flipped", False)),
             "crop_empty": not bool(np.any(np.isfinite(array))) if array.size else True,
         }
+        if snapshot.mask is not None:
+            valid = np.asarray(snapshot.mask, dtype=bool)
+            if rotated:
+                valid = rotate_volume_xy(valid.astype(np.float32), rotation_angle) >= 1.0 - 1e-6
+            base_context["spatial_valid_mask"] = valid
         if rotated:
             base_context["spatial_valid_mask"] = np.broadcast_to(
                 rotation_valid_mask(full_shape, rotation_angle), full_shape
             ).copy()
+            if snapshot.mask is not None:
+                base_context["spatial_valid_mask"] &= valid
             base_context["crop_empty"] = not bool(
                 np.any(np.isfinite(array) & base_context["spatial_valid_mask"])
             ) if array.size else True
@@ -791,6 +830,16 @@ class HomePageProvider:
         data_out = array
         bounds = base_context["data_bounds"]
         if regions:
+            # 早期配方在降序轴上可能按首尾索引保存边界；重放时转换为物理下限、上限。
+            for index, region in enumerate(regions):
+                if not isinstance(region, Mapping) or region.get("view") != "3d":
+                    continue
+                limits = list(region.get("bounds", ()))
+                for i, role in enumerate(region.get("axes", ())):
+                    axis = role_coords.get(role)
+                    if axis is not None and axis[0] > axis[-1]:
+                        limits[2*i:2*i+2] = sorted(limits[2*i:2*i+2])
+                regions[index] = dict(region, bounds=limits)
             replayed = replay_crop_regions(base_context, regions, rotation_angle=rotation_angle)
             if replayed.get("crop_empty"):
                 raise ValueError("裁剪范围内没有有效数据。")
@@ -815,6 +864,8 @@ class HomePageProvider:
                         bounds_list.extend((int(rect.get(prefix + "_low", 0)), int(rect.get(prefix + "_up", 0))))
                 bounds = tuple(int(v) for v in bounds_list)
                 context = dict(base_context, data=data_out, crop_empty=False)
+                if replayed.get("spatial_valid_mask") is not None:
+                    context["spatial_valid_mask"] = np.expand_dims(replayed["spatial_valid_mask"], axis=collapsed_axis)
             # 显示页上下文统一采用当前显示域的紧凑坐标与边界，使工具上下文与渲染一致。
             context["coords"] = {
                 role: np.array(
@@ -842,6 +893,8 @@ class HomePageProvider:
         )
         # 重放使用局部索引，网格与坐标轴需要完整源中的绝对边界。
         render_meta = dict(snapshot.metadata or {})
+        if rotated and regions and render_meta.get("source_shape") is None:
+            render_meta["source_shape"] = full_shape
         if regions and render_meta.get("source_shape") is not None:
             prior = render_meta.get("crop_bounds")
             offsets = (0, 0, 0)
@@ -866,12 +919,21 @@ class HomePageProvider:
                 previous=previous if data_out is snapshot.array else None,
             )
             metadata["rotation_deg"] = float(rotation_angle)
+            metadata["crop_regions_applied"] = len(regions)
+            metadata["result_shape"] = tuple(data_out.shape)
             if rotated:
                 metadata["rotation_applied"] = True
+                # Keep the original rotation center when the crop moves off axis.
+                source = snapshot.array[:, :, bounds[4]:bounds[5] + 1]
+                grid = RotationGrid(source, rotation_angle, (bounds[0], bounds[2]), data_out.shape[:2])
+                valid = context.get("spatial_valid_mask") if regions or snapshot.mask is not None else None
+                metadata["rotation_grid"] = grid.masked(valid)
             return replace(
                 snapshot,
                 array=np.ascontiguousarray(data_out),
                 axes=new_axes,
+                # 旋转时的画布边角由渲染器处理，不能把填零背景改成缺测数据。
+                mask=context.get("spatial_valid_mask") if snapshot.mask is not None else None,
                 rotation_deg=rotation_angle,
                 metadata=metadata,
             )
@@ -982,8 +1044,8 @@ class HomePageProvider:
                         bounds[i] = self._match_axis_bounds(
                             raw_coords[role], shown, int(sample_source.shape[i])
                         )
-            except Exception:
-                pass
+            except Exception as exc:
+                raise ContractError(ErrorCode.INPUT_UNAVAILABLE, f"无法重放主页裁剪：{exc}") from exc
         x_low, x_high = bounds[0]
         y_low, y_high = bounds[1]
         e_low, e_high = bounds[2]

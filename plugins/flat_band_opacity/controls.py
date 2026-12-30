@@ -28,6 +28,7 @@ from PyQt5.QtWidgets import (
 )
 
 from bandscope.ui import theme
+from bandscope.ui.plugin_text import PluginText
 from bandscope.ui.ui_controls import ActionButton, SyncedSlider, SyncedSwitch
 
 from .effect import (
@@ -145,8 +146,9 @@ class BandRow(QWidget):
     changed = pyqtSignal()
     removed = pyqtSignal(str)
 
-    def __init__(self, band: FlatBand, parent=None):
+    def __init__(self, band: FlatBand, parent=None, *, text=None):
         super().__init__(parent)
+        self._text = text or PluginText()
         self.band = band
         self._axis = None
         self._syncing = False
@@ -207,13 +209,12 @@ class BandRow(QWidget):
 
         grid.addWidget(self.switch, 0, 0, 2, 1, Qt.AlignTop | Qt.AlignHCenter)
         grid.addWidget(self.lbl_center, 0, 1)
-        grid.addWidget(self.field_center, 0, 2)
-        grid.addWidget(self.lbl_fwhm, 0, 3)
-        grid.addWidget(self.field_fwhm, 0, 4)
-        grid.addWidget(self.btn_remove, 0, 5, 2, 1, Qt.AlignTop)
-        grid.addWidget(self.lbl_gain, 1, 1)
-        grid.addWidget(self.field_gain, 1, 2)
-        grid.setColumnStretch(4, 1)
+        grid.addWidget(self.field_center, 1, 1)
+        grid.addWidget(self.lbl_fwhm, 0, 2)
+        grid.addWidget(self.field_fwhm, 1, 2)
+        grid.addWidget(self.lbl_gain, 0, 3)
+        grid.addWidget(self.field_gain, 1, 3)
+        grid.addWidget(self.btn_remove, 0, 4, 2, 1, Qt.AlignTop)
         outer.addLayout(grid)
 
         self.hint = QLabel("", self)
@@ -226,11 +227,14 @@ class BandRow(QWidget):
         self.line.setStyleSheet(f"background-color: {theme.BORDER_HEX};")
         outer.addWidget(self.line)
 
+        for widget in (self.lbl_center, self.lbl_fwhm, self.hint, self.field_fwhm):
+            widget.setProperty("i18nSkip", True)
         self.sync_axis(None)
 
     @staticmethod
     def _field_label(text, buddy):
         label = QLabel(text, buddy.parentWidget() or buddy)
+        label.setWordWrap(True)
         label.setStyleSheet(theme.field_label_qss())
         label.setBuddy(buddy)
         return label
@@ -242,9 +246,10 @@ class BandRow(QWidget):
         # 单位如实转述：eV / 坐标值 / index，三个都要显示出来，不能默认标 eV，
         # 也不能把索引情形显示成没有单位。
         unit = axis.display_unit if axis is not None else ""
-        suffix = f" ({unit})" if unit else ""
-        self.lbl_center.setText(f"中心{suffix}")
-        self.lbl_fwhm.setText(f"厚度{suffix}")
+        tr = self._text.tr
+        suffix = f" ({tr(UNIT_FALLBACK) if unit == UNIT_FALLBACK else unit})" if unit else ""
+        self.lbl_center.setText(tr("中心") + suffix)
+        self.lbl_fwhm.setText(tr("厚度") + suffix)
 
         messages = []
         reason = self.band.invalid_reason()
@@ -258,7 +263,7 @@ class BandRow(QWidget):
             and not axis_check(axis, self.band.center)
         ):
             messages.append("能量中心不在当前能量范围内；参数已保留。")
-        self.hint.setText("　".join(messages))
+        self.hint.setText(" ".join(tr(message) for message in messages))
         self.hint.setVisible(bool(messages))
 
         step = float(axis.sample_spacing()) if axis is not None else 0.0
@@ -266,11 +271,13 @@ class BandRow(QWidget):
             self.field_center.set_step(step)
             self.field_fwhm.set_step(max(step, 1e-6))
         floor = minimum_fwhm(axis)
-        self.field_fwhm.setToolTip(
+        tip = tr(
             "覆盖厚度，用高斯半高全宽（FWHM）表示，与能量中心同单位。\n"
             "中心 ± 厚度/2 处的倍率是峰值的一半。"
-            + (f"\n不低于 {floor:.5g}（半个采样间距）才看得见。" if floor > 0 else "")
         )
+        if floor > 0:
+            tip += "\n" + tr("不低于 {floor:.5g}（半个采样间距）才看得见。", floor=floor)
+        self.field_fwhm.setToolTip(tip)
 
     # -- 用户操作 -------------------------------------------------------
     def _on_enabled_toggled(self, checked):
@@ -358,8 +365,9 @@ class FlatBandPanel(QWidget):
     LIST_MAX_HEIGHT = 240
     MIN_LIST_HEIGHT = 32
 
-    def __init__(self, state: EffectState, parent=None):
+    def __init__(self, state: EffectState, parent=None, *, text=None):
         super().__init__(parent)
+        self._text = text or PluginText()
         self.state = state
         self._axis = None
         self._syncing = True
@@ -387,7 +395,14 @@ class FlatBandPanel(QWidget):
         self._syncing = False
         self.rebuild()
         self._sync_controls()
+        self._text.watch(self._refresh_labels)
+
+    def _refresh_labels(self):
+        # Retain unfinished edits, selections and the current scroll position.
+        for row in self._rows.values():
+            row.sync_axis(self._axis)
         self._update_status()
+        self._relayout_list()
 
     # ------------------------------------------------------------------
     # 构造
@@ -438,7 +453,7 @@ class FlatBandPanel(QWidget):
         return block
 
     def _build_button_row(self):
-        row = QHBoxLayout()
+        row = QGridLayout()
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(6)
         self.btn_add = ActionButton(self)
@@ -473,11 +488,10 @@ class FlatBandPanel(QWidget):
         theme.style_push_button(self.btn_import, "secondary")
         self.btn_import.clicked.connect(self.preset_import_requested)
 
-        row.addWidget(self.btn_add)
-        row.addWidget(self.btn_reset)
-        row.addStretch()
-        row.addWidget(self.btn_export)
-        row.addWidget(self.btn_import)
+        row.addWidget(self.btn_add, 0, 0)
+        row.addWidget(self.btn_reset, 0, 1)
+        row.addWidget(self.btn_export, 1, 0)
+        row.addWidget(self.btn_import, 1, 1)
         return row
 
     def _build_status_label(self):
@@ -521,7 +535,7 @@ class FlatBandPanel(QWidget):
         self._relayout_list()
 
     def _insert_row(self, band: FlatBand):
-        row = BandRow(band, self.list_container)
+        row = BandRow(band, self.list_container, text=self._text)
         row.changed.connect(self._on_row_changed)
         row.removed.connect(self.remove_band)
         row.sync_axis(self._axis)
@@ -545,7 +559,7 @@ class FlatBandPanel(QWidget):
 
     def add_band(self):
         if len(self.state.bands) >= MAX_BANDS:
-            self.set_message(f"最多支持 {MAX_BANDS} 条平带。")
+            self.set_message("最多支持 {count} 条平带。", count=MAX_BANDS)
             return
         band = self.state.new_band(self._axis)
         band.enabled = False
@@ -634,16 +648,16 @@ class FlatBandPanel(QWidget):
     def _sync_controls(self):
         self.lbl_background.setText(f"{int(round(self.state.background * 100))}%")
 
-    def set_message(self, text):
-        self.lbl_message.setText(text or "")
+    def set_message(self, text, **values):
+        self._text.bind(self.lbl_message, text or "", **values)
         self.lbl_message.setVisible(bool(text))
 
     def _update_status(self):
         if not self.state.enabled:
-            self.lbl_status.setText("已关闭")
+            self._text.bind(self.lbl_status, "已关闭")
             self.set_message("效果已关闭，当前显示原图；参数全部保留。")
             return
-        self.lbl_status.setText("")
+        self._text.bind(self.lbl_status, "")
 
         active = [band for band in self.state.bands if band.active]
         if not self.state.bands:
@@ -661,10 +675,11 @@ class FlatBandPanel(QWidget):
             for band in active
             if self._axis is not None and not axis_check(self._axis, band.center)
         ]
-        message = f"已启用 {len(active)} 条平带。"
         if outside:
-            message += f"其中 {len(outside)} 条的能量中心不在当前能量范围内（参数已保留）。"
-        self.set_message(message)
+            self.set_message("已启用 {count} 条平带。其中 {outside} 条的能量中心不在当前能量范围内（参数已保留）。",
+                             count=len(active), outside=len(outside))
+        else:
+            self.set_message("已启用 {count} 条平带。", count=len(active))
 
 
 __all__ = ["BandRow", "FlatBandPanel", "NumberField", "UNIT_FALLBACK"]

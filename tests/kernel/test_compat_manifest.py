@@ -106,6 +106,26 @@ class ManifestValidationTests(unittest.TestCase):
         self.assertEqual(result.manifest.api_version, "2.0")
         self.assertEqual(result.manifest.origin, PluginOrigin.LOCAL_UNSIGNED)
 
+    def test_action_access_requires_supported_host_and_declared_ids(self):
+        valid = self._valid_payload(
+            requires_app=">=2.3.0,<3.0.0",
+            contributes={"agent_tools": ["my.plugin:read", "my.plugin:write"]},
+            action_access={"version": 1, "actions": {"my.plugin:read": "internal"}},
+        )
+        parsed = manifest.validate_manifest_payload(valid)
+        self.assertTrue(parsed.ok, parsed.problems)
+        self.assertEqual(parsed.manifest.action_access_version, 1)
+        self.assertEqual(parsed.manifest.action_access, {"my.plugin:read": "internal"})
+        self.assertFalse(manifest.validate_manifest_payload(valid, app_version="2.2.2").ok)
+        for requires in (">=2.0.0,<3", ">=2.2.0,!=2.2.2", "!=2.2.2"):
+            with self.subTest(requires=requires):
+                self.assertFalse(manifest.validate_manifest_payload(dict(valid, requires_app=requires)).ok)
+        for invalid in (None, [], {"version": True}, {"version": 2}, {"version": 1, "actions": []},
+                        {"version": 1, "actions": {"my.plugin:other": "external"}},
+                        {"version": 1, "actions": {"my.plugin:read": "always"}}):
+            with self.subTest(declaration=invalid):
+                self.assertFalse(manifest.validate_manifest_payload(dict(valid, action_access=invalid)).ok)
+
     def test_external_builtin_prefix_rejected_as_reserved(self):
         for origin in (PluginOrigin.LOCAL_UNSIGNED, PluginOrigin.OFFICIAL_SIGNED, None):
             payload = self._valid_payload(id="builtin.hijack")

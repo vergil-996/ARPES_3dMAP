@@ -41,7 +41,7 @@ from bandscope.builtin.updates.catalog import (  # noqa: E402
 )
 from bandscope.kernel import compat as kernel_compat  # noqa: E402
 from bandscope.kernel.compat import SUPPORTED_API_VERSIONS  # noqa: E402
-from bandscope.kernel.packaging import inspect_package  # noqa: E402
+from bandscope.kernel.packaging import inspect_package, read_archive_files  # noqa: E402
 from bandscope.kernel.trust import (  # noqa: E402
     PURPOSE_PLUGIN,
     TRUSTED_PLUGIN_KEYS,
@@ -61,6 +61,29 @@ def asset_url(tag: str, name: str) -> str:
 
 def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _localized_metadata(package: Path) -> dict:
+    """Extract display fields from the verified archive, without loading plugin code."""
+    files = read_archive_files(package)
+    if not any(path.startswith("i18n/") for path in files):
+        return {}  # Existing packages may have no translation files.
+    entries = {}
+    keys = None
+    for locale in ("zh", "en", "de"):
+        path = f"i18n/{locale}.json"
+        try:
+            messages = json.loads(files[path].decode("utf-8-sig"))
+            if (not isinstance(messages, dict)
+                    or not all(isinstance(text, str) and text.strip() for text in messages.values())):
+                raise ValueError("译文必须是非空字符串")
+            if keys is not None and messages.keys() != keys:
+                raise ValueError("译文键与中文词典不一致")
+            keys = messages.keys()
+            entries[locale] = {"name": messages["plugin.name"], "notes": messages["plugin.description"]}
+        except (KeyError, ValueError, RecursionError) as exc:
+            raise CatalogBuildError(f"{package.name} 的 {path} 无效：{exc}") from exc
+    return entries
 
 
 def entry_from_package(package: Path, tag: str, *, require_signature: bool) -> dict:
@@ -92,9 +115,11 @@ def entry_from_package(package: Path, tag: str, *, require_signature: bool) -> d
             f"产物文件名与清单 id 不一致：{package.name} / {manifest.id}"
         )
 
+    localized = _localized_metadata(package)
     return {
         "id": manifest.id,
         "name": manifest.name,
+        **({"localized": localized} if localized else {}),
         "version": manifest.version,
         "requires_app": manifest.requires_app,
         "api_version": normalize_api_version(manifest.api_version),

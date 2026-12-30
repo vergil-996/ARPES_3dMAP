@@ -41,7 +41,7 @@ class V2VolumeEventPluginTests(unittest.TestCase):
         built = build_plugin_package(PLUGIN_ID, base / "dist")
         cls.plugins_root = base / "plugins"
         packaging.extract_archive(
-            built.path, cls.plugins_root / PLUGIN_ID, app_version="2.0.0"
+            built.path, cls.plugins_root / PLUGIN_ID
         )
 
     def setUp(self):

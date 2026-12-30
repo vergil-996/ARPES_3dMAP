@@ -15,10 +15,11 @@ from bandscope.contracts.data import (
     Volume3D,
     Volume4D,
 )
-from bandscope.contracts.errors import ErrorCode
+from bandscope.contracts.errors import BandScopeError, ErrorCode
 from bandscope.contracts.services import CORE_SHELL
 
 from . import snapshot as snapshot_lib
+from .delegation import CalibrationDelegation
 from .solvers import CalibrationSolverCatalog
 
 COMMAND_APPLY_CALIBRATION = "builtin.data.apply_calibration"
@@ -90,10 +91,13 @@ class CalibrationRuntime:
 
         self.slice_controller = SliceCalibrationController(self)
         self.solver_catalog = CalibrationSolverCatalog(ctx)
+        self.delegation = CalibrationDelegation(self)
+        self.solver_menu_page = None
 
     # ------------------------------------------------------------------ 基础
     def deactivate(self) -> None:
         self._closed = True
+        self.delegation.close()
         controller = getattr(self, "slice_controller", None)
         if controller is not None:
             try:
@@ -319,6 +323,17 @@ class CalibrationRuntime:
             block_source=snapshot.block_source,
         )
 
+    def transformed_source(self, page_id: str) -> DataSnapshot:
+        """A derived volume can explicitly retain the page's completed source transforms."""
+        try:
+            snapshot = self._data.capture_view_data(
+                page_id=page_id, scope="source_raw", include_source_transforms=True)
+        except Exception as exc:
+            raise ValueError(f"无法读取页面变换结果：{exc}") from exc
+        if snapshot.page_id != page_id or not (snapshot.metadata or {}).get("applied_source_transforms"):
+            raise ValueError("该页没有已生效的源级变换，请等待计算完成并核对页面后重试。")
+        return snapshot
+
     def _source_label(self, source_id: Optional[str]) -> str:
         workspace = self._workspace
         if workspace is None or not source_id:
@@ -418,7 +433,7 @@ class CalibrationRuntime:
             except Exception:
                 continue
 
-    def _ensure_source_home(self, source_id: str, *, has_scan: bool) -> Optional[str]:
+    def _ensure_source_home(self, source_id: str, *, has_scan: bool, activate: bool = True) -> Optional[str]:
         """派生源登记后确保存在主页（工作区自动建页未触发时的兜底）。"""
         workspace = self._workspace
         if workspace is None or not source_id:
@@ -441,7 +456,7 @@ class CalibrationRuntime:
                 params=params,
                 title=title,
                 open_view=False,
-                activate=True,
+                activate=activate,
             )
         except Exception:
             return None
@@ -493,6 +508,8 @@ class CalibrationRuntime:
         kind = str(meta.get("kind") or "")
         axes = {str(getattr(axis, "role", "")): axis for axis in (getattr(result.volume, "axes", ()) or ())}
         kwargs: Dict[str, Any] = {"source_id": source_id, "kind": kind, "metadata": dict(meta)}
+        if getattr(snapshot, "data_generation", 0) > 0:
+            kwargs["expected_data_generation"] = int(snapshot.data_generation)
         units: Dict[str, Optional[str]] = {}
         if kind in ("momentum", "momentum_zero"):
             for role, key in (("X", "x"), ("Y", "y")):
@@ -516,7 +533,10 @@ class CalibrationRuntime:
             text = (receipt_payload or {}).get("message", "原位定标失败。")
             return _fail(code, str(text))
         resolved_source = str(receipt_payload.get("source_id") or source_id or "")
-        new_snapshot = self._snapshot_from_result(result, resolved_source)
+        try:
+            new_snapshot = self._source_snapshot_for_source(resolved_source)
+        except Exception:
+            new_snapshot = self._snapshot_from_result(result, resolved_source)
         self._write_page_calibration_state(meta, resolved_source, page_id=page_id)
         self._refresh_source_views(resolved_source)
         return self._record_applied(
@@ -579,7 +599,7 @@ class CalibrationRuntime:
         try:
             try:
                 receipt = self._data.register_derived_volume(
-                    result, activate=bool(activate), auto_open=True
+                    result, activate=bool(activate), auto_open=bool(activate)
                 )
             except TypeError:
                 receipt = self._data.register_derived_volume(result, activate=bool(activate))
@@ -595,15 +615,15 @@ class CalibrationRuntime:
         if activate:
             self._activate_workspace_source(new_source_id)
         has_scan = isinstance(getattr(result, "volume", None), Volume4D)
-        home_page_id = self._ensure_source_home(new_source_id, has_scan=has_scan) if new_source_id else None
-        if home_page_id:
+        home_page_id = self._ensure_source_home(
+            new_source_id, has_scan=has_scan, activate=activate) if new_source_id else None
+        if home_page_id and activate:
             try:
                 self._workspace.activate_page(home_page_id)
             except Exception:
                 pass
-        self._write_page_calibration_state(
-            meta, new_source_id, page_id=home_page_id or page_id
-        )
+        if home_page_id:
+            self._write_page_calibration_state(meta, new_source_id, page_id=home_page_id)
         if new_source_id:
             self._refresh_source_views(new_source_id)
         new_snapshot = self._snapshot_from_result(result, new_source_id)
@@ -617,6 +637,13 @@ class CalibrationRuntime:
             mode="derived",
         )
         payload["file_path"] = getattr(receipt, "file_path", None)
+        payload["page_id"] = home_page_id
+        payload["page_registered"] = bool(home_page_id)
+        payload["exported"] = False
+        payload["next_action"] = (
+            "派生源已登记，内部存储路径不是用户导出的文件。助手继续读取或导出前，请提示用户在"
+            "「数据源」菜单勾选新建的派生来源，再核对对应页面。"
+        )
         return payload
 
     @staticmethod
@@ -658,6 +685,9 @@ class CalibrationRuntime:
         message: str,
     ) -> Dict[str, Any]:
         if as_new_source:
+            applied = (snapshot.metadata or {}).get("applied_source_transforms")
+            if applied:
+                meta = dict(meta, applied_source_transforms=list(applied))
             return self._register_volume(
                 result,
                 meta,
@@ -1283,21 +1313,42 @@ class CalibrationRuntime:
         return dialog
 
     # ------------------------------------------------------------------ 外部定标求解器扩展点
+    def on_solver_menu_requested(self, payload):
+        self.solver_menu_page = str(payload.get("page_id") or "") if isinstance(payload, Mapping) else ""
+
+    def on_solver_menu_closed(self, _payload=None):
+        self.solver_menu_page = None
+
     def list_calibration_solvers(self, *, available_only: bool = False) -> tuple:
         return self.solver_catalog.list_solvers(available_only=available_only)
+
+    def confirm_calibration(self, preview: Mapping[str, Any]) -> Optional[bool]:
+        from .solver_ui import confirm_preview
+
+        return confirm_preview(self, preview)
 
     def solve_with_solver(
         self,
         solver_id: str,
         *,
         source_id: Optional[str] = None,
+        page_id: Optional[str] = None,
         params: Optional[Mapping[str, Any]] = None,
     ):
-        sid = str(source_id or "")
-        if not sid and self._data is not None:
-            sid = str(self._data.active_source_id() or "")
+        if self._workspace is None or self._data is None:
+            raise BandScopeError(ErrorCode.INPUT_UNAVAILABLE, "工作区或数据服务不可用。")
+        if page_id is not None:
+            page = self._workspace.get_page(page_id)
+            if page is None or not page.source_id or source_id not in (None, page.source_id):
+                raise BandScopeError(ErrorCode.PAGE_NOT_FOUND, "目标页面不存在或与数据源不匹配。")
+            source_id = page.source_id
+        elif source_id is None:
+            page = self._workspace.active_page()
+            if page is None or not page.source_id:
+                raise BandScopeError(ErrorCode.NO_SOURCE_PAGE, "请先选择带有数据源的页面。")
+            source_id, page_id = page.source_id, page.page_id
         return self.solver_catalog.solve_candidate(
-            solver_id, source_id=sid, data=self._data, params=params
+            solver_id, source_id=source_id, page_id=page_id, data=self._data, params=params
         )
 
     def commit_solver_candidate(
@@ -1307,6 +1358,12 @@ class CalibrationRuntime:
         confirmed: bool,
         page_id: Optional[str] = None,
     ) -> Dict[str, Any]:
+        # 兼容原宿主内部调用。助手只能通过申请命令触发独立的本地确认。
+        if self._closed:
+            return _fail(ErrorCode.STALE_INSTANCE, "定标插件已停用。", committed=False)
+        access = self._ctx.get_service("kernel.action_access", required=False)
+        if access is not None and access.channel() != "manual":
+            return _fail(ErrorCode.NOT_AUTHORIZED, "请通过宿主请求用户确认。", committed=False)
         return self.solver_catalog.commit_candidate(
             candidate, confirmed=confirmed, runtime=self, page_id=page_id
         )

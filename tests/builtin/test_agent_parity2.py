@@ -217,6 +217,29 @@ class Parity2Case(unittest.TestCase):
 
 
 class IntentTextChainTests(Parity2Case):
+    def test_ambiguous_export_keeps_plan_paused_until_the_specific_step_is_selected(self):
+        ctrl, requests = self.controller([{"calls": [("p1", "present_plan", {
+            "goal": "Analyse", "deliverables": ["one.csv", "two.pdf"], "scope": "2D",
+            "excluded": [], "choices": [], "assumptions": [],
+            "steps": [{"id": "s1", "text": "Export one.csv", "milestone": False},
+                      {"id": "s2", "text": "two.pdf exportieren", "milestone": True}],
+            "changes": [], "verification": "Compare outputs",
+        })]}])
+        ctrl.set_builtin("plan")
+        ctrl.send("Zeig mir bitte einen Plan")
+        self.assertEqual(ctrl.wait_idle(5), "waiting_plan")
+        self.assertIn("本轮建议使用德语", requests[0]["messages"][0]["content"])
+        self.assertEqual(ctrl.send("跳过导出").get("handled"), "intent")
+        self.assertTrue(ctrl.paused)
+        self.assertFalse(ctrl.task.skipped_steps)
+        ctrl.send("s2")
+        self.assertFalse(ctrl.paused)
+        self.assertEqual(ctrl.task.skipped_steps[0]["step_id"], "s2")
+        self.assertTrue(ctrl._blocked_step("export_map", {"fmt": "pdf", "filename": "two.pdf"}))
+        self.assertFalse(ctrl._blocked_step("export_map", {"fmt": "csv", "filename": "one.csv"}))
+        ctrl.send("Stop the task.")
+        self.assertEqual(ctrl.state, "idle")
+
     def test_plan_intent_pause_resume_cancel_step_progress_and_stop(self):
         ctrl, _ = self.controller([
             {"calls": [("p1", "present_plan", {
@@ -321,6 +344,22 @@ class IntentTextChainTests(Parity2Case):
 
 
 class RestoreTests(Parity2Case):
+    def test_cancelled_export_survives_restore_and_does_not_affect_next_task(self):
+        session, ctrl, task_id, _page, _source, _view = self._unfinished_session()
+        self.assertEqual(ctrl.send("Überspringe den Export.").get("handled"), "intent")
+        restored = ChatController(self.ar, session_id=session.id)
+        self.assertEqual(restored.task.id, task_id)
+        self.assertTrue(restored._blocked_step("export_map", {"filename": "result.pdf"}))
+        restored.transport, requests = self.scripted(["Done", "Next"])
+        self.assertTrue(restored.restore_continue()["ok"])
+        self.assertEqual(restored.wait_idle(5), "idle")
+        self.assertIn("Export".lower(), requests[0]["messages"][0]["content"].lower())
+        self.assertTrue(restored._blocked_step("export_1d", {"filename": "result.csv"}))
+        restored.send("Show the first curve")
+        self.assertEqual(restored.wait_idle(5), "idle")
+        self.assertNotEqual(restored.task.id, task_id)
+        self.assertFalse(restored._blocked_step("export_1d", {"filename": "result.csv"}))
+
     def _unfinished_session(self, *, params: Optional[Dict[str, Any]] = None):
         source_id, page_id, view_id = self.load_home_data(params=params)
         session = self.ar.create_session("恢复测试", activate=True)
@@ -434,13 +473,18 @@ class DeferredBackgroundTests(Parity2Case):
         self.assertEqual(read["result"]["entries"], [])
 
     def test_plugin_schema_and_mcp_image_authorization(self):
-        _, page_id, _ = self.load_home_data()
+        source_id, page_id, _ = self.load_home_data()
         catalog = self.ar.catalog()
         spec = catalog["builtin.denoise.apply_pipeline"]["tool"]
         spec.validate({"nodes": [{"method": "example", "params": {"sigma": 2}}]})
         invalid = self.ar.execute_tool("builtin.denoise.apply_pipeline", {"nodes": [{"typo": True}]})
         self.assertEqual(invalid["error_code"], "invalid_arguments")
         self.assertEqual(invalid["reason"], "unexpected_field")
+        self.ar.confirm_mcp_image = lambda prompt: True
+        unbound = self.ar.pair_mcp_session("unbound")
+        self.assertEqual(unbound.call("observe_plot", {"page_id": page_id})["error_code"], "not_authorized")
+        self.ar.toggle_source(self.ar.active_session_id, source_id, True)
+        self.assertEqual(unbound.call("observe_plot", {"page_id": page_id})["error_code"], "not_authorized")
         pair = self.ar.pair_mcp_session("test")
         self.ar.confirm_mcp_image = lambda prompt: False
         denied = pair.call("observe_plot", {"page_id": page_id})
@@ -618,6 +662,10 @@ class DeferredBackgroundTests(Parity2Case):
 
 class ConflictInteractionTests(Parity2Case):
     def test_data_conflict_pause_ask_skip_and_wait(self):
+        # 复制不可用时仍须支持跳过和等待。自动隔离的成功路径另有独立对照。
+        workspace = mock.Mock(wraps=self.ar.workspace)
+        workspace.duplicate_page.return_value = {"ok": False}
+        self.enterContext(mock.patch.object(self.ar, "workspace", workspace))
         source_id, page_id, view_id = self.load_home_data(
             params={"probe_value": 1, "denoise_method": "none"}
         )
@@ -678,72 +726,47 @@ class ConflictInteractionTests(Parity2Case):
         self.assertEqual(self.ar.workspace.get_page(page_id).provenance["params"]["denoise_method"], "boxcar2")
         self.assertEqual(ctrl_b.session.entries[-1]["text"], "等待后已完成。")
 
-    def test_plugin_project_conflict_decline_apply_and_card_text(self):
-        session_a = self.ar.create_session("插件A", activate=True)
-        project = write_probe_project(self.ar, project_id="probe.conflict", include_selftest=False)
-        session_b = self.ar.create_session("插件B", activate=False)
-        ctrl = self.ar.controller(session_b.id)
-
-        def current_digest() -> str:
-            read = self.ar.execute_tool("read_project_file", {"project_id": "probe.conflict", "path": "plugin.json"})
-            self.assertTrue(read.get("ok"), read)
-            return str(read.get("project_digest") or "")
-
-        ctrl.set_work_mode("authoring")
+    def test_plugin_project_conflict_forks_and_binds_only_the_writing_session(self):
+        pid = "probe.conflict"
+        original = self.ar.create_session("插件A", work_mode="authoring", activate=True)
+        write_probe_project(self.ar, project_id=pid, include_selftest=False)
+        baseline = self.ar.projects.store.digest(pid)
+        editor = self.ar.create_session("插件B", work_mode="authoring", activate=False)
+        ctrl = self.ar.controller(editor.id)
+        self.assertTrue(ctrl.set_project(pid))
         ctrl.transport, _ = self.scripted([
             {"calls": [
                 ("w1", "write_project_file", {
-                    "project_id": "probe.conflict", "path": "extra.txt", "content": "hello",
-                    "baseline": current_digest(), "request_id": "conflict-decline-1"}),
-            ]},
-            {"content": "冲突已拒绝。"},
-        ])
-        ctrl.send("写入额外文件")
-        self.assertEqual(ctrl.wait_idle(5), "waiting_question")
-        card = next(c for c in ctrl.cards.values() if c["kind"] == "choice" and c.get("family") == "conflict")
-        self.assertEqual([item["id"] for item in card["options"]], ["apply", "decline"])
-        declined = ctrl.choice_action(card["card_id"], {"option": "decline"})
-        self.assertTrue(declined.get("ok"), declined)
-        self.assertEqual(ctrl.wait_idle(5), "idle")
-        missing = self.ar.execute_tool("read_project_file", {"project_id": "probe.conflict", "path": "extra.txt"})
-        self.assertFalse(missing.get("ok"), missing)
-
-        # 应用中：使用一次性冲突覆盖写入，后续步骤继续。
-        ctrl.transport, _ = self.scripted([
-            {"calls": [
+                    "project_id": pid, "path": "extra.txt", "content": "hello",
+                    "baseline": baseline, "request_id": "conflict-fork-1"}),
+                # 同一批模型请求中残留了原目标，即使仍持有有效摘要也不能写回。
                 ("w2", "write_project_file", {
-                    "project_id": "probe.conflict", "path": "extra.txt", "content": "hello",
-                    "baseline": current_digest(), "request_id": "conflict-apply-1"}),
+                    "project_id": pid, "path": "extra2.txt", "content": "second",
+                    "baseline": baseline, "request_id": "conflict-fork-2"}),
             ]},
-            {"content": "冲突已应用中。"},
+            {"content": "已在独立草稿里继续。"},
         ])
-        ctrl.send("再次写入额外文件")
-        self.assertEqual(ctrl.wait_idle(5), "waiting_question")
-        card2 = next(c for c in ctrl.cards.values()
-                     if c["kind"] == "choice" and c.get("status") == "open" and c.get("family") == "conflict")
-        applied = ctrl.choice_action(card2["card_id"], {"option": "apply"})
-        self.assertTrue(applied.get("ok"), applied)
+        ctrl.send("继续修改这个插件")
         self.assertEqual(ctrl.wait_idle(5), "idle")
-        read = self.ar.execute_tool("read_project_file", {"project_id": "probe.conflict", "path": "extra.txt"})
-        self.assertTrue(read.get("ok"), read)
-        self.assertEqual(read.get("content"), "hello")
-
-        # 卡片文本选项（send 文本直接答复冲突卡）。
-        ctrl.transport, _ = self.scripted([
-            {"calls": [
-                ("w3", "write_project_file", {
-                    "project_id": "probe.conflict", "path": "extra2.txt", "content": "second",
-                    "baseline": current_digest(), "request_id": "conflict-text-1"}),
-            ]},
-            {"content": "文本拒绝完成。"},
-        ])
-        ctrl.send("第三个文件")
-        self.assertEqual(ctrl.wait_idle(5), "waiting_question")
-        text_result = ctrl.send("不执行")
-        self.assertTrue(text_result.get("ok"), text_result)
-        self.assertEqual(ctrl.wait_idle(5), "idle")
-        missing2 = self.ar.execute_tool("read_project_file", {"project_id": "probe.conflict", "path": "extra2.txt"})
-        self.assertFalse(missing2.get("ok"), missing2)
+        writes = [e["result"] for e in ctrl.session.entries if e.get("name") == "write_project_file"]
+        self.assertEqual(len(writes), 2)
+        first, stale = writes
+        self.assertTrue(first.get("forked_draft"), first)
+        draft = first["project_id"]
+        self.assertNotEqual(draft, pid)
+        self.assertEqual(first["source_project_id"], pid)
+        self.assertEqual(editor.project_id, draft)
+        self.assertEqual(original.project_id, pid)
+        self.assertFalse(stale["ok"], stale)
+        self.assertIs(stale["executed"], False)
+        self.assertEqual(self.ar.projects.store.digest(pid), baseline)
+        self.assertEqual(self.ar.projects.read_file(draft, "extra.txt")["content"], "hello")
+        self.assertFalse(self.ar.projects.read_file(pid, "extra.txt")["ok"])
+        self.assertFalse(self.ar.projects.read_file(pid, "extra2.txt")["ok"])
+        cards = [c for c in ctrl.cards.values() if c.get("kind") == "plugin"]
+        self.assertEqual([c["project_id"] for c in cards], [draft])
+        self.assertFalse(any(c.get("family") == "conflict" for c in ctrl.cards.values()))
+        self.assertEqual(self.ar.sessions_store.load(editor.id).project_id, draft)
 
 
 class GoalEvidenceTests(Parity2Case):
@@ -1382,6 +1405,127 @@ class RichDialogAndHelpersTests(Parity2Case):
 
 
 class PluginResultAndActionParityTests(Parity2Case):
+    def test_source_less_target_roundtrip_and_bound_mcp(self):
+        source, active, _ = self.load_home_data()
+        session = self.ar.active_session()
+        self.ar.toggle_source(session.id, source, False)
+        params = {"base_curve": {"x_data": [0, 1, 2], "y_data": [33, 22, 11], "xlabel": "eV"}}
+        def create_curve():
+            row = self.ar.workspace.create_page("builtin:generic_curve", params=params,
+                                                open_view=False, activate=False)
+            self.assertTrue(row.ok, row)
+            return row.page_id
+
+        page, other = create_curve(), create_curve()
+        self.assertFalse(self.ar.set_session_target(session.id, source, page)["ok"])
+        self.assertFalse(self.ar.set_session_target(session.id, "", active)["ok"])
+        self.assertTrue(self.ar.set_session_target(session.id, "", page)["ok"])
+        self.assertEqual(self.ar.selected_sources(session.id), [])
+        self.ar.sessions_store.save(session)
+        restored = self.ar.sessions_store.load(session.id)
+        self.assertEqual(restored.target["source_id"], "")
+        binding = self.ar.session_binding(restored)
+        self.assertTrue(binding.matches("", page))
+        pair = self.ar.pair_mcp_session("source-less")
+        self.assertEqual(pair.pages, frozenset({page}))
+        self.assertEqual(pair.sources, frozenset())
+        got = pair.call("measure", dict(operation="stats"))
+        self.assertTrue(got["ok"], got)
+        self.assertEqual((got["page_id"], got["count"], got["total"]), (page, 3, 66))
+        for hidden in (other, active):
+            denied = pair.call("describe_page", dict(page_id=hidden))
+            self.assertEqual(denied["error_code"], "not_authorized", denied)
+        listing = pair.call("get_workspace", {})
+        self.assertEqual([p["page_id"] for p in listing["pages"]], [page])
+        self.assertIsNone(listing["active_page"])
+        self.assertTrue(self.ar.set_session_target(session.id, "", other)["ok"])
+        self.assertFalse(pair.active)
+
+    def test_plugin_specific_fields_and_all_discovery_paths(self):
+        from bandscope.contracts.agent import AgentToolContribution, AuthorizationClass
+        from bandscope.contracts.plugin import BandScopePlugin
+        from bandscope.contracts.services import EXT_AGENT_TOOLS
+        from bandscope.kernel.manifest import validate_manifest_payload
+
+        source, page, _ = self.load_home_data()
+        self.ar.toggle_source(self.ar.active_session_id, source, True)
+        ids = ("probe_e:internal", "probe_e:hidden", "probe_e:wrong_kind")
+        seen = []
+        manifest = validate_manifest_payload({
+            "manifest_version": 2, "api_version": "2.0", "id": "probe_e", "name": "scope",
+            "version": "1.0.0", "requires_app": ">=2.3.0,<3.0.0", "entry_point": "entry:Plugin",
+            "contributes": {"agent_tools": list(ids)},
+            "action_access": {"version": 1, "actions": {ids[0]: "internal", ids[2]: "external"}},
+        })
+        self.assertTrue(manifest.ok, manifest.message)
+
+        class Probe(BandScopePlugin):
+            def activate(self, ctx):
+                for name in ids:
+                    ctx.contribute(EXT_AGENT_TOOLS, AgentToolContribution(
+                        tool_id=name, title="读取帧编号", description_plain="回读标识",
+                        parameters_schema={"type": "object", "properties": {"image_id": {"type": "string"}},
+                                           "required": ["image_id"]},
+                        applicable_page_kinds=("probe_e:other",) if name == ids[2] else None,
+                        op_class=AuthorizationClass.SENSITIVE,
+                        handler=lambda args: seen.append(args["image_id"]) or {"ok": True}))
+
+        self.runtime.activate_plugin_object(Probe(), plugin_id="probe_e", version="1.0.0",
+                                            manifest=manifest.manifest)
+        pair = self.ar.pair_mcp_session("client")
+        internal = self.ar.execute_tool
+        for call, allowed in ((internal, {ids[0], ids[2]}), (pair.call, {ids[2]})):
+            names = set(call("describe_page", {"page_id": page})["available_actions"])
+            controls = call("inspect_controls", dict(page_id=page, section="widgets"))["controls"]
+            self.assertEqual(names.intersection(ids), allowed)
+            self.assertEqual({row["id"][5:] for row in controls}.intersection(ids), allowed)
+            for summary in (True, False):
+                rows = call("list_plugin_actions", {"summary": summary})["tools"]
+                self.assertEqual({row["tool_id"] for row in rows}.intersection(ids), allowed)
+                self.assertTrue(all(("parameters_schema" in row) != summary for row in rows))
+            for tool_id in set(ids) - allowed:
+                args = dict(tool_id=tool_id, params={"image_id": "x"}, request_id="blocked")
+                self.assertFalse(call("describe_plugin_action", {"tool_id": tool_id})["ok"])
+                self.assertFalse(call("run_plugin_action", args)["ok"])
+                self.assertFalse(call(tool_id, args["params"])["ok"])
+                self.assertFalse(call("operate_control", dict(page_id=page, control_id="tool:" + tool_id,
+                                                             value='{"image_id":"x"}', request_id="deny"))["ok"])
+        self.assertEqual(internal(ids[2], {"image_id": "x"})["error_code"], "unsupported_page_kind")
+        args = dict(tool_id=ids[0], params={"image_id": "x"}, request_id="apply")
+        self.assertTrue(internal("run_plugin_action", args)["ok"])
+        self.assertTrue(internal("run_plugin_action", args)["ok"])
+        self.assertEqual(seen, ["x"])
+        access = self.runtime.active_instance("builtin.shell").context.get_service("kernel.action_access")
+        access.restrict("probe_e", ids[0], "manual")
+        self.assertEqual(internal("run_plugin_action", args)["error_code"], "not_authorized")
+        self.assertEqual(seen, ["x"])
+        self.assertEqual(internal("describe_plugin_action", {"tool_id": "unknown"})["error_code"], "not_found")
+        self.assertFalse(internal("inspect_plugin_contracts", {"topic": "absent_fragment_xyz"})["matched"])
+
+    def test_canvas_tool_scope_checked_before_cached_retry(self):
+        from bandscope.contracts.services import EXT_CANVAS_TOOLS
+        source, page, _ = self.load_home_data()
+        self.ar.toggle_source(self.ar.active_session_id, source, True)
+        access = self.runtime.active_instance("builtin.shell").context.get_service("kernel.action_access")
+        entries = self.runtime.extensions.records(EXT_CANVAS_TOOLS)
+        record = next(r for r in entries if self.ar._allows_action(r.item, "external"))
+        name = "canvas_tool:" + record.item.tool_id
+        pair = self.ar.pair_mcp_session("external")
+        def menu(call):
+            return {row["id"] for row in call("inspect_controls", dict(page_id=page, section="canvas"))["controls"]}
+
+        self.assertIn(name, menu(pair.call))
+        args = dict(page_id=page, control_id=name, value="click", request_id="activate")
+        with mock.patch.object(self.ar, "canvas", mock.Mock(wraps=self.ar.canvas)) as canvas:
+            canvas.activate_tool.return_value = True
+            self.assertTrue(pair.call("operate_control", args)["ok"])
+            access.restrict(record.owner_plugin_id, record.item.tool_id, "internal")
+            self.assertNotIn(name, menu(pair.call))
+            self.assertIn(name, menu(self.ar.execute_tool))
+            self.assertFalse(pair.call("operate_control", args)["ok"])
+            self.assertFalse(pair.call("operate_control", dict(args, request_id="again"))["ok"])
+            canvas.activate_tool.assert_called_once()
+
     def test_generic_result_page_observe_measure_and_ext_agent_tools_actions(self):
         source_id, page_id, view_id = self.load_home_data()
         desc = self.ar.execute_tool("describe_page", {"page_id": page_id})

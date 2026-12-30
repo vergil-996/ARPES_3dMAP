@@ -157,7 +157,7 @@ class InstallerServiceTests(unittest.TestCase):
             kwargs.setdefault("github_client", client)
         return UpdateService(self.ctx, **kwargs)
 
-    def test_download_installer_writes_file_reports_progress_and_cleans_old_cache(self):
+    def test_download_installer_reports_progress_and_preserves_unowned_files(self):
         client = _FakeDownloadClient()
         service = self._service(client)
         destination = self.root / "downloads"
@@ -183,8 +183,8 @@ class InstallerServiceTests(unittest.TestCase):
         self.assertEqual(asset.name, INSTALLER_NAME)
         self.assertEqual(passed_dir, destination)
         self.assertTrue(callable(passed_progress))
-        self.assertFalse(old_installer.exists())
-        self.assertFalse(stale_part.exists())
+        self.assertEqual(old_installer.read_bytes(), b"old")
+        self.assertEqual(stale_part.read_bytes(), b"part")
 
     def test_download_installer_missing_and_failures_return_receipts(self):
         service = self._service(_FakeDownloadClient())

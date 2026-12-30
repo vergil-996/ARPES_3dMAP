@@ -8,10 +8,12 @@ import tempfile
 from pathlib import Path
 
 from bandscope.core.view_recipe import RecipeError, ViewRecipeDocument, plain, sidecar_path
+from bandscope.exporting.publication_text import resolve_language
 
 
 def publication_record(style, overrides, options, presentation=None):
     return plain({"style_id": style.style_id, "style_params": dict(style.params),
+                  "language": options.effective_language,
                   "overrides": overrides, "output": json.loads(options.to_json()),
                   "presentation": presentation.to_dict() if presentation is not None else None})
 
@@ -22,6 +24,11 @@ def export_pair(snapshot, style, overrides, options, path, *, presentation=None,
     if render is None:
         from bandscope.exporting.publication_export import render_and_save
         render = render_and_save
+    # Freeze once, before rendering, so a settings change cannot separate the
+    # image from the language recorded in its sidecar.
+    options = options.with_updates(language=resolve_language(
+        options.language, getattr(snapshot, "restored_publication", None)
+    ))
     document = copy.deepcopy(snapshot.view_recipe)
     document["publication"] = publication_record(style, overrides, options, presentation)
     document["image_filename"] = Path(path).name

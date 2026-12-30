@@ -603,7 +603,7 @@ class RendererContentTests(unittest.TestCase):
             legend = ax.get_legend()
             self.assertIsNotNone(legend)
             labels = [t.get_text() for t in legend.get_texts()]
-            self.assertTrue(labels[0].startswith("基准 - "))
+            self.assertEqual(labels[0], "Reference - 基准曲线A")
             fig.clear()
 
     def test_single_curve_without_label_has_no_legend(self):

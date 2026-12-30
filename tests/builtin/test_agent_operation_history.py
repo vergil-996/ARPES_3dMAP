@@ -170,6 +170,31 @@ class OperationHistoryTests(unittest.TestCase):
             finally:
                 ar.close()
 
+    def test_save_failure_stops_writes_for_one_turn_without_disclosing_local_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ar = AgentRuntime(_FakeCtx(Path(tmp) / "data"), session_root=Path(tmp) / "sessions")
+            self.addCleanup(ar.close)
+            ctrl = ar.controller()
+            ctrl.task = TaskRecord(id="t-save", session_id=ctrl.session_id, state=RUNNING)
+            error = PermissionError(13, "Access denied", r"C:\Users\private-user\session.json")
+            with mock.patch.object(ar, "execute_tool", return_value={"ok": True}) as dispatch:
+                with mock.patch.object(ar.sessions_store, "save", side_effect=error) as save:
+                    for index in range(11):
+                        result = ctrl._execute_tool("write_project_file", {
+                            "project_id": "p1", "path": "a.py", "content": "x", "request_id": f"r{index}"})
+                        self.assertEqual(result["error_code"], "intent_persist_failed")
+                        self.assertFalse(result["executed"])
+                        self.assertFalse(result["retryable"])
+                        self.assertTrue(result["requires_user"])
+                        self.assertNotIn("private-user", str(result))
+                        self.assertIn("重试保存", result["next_action"])
+                    self.assertEqual(save.call_count, 1)
+                    self.assertFalse(ctrl.task.pending)
+                    self.assertFalse(ctrl.task.operations)
+                    dispatch.assert_not_called()
+                    self.assertTrue(ctrl._execute_tool("get_workspace", {})["ok"])
+                    dispatch.assert_called_once()
+
     def test_session_snapshot_compaction_keeps_unknown_ops(self):
         big_ops = [
             {"op_id": "op-unk", "tool": "export_1d", "state": "unknown", "target": {"filename": "keep.csv"}},

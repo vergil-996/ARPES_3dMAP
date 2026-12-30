@@ -8,13 +8,15 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import json
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
-from bandscope.builtin.data.loader import load_mat_core, load_npz_core
+from bandscope.builtin.data.loader import cleanup_mat_directory, load_mat_core, load_npz_core
 from bandscope.builtin.data.model import DataError, SourceCore, honest_axis_unit
 from bandscope.contracts.data import (
     AxisSpec,
@@ -26,11 +28,16 @@ from bandscope.contracts.data import (
 )
 from bandscope.contracts.errors import BandScopeError, ErrorCode
 from bandscope.contracts.services import EXT_DATA_READERS
-from bandscope.core.axis_assignment import AxisAssignment, SCAN_TIME
+from bandscope.core.axis_assignment import AxisAssignment, SCAN_UNKNOWN
 
 READER_POINT_VERSION = "1.0"
 BUILTIN_NPZ_READER_ID = "builtin.data:npz"
 BUILTIN_MAT_READER_ID = "builtin.data:mat"
+
+
+def reader_params_identity(params: Mapping[str, Any]) -> str:
+    """按配方中的 JSON 表示比较；字典次序无关，保留布尔、数值与字符串的区别。"""
+    return json.dumps(dict(params), sort_keys=True, ensure_ascii=False, allow_nan=False)
 
 
 def compute_file_digest(path: str | Path) -> str:
@@ -80,7 +87,7 @@ def source_core_from_prepared_dataset(
     source_path: Path,
 ) -> SourceCore:
     """把外部读取器返回的 ``PreparedDatasetResult`` 转为宿主标准 ``SourceCore``。"""
-    raw = np.asarray(prepared.array, dtype=np.float32)
+    raw = np.array(prepared.array, dtype=np.float32, copy=True)
     if raw.ndim == 3:
         has_scan = False
         nx, ny, ne = raw.shape
@@ -108,16 +115,23 @@ def source_core_from_prepared_dataset(
             )
         )
     x_spec, y_spec, e_spec = axes_list[0], axes_list[1], axes_list[2]
-    if len(x_spec.values) != nx or len(y_spec.values) != ny or len(e_spec.values) != ne:
+    if (not raw.size or len(axes_list) != 3
+            or any(axis.role.upper() != role or np.shape(axis.values) != (length,)
+                   or not np.isfinite(axis.values).all()
+                   for role, axis, length in zip(("X", "Y", "E"), axes_list, raw.shape))):
         raise BandScopeError(
             ErrorCode.OUTPUT_VALIDATION_FAILED,
-            f"数据读取器 {prepared.reader_id} 返回的轴长度与数组形状 {(nx, ny, ne)} 不一致。",
+            f"数据读取器 {prepared.reader_id} 必须按 X/Y/E 提供与数组形状 {(nx, ny, ne)} 对应的有效坐标。",
         )
+    if prepared.scan is not None and (not has_scan or prepared.scan.frame_count != nt
+                                      or np.shape(prepared.scan.values) != (nt,)
+                                      or not np.isfinite(prepared.scan.values).all()):
+        raise BandScopeError(ErrorCode.OUTPUT_VALIDATION_FAILED, "读取器返回的扫描轴与帧序列不一致。")
 
     candidates: Dict[str, np.ndarray] = {
-        "kx": np.asarray(x_spec.values, dtype=np.float64),
-        "ky": np.asarray(y_spec.values, dtype=np.float64),
-        "energy": np.asarray(e_spec.values, dtype=np.float64),
+        "kx": np.array(x_spec.values, dtype=np.float64, copy=True),
+        "ky": np.array(y_spec.values, dtype=np.float64, copy=True),
+        "energy": np.array(e_spec.values, dtype=np.float64, copy=True),
     }
     coord_keys: Dict[str, Optional[str]] = {"X": "kx", "Y": "ky", "E": "energy"}
     coord_units: Dict[str, Optional[str]] = {
@@ -127,15 +141,15 @@ def source_core_from_prepared_dataset(
     }
     axis_roles: Dict[str, Optional[int]] = {"X": 0, "Y": 1, "E": 2}
     if has_scan:
-        if prepared.scan is not None and len(prepared.scan.values) == nt:
-            candidates["delay"] = np.asarray(prepared.scan.values, dtype=np.float64)
+        if prepared.scan is not None:
+            candidates["delay"] = np.array(prepared.scan.values, dtype=np.float64, copy=True)
             coord_units["T"] = str(prepared.scan.unit or "") or None
-            scan_kind = str(prepared.scan.scan_type or SCAN_TIME)
+            scan_kind = str(prepared.scan.scan_type or SCAN_UNKNOWN)
             scan_name = str(prepared.scan.label or "T")
         else:
             candidates["delay"] = np.arange(nt, dtype=np.float64)
             coord_units["T"] = None
-            scan_kind = SCAN_TIME
+            scan_kind = SCAN_UNKNOWN
             scan_name = "T"
         coord_keys["T"] = "delay"
         axis_roles["T"] = 3
@@ -211,7 +225,7 @@ def _builtin_npz_handler(request: Mapping[str, Any], **_kwargs: Any) -> Any:
     return {"core": core, "dataset_key": "default", "display_name": target.stem, "temp_paths": []}
 
 
-def _builtin_mat_handler(request: Mapping[str, Any], **_kwargs: Any) -> Any:
+def _builtin_mat_handler(request: Mapping[str, Any], *, storage=None, **_kwargs: Any) -> Any:
     action = str(request.get("action") or "read")
     target = Path(str(request.get("path") or ""))
     if action == "probe":
@@ -220,20 +234,21 @@ def _builtin_mat_handler(request: Mapping[str, Any], **_kwargs: Any) -> Any:
         return ReaderProbeResult(BUILTIN_MAT_READER_ID, "MAT 数据文件", can, priority=10, datasets=datasets)
     if action == "list_datasets":
         return (DatasetCandidate(dataset_key="default", display_name=target.stem),)
-    core, converted = load_mat_core(target)
+    core, converted = load_mat_core(target, storage=storage)
     return {
         "core": core,
         "dataset_key": "default",
         "display_name": target.stem,
-        "temp_paths": [converted, converted.parent],
+        "temp_paths": [converted.parent],
     }
 
 
 class DataReaderCatalog:
     """统一数据读取器目录（桥接内置 NPZ/MAT 与第三方 ``ext.data_readers``）。"""
 
-    def __init__(self, ctx: Any = None) -> None:
+    def __init__(self, ctx: Any = None, *, storage=None) -> None:
         self._ctx = ctx
+        self._storage = storage
         self._registered = False
         self._builtins: Tuple[DataReaderEntry, ...] = (
             DataReaderEntry(
@@ -285,7 +300,7 @@ class DataReaderCatalog:
         ext.register(
             EXT_DATA_READERS,
             BUILTIN_MAT_READER_ID,
-            _builtin_mat_handler,
+            partial(_builtin_mat_handler, storage=self._storage),
             version="1.0",
             accepts=">=1,<2",
             entry="mat",
@@ -355,17 +370,26 @@ class DataReaderCatalog:
         header = f"所有支持的数据文件 ({' '.join(all_patterns)})" if all_patterns else "所有文件 (*.*)"
         return ";;".join([header] + parts + ["所有文件 (*.*)"])
 
-    def _invoke_reader(self, entry: DataReaderEntry, request: Mapping[str, Any]) -> Any:
+    def bind_reader(self, reader_id: str):
+        if reader_id in (BUILTIN_NPZ_READER_ID, BUILTIN_MAT_READER_ID):
+            return None
+        ext = getattr(self._ctx, "extensions", None)
+        if ext is None:
+            raise BandScopeError(ErrorCode.PLUGIN_PROVIDER_MISSING, f"无法解析读取器 {reader_id}")
+        return ext.resolve(EXT_DATA_READERS, reader_id)
+
+    def _invoke_reader(self, entry: DataReaderEntry, request: Mapping[str, Any], *, handle=None) -> Any:
         if entry.is_builtin:
             if entry.reader_id == BUILTIN_NPZ_READER_ID:
                 return _builtin_npz_handler(request)
             if entry.reader_id == BUILTIN_MAT_READER_ID:
-                return _builtin_mat_handler(request)
-        ext = getattr(self._ctx, "extensions", None) if self._ctx is not None else None
-        if ext is None:
-            raise BandScopeError(ErrorCode.PLUGIN_PROVIDER_MISSING, f"无法解析读取器 {entry.reader_id}")
-        handle = ext.resolve(EXT_DATA_READERS, entry.reader_id)
-        return handle.invoke(dict(request))
+                return _builtin_mat_handler(request, storage=self._storage)
+        if handle is None:
+            handle = self.bind_reader(entry.reader_id)
+        result = handle.invoke(dict(request))
+        if not handle.is_valid():
+            raise BandScopeError(ErrorCode.STALE_INSTANCE, f"读取器 {entry.reader_id} 在读取期间已被替换。")
+        return result
 
     def probe_file(self, path: str | Path) -> List[ReaderProbeResult]:
         """探测能读取该文件的全部可用读取器（按优先级降序返回）。"""
@@ -405,7 +429,7 @@ class DataReaderCatalog:
                 probe = ReaderProbeResult(entry.reader_id, entry.display_name, raw, priority=entry.priority)
             else:
                 continue
-            if probe.can_read:
+            if probe.can_read and probe.reader_id == entry.reader_id:
                 matches.append(probe)
         matches.sort(key=lambda item: (-item.priority, item.reader_id))
         return matches
@@ -433,13 +457,15 @@ class DataReaderCatalog:
             if len(matches) > 1:
                 raise BandScopeError(
                     ErrorCode.CONFIRMATION_REQUIRED,
-                    f"多个读取器均匹配文件 {target.name}，请明确选择读取器。",
+                    f"多个读取器均匹配文件 {target.name}，请明确选择读取器："
+                    + "、".join(item.reader_id for item in matches),
                     details={"readers": [m.to_dict() for m in matches]},
                 )
             entry = self.get_reader(matches[0].reader_id)
             if matches[0].datasets:
                 return matches[0].reader_id, matches[0].datasets
-        assert entry is not None
+        if entry is None or not entry.available:
+            raise BandScopeError(ErrorCode.PLUGIN_PROVIDER_MISSING, "读取器已失效，请重新选择。")
         raw = self._invoke_reader(entry, {"action": "list_datasets", "path": str(target)})
         candidates: List[DatasetCandidate] = []
         for item in raw or ():
@@ -465,6 +491,8 @@ class DataReaderCatalog:
         reader_id: str,
         dataset_key: str = "default",
         reader_params: Optional[Mapping[str, Any]] = None,
+        expected_version: Optional[str] = None,
+        handle: Any = None,
     ) -> Tuple[SourceCore, SourceProvenanceSpec, str, List[Path]]:
         """调用指定读取器读取单个数据集并生成带校验签名的 ``SourceCore`` 与 ``SourceProvenanceSpec``。"""
         target = Path(str(path))
@@ -474,28 +502,45 @@ class DataReaderCatalog:
                 ErrorCode.PLUGIN_PROVIDER_MISSING,
                 f"数据读取器 {reader_id} 未安装或不可用。",
             )
+        if entry.is_builtin and dataset_key != "default":
+            raise BandScopeError(ErrorCode.INVALID_PARAMS, f"读取器 {reader_id} 不支持数据集 {dataset_key}。")
+        if expected_version and entry.version != expected_version:
+            raise BandScopeError(
+                ErrorCode.INPUT_UNAVAILABLE,
+                f"读取器 {reader_id} 版本为 {entry.version}，配方需要 {expected_version}。",
+            )
         digest = compute_file_digest(target) if target.is_file() else ""
+        params = copy.deepcopy(dict(reader_params or {}))
+        reader_params_identity(params)
         raw = self._invoke_reader(
             entry,
             {
                 "action": "read",
                 "path": str(target),
                 "dataset_key": str(dataset_key or "default"),
-                "params": copy.deepcopy(dict(reader_params or {})),
+                "params": copy.deepcopy(params),
             },
+            handle=handle,
         )
         temp_paths: List[Path] = []
+        if not entry.is_builtin:
+            # 读取器只能补充未明确指定的字段，不能偷偷返回其他数据集或冒用另一提供者。
+            for key, expected in (("reader_id", entry.reader_id), ("reader_version", entry.version),
+                                  ("dataset_key", dataset_key), ("file_digest", digest)):
+                claimed = raw.get(key) if isinstance(raw, Mapping) else getattr(raw, key, None)
+                if claimed and claimed != expected:
+                    raise BandScopeError(ErrorCode.OUTPUT_VALIDATION_FAILED, f"读取器返回的 {key} 与请求不一致。")
         if isinstance(raw, PreparedDatasetResult):
             core = source_core_from_prepared_dataset(raw, source_path=target)
             display_name = raw.display_name or f"{target.stem}:{dataset_key}"
             resolved_key = raw.dataset_key or str(dataset_key or "default")
-            used_params = dict(raw.reader_params or reader_params or {})
-        elif isinstance(raw, Mapping) and isinstance(raw.get("core"), SourceCore):
+            used_params = {**params, **copy.deepcopy(dict(raw.reader_params or {}))}
+        elif entry.is_builtin and isinstance(raw, Mapping) and isinstance(raw.get("core"), SourceCore):
             core = raw["core"]
             display_name = str(raw.get("display_name") or target.stem)
             resolved_key = str(raw.get("dataset_key") or dataset_key or "default")
             temp_paths = list(raw.get("temp_paths") or ())
-            used_params = dict(reader_params or {})
+            used_params = params
         elif isinstance(raw, Mapping) and raw.get("array") is not None:
             prepared = PreparedDatasetResult(
                 array=np.asarray(raw["array"]),
@@ -505,7 +550,7 @@ class DataReaderCatalog:
                 display_name=str(raw.get("display_name") or f"{target.stem}:{dataset_key}"),
                 reader_id=entry.reader_id,
                 reader_version=entry.version,
-                reader_params=dict(raw.get("reader_params") or reader_params or {}),
+                reader_params={**params, **copy.deepcopy(dict(raw.get("reader_params") or {}))},
                 file_digest=digest,
                 metadata=dict(raw.get("metadata") or {}),
             )
@@ -518,16 +563,22 @@ class DataReaderCatalog:
                 ErrorCode.OUTPUT_VALIDATION_FAILED,
                 f"读取器 {entry.reader_id} 返回了无法识别的结果对象。",
             )
-        provenance = SourceProvenanceSpec(
-            reader_id=entry.reader_id,
-            reader_version=entry.version,
-            dataset_key=resolved_key,
-            reader_params=used_params,
-            file_path=str(target),
-            file_digest=digest,
-            shape=tuple(int(v) for v in (core.raw_data.shape if core.has_scan_axis else core.raw_data.shape[:3])),
-            axis_signatures=build_axis_signatures(core),
-        )
+        try:
+            reader_params_identity(used_params)
+            provenance = SourceProvenanceSpec(
+                reader_id=entry.reader_id,
+                reader_version=entry.version,
+                dataset_key=resolved_key,
+                reader_params=used_params,
+                file_path=str(target),
+                file_digest=digest,
+                shape=tuple(int(v) for v in (core.raw_data.shape if core.has_scan_axis else core.raw_data.shape[:3])),
+                axis_signatures=build_axis_signatures(core),
+            )
+        except Exception:
+            for directory in temp_paths:
+                cleanup_mat_directory(directory, self._storage)
+            raise
         return core, provenance, display_name, temp_paths
 
 

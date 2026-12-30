@@ -330,6 +330,7 @@ def _render_styled_publication(service: Any, page: Any, fmt: str, path: str,
     """按请求的 style/overrides/output_options/presentation 渲染出版图（含 ai）。"""
     from bandscope.exporting.publication_export import render_and_save
     from bandscope.exporting.publication_models import DEFAULT_STYLE_ID, OutputOptions, resolve_style
+    from bandscope.exporting.publication_text import resolve_language
 
     capture = getattr(service, "capture_publication_snapshot", None)
     if not callable(capture):
@@ -349,6 +350,9 @@ def _render_styled_publication(service: Any, page: Any, fmt: str, path: str,
             options = OutputOptions(fmt=fmt)
     except Exception:
         options = OutputOptions(fmt=fmt)
+    options = options.with_updates(language=resolve_language(
+        getattr(options, "language", None), getattr(snapshot, "restored_publication", None)
+    ))
     style = resolve_style(
         snapshot.view_family,
         getattr(request, "style_id", None) or DEFAULT_STYLE_ID[snapshot.view_family],

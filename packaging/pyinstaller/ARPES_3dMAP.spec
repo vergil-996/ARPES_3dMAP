@@ -92,7 +92,9 @@ a = Analysis(
     # CPU 包不带 CUDA 运行时：bandscope/processing/{compute_backends,gpu_display}.py 只在函数内
     # guarded import cupy，构建机 venv 装了 cupy 就会被静态分析整包带入（实测 nvidia 约 1.2 GB，
     # 占产物 62%）。排除后两处探测按 except Exception 回退到 CPU 后端。
-    excludes=['cupy', 'cupyx', 'cupy_backends', 'nvidia'],
+    # Frozen hooks can query platform.machine() before the app entry point.
+    # Leave the optional _wmi extension out so CPython uses its OS fallback.
+    excludes=['cupy', 'cupyx', 'cupy_backends', 'nvidia', '_wmi'],
     noarchive=False,
     optimize=0,
 )

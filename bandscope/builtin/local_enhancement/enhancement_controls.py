@@ -4,6 +4,7 @@ from PyQt5.QtWidgets import QComboBox, QSizePolicy
 from siui.components.combobox_ import SiCapsuleComboBox
 
 from bandscope.ui import theme
+from bandscope.ui.i18n import display_text
 
 #: 下拉框「全部显示」条目的标识：不是任何区域 id（区域 id 为 uuid 十六进制）。
 SHOW_ALL_REGIONS_ID = "__show_all__"
@@ -54,9 +55,20 @@ class RegionComboBox(SiCapsuleComboBox):
         else:
             self.lineEdit().setText(self.itemText(index))
 
+    def retranslate_ui(self):
+        previous = self.blockSignals(True)
+        try:
+            for index, label in enumerate(("全局（背景）", "全部显示")):
+                if index < self.count():
+                    self.setItemText(index, display_text(label))
+                    if self.currentIndex() == index:
+                        self.lineEdit().setText(self.itemText(index))
+        finally:
+            self.blockSignals(previous)
+
     def sync(self, regions, selected_id, show_all=False):
         """重建条目并选中目标；regions 为匹配当前视图的 region dict 列表。"""
-        items = [("全局（背景）", ""), ("全部显示", SHOW_ALL_REGIONS_ID)] + [
+        items = [(display_text("全局（背景）"), ""), (display_text("全部显示"), SHOW_ALL_REGIONS_ID)] + [
             (str(r["name"]), r["region_id"])
             for r in regions]
         old = [(self.itemText(i), self.itemData(i)) for i in range(self.count())]

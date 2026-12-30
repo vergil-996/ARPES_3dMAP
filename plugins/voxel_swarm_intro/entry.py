@@ -43,6 +43,7 @@ from bandscope.contracts.services import (
     EXT_SETTINGS_PAGES,
 )
 from bandscope.contracts.ui import SettingsPageSpec
+from bandscope.ui.plugin_text import PluginText
 
 from .settings_page import SETTINGS_PAGE_ID, SwarmSettingsPage
 from .swarm import (
@@ -60,7 +61,7 @@ from .swarm import (
 )
 
 PLUGIN_ID = "voxel_swarm_intro"
-PLUGIN_VERSION = "2.0.0"
+PLUGIN_VERSION = "2.0.2"
 COMMAND_SET_PARAMS = "voxel_swarm_intro:set_params"
 COMMAND_CLEAR = "voxel_swarm_intro:clear_overlays"
 LAYER_Z_ORDER = 80
@@ -286,6 +287,7 @@ class VoxelSwarmRuntime:
         canvas: Any = None,
     ) -> None:
         self.ctx = ctx
+        self.text = PluginText(ctx)
         self.plugin_id = str(getattr(ctx, "plugin_id", PLUGIN_ID))
         self.shell = shell
         self.workspace = workspace
@@ -768,6 +770,7 @@ class VoxelSwarmRuntime:
         if self._closed:
             return
         self._closed = True
+        self.text.close()
         self._clear_volume_event_point_limit()
         self.clear_runs()
         timer = self._timer

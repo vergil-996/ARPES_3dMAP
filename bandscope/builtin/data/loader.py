@@ -71,13 +71,28 @@ def load_npz_core(path) -> SourceCore:
         raise DataError("input_unavailable", f"无法读取 NPZ 数据文件：{exc}") from exc
 
 
-def load_mat_core(path) -> Tuple[SourceCore, Path]:
+def cleanup_mat_directory(directory: Path, storage=None) -> None:
+    """Release ownership only once conversion and all consumers have finished."""
+    try:
+        shutil.rmtree(directory, ignore_errors=True)
+    finally:
+        if storage is not None:
+            try:
+                storage.release_temp(str(directory))
+            except Exception:
+                # On shutdown the kernel can revoke the service before data.close().
+                # The remaining leases are then closed by the kernel itself.
+                pass
+
+
+def load_mat_core(path, *, storage=None) -> Tuple[SourceCore, Path]:
     target = Path(str(path))
     if not target.is_file():
         raise DataError("input_unavailable", f"数据文件不存在：{target}")
     try:
-        work_directory = Path(tempfile.mkdtemp(prefix="bandscope-mat-"))
-    except OSError as exc:
+        work_directory = Path(storage.allocate_temp("mat") if storage is not None
+                              else tempfile.mkdtemp(prefix="bandscope-mat-"))
+    except Exception as exc:
         raise DataError("input_unavailable", f"无法创建 MAT 转换临时目录：{exc}") from exc
     converted = work_directory / (target.stem + ".npz")
     try:
@@ -94,5 +109,5 @@ def load_mat_core(path) -> Tuple[SourceCore, Path]:
             raise DataError("input_unavailable", "MAT 转换未生成 NPZ 文件。")
         return load_npz_core(converted), converted
     except Exception:
-        shutil.rmtree(work_directory, ignore_errors=True)
+        cleanup_mat_directory(work_directory, storage)
         raise

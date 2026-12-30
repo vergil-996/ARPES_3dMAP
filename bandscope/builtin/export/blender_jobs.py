@@ -53,6 +53,14 @@ from bandscope.exporting.blender_texts import (
 )
 
 
+class _IncompleteRollback(BlenderExportError):
+    """Failed restores must retain the only remaining copy of the old files."""
+
+    def __init__(self, operation, backup_root, errors):
+        super().__init__(f"{operation}失败且回滚未完整执行，已保留恢复目录 {backup_root}。"
+                         + "；".join(errors))
+
+
 def project_usage_text(metadata, assets_dir_name):
     project = metadata["project"]
     presets = project["presets"]
@@ -502,7 +510,7 @@ def commit_staged_project(stage_root, blend_path, metadata, overwrite=False, rec
             except OSError as exc:
                 rollback_errors.append(str(exc))
         if rollback_errors:
-            raise BlenderExportError("提交失败且回滚未完整执行：" + "; ".join(rollback_errors)) from None
+            raise _IncompleteRollback("提交", backup_root, rollback_errors) from None
         raise
     return BlenderExportResult(
         blend_path, assets_path, report, recipe_path if recipe_document is not None else None,
@@ -532,6 +540,7 @@ class BlenderProjectExportJob(BlenderExportJob):
             prefix=f".{self.output_path.stem}.bandscope-", suffix=".tmp", dir=self.output_path.parent,
         ))
         log_handle = None
+        retain_stage = False
         try:
             if self.log_path:
                 self.log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -604,10 +613,14 @@ class BlenderProjectExportJob(BlenderExportJob):
             )
             self.progress(100, "Blender 工程导出完成")
             return result
+        except _IncompleteRollback:
+            retain_stage = True
+            raise
         finally:
             if log_handle is not None:
                 log_handle.close()
-            shutil.rmtree(stage_root, ignore_errors=True)
+            if not retain_stage:
+                shutil.rmtree(stage_root, ignore_errors=True)
 
 
 @dataclass
@@ -675,7 +688,7 @@ def commit_staged_update(stage_root, project, updated_entries, recipe_document=N
             except OSError as exc:
                 rollback_errors.append(str(exc))
         if rollback_errors:
-            raise BlenderExportError("更新失败且回滚未完整执行：" + "; ".join(rollback_errors)) from None
+            raise _IncompleteRollback("更新", backup_root, rollback_errors) from None
         raise
 
 
@@ -715,6 +728,7 @@ class BlenderProjectUpdateJob(BlenderExportJob):
             suffix=".tmp", dir=self.project.blend_path.parent,
         ))
         log_handle = None
+        retain_stage = False
         try:
             if self.log_path:
                 self.log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -795,7 +809,11 @@ class BlenderProjectUpdateJob(BlenderExportJob):
             return BlenderProjectUpdateResult(
                 self.project.blend_path, self.project.assets_path, updated_project, report,
             )
+        except _IncompleteRollback:
+            retain_stage = True
+            raise
         finally:
             if log_handle is not None:
                 log_handle.close()
-            shutil.rmtree(stage_root, ignore_errors=True)
+            if not retain_stage:
+                shutil.rmtree(stage_root, ignore_errors=True)

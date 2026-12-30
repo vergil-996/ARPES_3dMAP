@@ -11,9 +11,9 @@ State machine:
 
 * `heavy=True` jobs are admitted only while fewer than `max_heavy` heavy jobs run.
 * A job with `estimate_bytes > 0` waits while admitting it would push the running
-  estimate sum above `max_memory_bytes`. Light jobs (`estimate_bytes == 0`) are
-  never blocked by the memory limit or by the heavy concurrency limit.  An
-  oversized estimate may run alone when nothing else holds memory.
+  estimate sum above `max_memory_bytes`. Light jobs with no estimate are
+  never blocked by the memory limit or by the heavy concurrency limit. An
+  oversized estimate excludes other heavy jobs, including unestimated ones.
 * `timeout` is measured from the moment a job actually starts running; `reap()`
   (called on the UI thread tick) transitions overdue running jobs to `timed_out`.
 * Cancellation and timeout mark the handle terminal immediately and cancel its
@@ -137,6 +137,7 @@ class JobHandle:
         self.error_message = ""
         self._result: Any = None
         self._delivered = False
+        self._discarded = False
         self._charged = False
 
     # -- queries ---------------------------------------------------------
@@ -162,6 +163,17 @@ class JobHandle:
 
     def clear_payload(self) -> None:
         """Drop worker closure and large result reference after delivery or discard."""
+        if self._owner is not None:
+            with self._owner._lock:
+                self._clear_payload_locked()
+        else:
+            self._clear_payload_locked()
+
+    def _clear_payload_locked(self) -> None:
+        # A session can close after its worker finishes but before the UI
+        # drains the queue. No other session should be needed to retire it.
+        if self.state in (SUCCEEDED, FAILED) and not self._delivered:
+            self._discarded = True
         self._result = None
         self._fn = None
 
@@ -175,6 +187,7 @@ class JobHandle:
         self.error_code = CANCELLED
         self.ended_at = time.monotonic()
         self._token.cancel()
+        self.clear_payload()
         return True
 
     def snapshot(self) -> dict:
@@ -276,6 +289,12 @@ class JobRunner:
                     break
                 if job.heavy and self._running_heavy >= self.max_heavy:
                     continue
+                # A zero estimate on an export is unknown, not a guarantee it
+                # needs no memory. Keep the oversized job exclusive on either
+                # admission order, even while its cancelled worker unwinds.
+                if ((job.heavy and self._running_bytes > self.max_memory_bytes)
+                        or (job.estimate_bytes > self.max_memory_bytes and self._running_heavy)):
+                    continue
                 if (job.estimate_bytes > 0 and self._running_bytes > 0
                         and self._running_bytes + job.estimate_bytes > self.max_memory_bytes):
                     continue
@@ -320,19 +339,27 @@ class JobRunner:
 
     def _run_job(self, job: JobHandle) -> None:
         token = job._token
+        # Pin the callable locally. A concurrent cancellation can now drop the
+        # history's reference without racing the worker's call through job._fn.
+        with self._lock:
+            fn = job._fn
         result = None
         failed = None
         cancelled = False
         try:
-            result = job._fn(
+            token.raise_if_cancelled()
+            result = fn(
                 token, lambda fraction, message="": self._report_progress(job, fraction, message)
             )
         except JobCancelled:
             cancelled = True
         except BaseException as exc:  # release the slot even on unexpected errors
             failed = exc
+        finally:
+            del fn
         now = self._clock()
         with self._lock:
+            job._fn = None
             if job.state == RUNNING:
                 if cancelled or token.cancelled:
                     job.state = CANCELLED
@@ -412,7 +439,7 @@ class JobRunner:
             )
             undelivered_bytes = sum(
                 job.estimate_bytes for job in self._jobs.values()
-                if job.state in (SUCCEEDED, FAILED) and not job._delivered
+                if job.state in (SUCCEEDED, FAILED) and not job._delivered and not job._discarded
             )
             return {
                 "pending": len(self._pending),
@@ -436,6 +463,7 @@ class JobRunner:
             job.error_code = CANCELLED
             job.ended_at = self._clock()
             job._token.cancel()
+            job.clear_payload()
             if was_queued:
                 try:
                     self._pending.remove(job.id)
@@ -483,6 +511,7 @@ class JobRunner:
                     job.error_code = TIMED_OUT
                     job.ended_at = now
                     job._token.cancel()
+                    job.clear_payload()
                     timed_out.append(job)
         return timed_out
 
@@ -496,7 +525,7 @@ class JobRunner:
                 break
             with self._lock:
                 job = self._jobs.get(job_id)
-                if job is None or job._delivered:
+                if job is None or job._delivered or job._discarded:
                     continue
                 if job.state not in (SUCCEEDED, FAILED):
                     continue
@@ -508,13 +537,16 @@ class JobRunner:
         with self._lock:
             self._closed = True
         self.cancel_all()
+        with self._lock:
+            for job in self._jobs.values():
+                job.clear_payload()
 
     def _trim_locked(self) -> None:
         while len(self._jobs) > self.max_history:
             victim = None
             for job_id, job in self._jobs.items():
                 if job.state in TERMINAL_STATES and (
-                        job._delivered or job.state in (CANCELLED, TIMED_OUT)):
+                        job._delivered or job._discarded or job.state in (CANCELLED, TIMED_OUT)):
                     victim = job_id
                     break
             if victim is None:

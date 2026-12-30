@@ -1,16 +1,13 @@
 # -*- coding: utf-8 -*-
 """右侧视图网格：把页面拖进来就多一个视图，标题条可拖动交换，× 只关视图。
 
-本模块只负责「怎么摆、怎么操作」：视图记录与页面记录仍归
-``ResultWorkspace`` 持有，渲染面由宿主通过 ``attach_stage`` 交进来。
-第一期只有一个活动视图是实时渲染面（stage），其余视图显示宿主给的静态快照；
-第二期可把 ``attach_stage`` 泛化为 ``attach_surface(view_id, widget)``。
-
-网格固定两行：1 个视图占满、2 个并排、3~4 个变成 2×2、5~6 个变成 3×2，
-按行优先填充，最多 ``MAX_VIEWS`` 个。
+视图记录与准入由工作区管理。网格按行优先摆放各视图的实时渲染面，
+兼容单活动画布与快照。前六格沿用原布局，更多视图按需增加行列。
 """
 from dataclasses import dataclass
+from math import isqrt
 from typing import Dict, List, Optional, Sequence, Tuple
+from weakref import ref
 
 from PyQt5 import sip
 from PyQt5.QtCore import (
@@ -20,6 +17,7 @@ from PyQt5.QtCore import (
     QPointF,
     QRect,
     QRectF,
+    QSignalBlocker,
     Qt,
     QTimer,
     pyqtSignal,
@@ -30,12 +28,14 @@ from PyQt5.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QScrollBar,
     QSizePolicy,
     QToolButton,
     QWidget,
 )
 
 import bandscope.ui.theme as theme
+from bandscope.contracts.services import MAX_VIEWS  # 仅兼容旧导入，不作数量限制
 from bandscope.ui.fluent_icon import FluentIconLabel
 from bandscope.ui.frame_overlay import ViewFrameOverlay
 from bandscope.ui.surface_style import (
@@ -66,14 +66,15 @@ __all__ = [
     "grid_shape",
 ]
 
-#: 视图数量上限：两行三列。
-MAX_VIEWS = 6
 #: 单元格标题条高度、单元格之间的间距与最小尺寸。
 #: 标题条高度取 30：关闭按钮沿用页眉删除按钮的 28×28，实际渲染高度是 30。
 HEADER_HEIGHT = 30
 CELL_GAP = 6
 CELL_MIN_WIDTH = 160
 CELL_MIN_HEIGHT = 120
+# 窗口很窄时保留标题操作区和可点击的画面区，超出可用高度时按行滚动。
+COMPACT_CELL_WIDTH = 108
+COMPACT_CELL_HEIGHT = HEADER_HEIGHT + 36
 #: 聚焦描边宽度、圆角与原生渲染面内缩统一由共享库 ``bandscope.ui.surface_style`` 提供，
 #: 本模块按原导出名再导出，供同目录与网格消费者使用。
 #: 一个视图都没有时的空态提示。
@@ -145,19 +146,12 @@ def cell_body_rect(cell: QRect) -> QRect:
 
 
 def grid_shape(count) -> Tuple[int, int]:
-    """视图数 -> ``(行数, 列数)``；超过上限视为非法。"""
+    """按行填充近方形网格，先加列再加行，返回 (行数, 列数)。"""
     number = int(count)
     if number <= 0:
         return 0, 0
-    if number == 1:
-        return 1, 1
-    if number == 2:
-        return 1, 2
-    if number <= 4:
-        return 2, 2
-    if number <= MAX_VIEWS:
-        return 2, 3
-    raise ValueError(f"视图数量超过上限 {MAX_VIEWS}：{number}")
+    columns = isqrt(number - 1) + 1
+    return (number - 1) // columns + 1, columns
 
 
 @dataclass
@@ -269,6 +263,8 @@ class ViewCellHeader(QWidget):
         layout.addWidget(self.icon)
 
         self.title = QLabel(self)
+        self.title.setProperty("i18nSkip", True)  # page name, including user overrides
+        self.title.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.title.setStyleSheet(
             f"color: {theme.TEXT_1}; background: transparent; font-size: 11px; font-weight: 600;"
         )
@@ -292,11 +288,15 @@ class ViewCellHeader(QWidget):
     # ---------------------------------------------------------------- 展示
     def set_entry(self, entry: ViewGridEntry):
         title = str(entry.title or "")
+        scope = str(entry.scope_label or "")
+        label = (title, scope, entry.icon_name)
+        if getattr(self, "_entry_label", None) == label:
+            return
+        self._entry_label = label
         self._icon_name = str(entry.icon_name or "")
         self.title.setText(title)
         self.title.setToolTip(title)
         self.icon.set_fluent_icon(page_icon_name(self._icon_name), 14, theme.TEXT_2)
-        scope = str(entry.scope_label or "")
         self.setToolTip(f"{title}\n数据范围：{scope}" if scope else title)
 
     def apply_theme(self):
@@ -304,7 +304,18 @@ class ViewCellHeader(QWidget):
         self.icon.set_fluent_icon(page_icon_name(self._icon_name), 14, theme.TEXT_2)
         self.led.apply_theme()
 
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        # 窄分隔栏下先让出装饰空间，关闭按钮仍留在本格内。
+        width = self.width()
+        self.handle.setVisible(width >= COMPACT_CELL_WIDTH)
+        self.icon.setVisible(width >= 88)
+        self.led.setVisible(width >= 68)
+        self.title.setVisible(width >= 56)
+
     def set_active(self, active: bool):
+        if self._active == bool(active) and self.property("active") is not None:
+            return
         self._active = bool(active)
         self.led.set_active(self._active)
         self.setProperty("active", self._active)
@@ -544,6 +555,11 @@ class ViewGrid(QWidget):
         self._pixmaps: Dict[str, Optional[QPixmap]] = {}
         self._cell_rects: Dict[str, QRect] = {}
         self._body_rects: Dict[str, QRect] = {}
+        self._row_scroll = QScrollBar(Qt.Vertical, self)
+        self._row_scroll.setAccessibleName("浏览视图行")
+        self._row_scroll.setFocusPolicy(Qt.NoFocus)
+        self._row_scroll.hide()
+        self._row_scroll.valueChanged.connect(self._scroll_rows)
         #: 空缺视图位（还没放视图的格子）：虚线占位框。
         self._placeholders: List[ViewPlaceholder] = []
         self._placeholder_rects: List[QRect] = []
@@ -558,8 +574,8 @@ class ViewGrid(QWidget):
         self._parked: List[QWidget] = []
         #: 原生渲染面的描边浮窗：按渲染面对象索引（浮窗挂在渲染面上跟着它走）。
         self._frames: Dict[int, ViewFrameOverlay] = {}
-        #: 放大模式：只摆当前活动视图这一格，其余视图原样保留（不删记录、不换父控件）。
-        self._zoomed = False
+        #: 放大只改可见范围。显式指定其他视图时保留当前焦点。
+        self._zoom_target: Optional[str] = None
         # 切换活动视图时，新页面渲染完成前先把实时画布收起来：它还画着上一个页面。
         self._pending = False
         self._pending_timer = QTimer(self)
@@ -662,7 +678,8 @@ class ViewGrid(QWidget):
             return
         painter = QPainter(self)
         painter.setPen(QColor(theme.TEXT_3))
-        painter.drawText(self.rect(), Qt.AlignCenter, EMPTY_HINT)
+        from bandscope.ui.i18n import display_text
+        painter.drawText(self.rect(), Qt.AlignCenter, display_text(EMPTY_HINT))
         painter.end()
 
     # ---------------------------------------------------------------- 渲染面
@@ -676,12 +693,30 @@ class ViewGrid(QWidget):
         connect = getattr(signal, "connect", None)
         if callable(connect):
             try:
-                connect(self._on_surface_page_changed)
+                connect(self._on_surface_page_changed, Qt.UniqueConnection)
             except (TypeError, RuntimeError):
                 pass
 
     def _on_surface_page_changed(self, *_args):
         self._relayout()
+
+    def _forget_surface(self, view_id):
+        """只解除网格侧引用。实际渲染面由画布服务释放。"""
+        widget = self._surfaces.pop(view_id, None)
+        if widget is None or widget is self._stage or widget in self._surfaces.values():
+            return
+        frame = self._frames.pop(id(widget), None)
+        if _is_alive(frame):
+            frame.hide()
+            frame.deleteLater()
+        if _is_alive(widget):
+            widget.hide()
+            signal = getattr(widget, "currentChanged", None)
+            if signal is not None:
+                try:
+                    signal.disconnect(self._on_surface_page_changed)
+                except (AttributeError, TypeError, RuntimeError):
+                    pass
 
     def attach_stage(self, widget: Optional[QWidget]):
         """把唯一的实时渲染面收成自己的子控件；之后只在视图之间移动几何。"""
@@ -705,8 +740,13 @@ class ViewGrid(QWidget):
         在 Windows 上会报 ``wglMakeCurrent`` / 像素格式错误。
         """
         view_id = str(view_id)
-        if widget is None or not _is_alive(widget):
-            self._surfaces.pop(view_id, None)
+        previous = self._surfaces.get(view_id)
+        if previous is widget and (widget is None or (_is_alive(widget) and widget.parentWidget() is self)):
+            # 工作区同步会逐个重交已有渲染面；无需为每个不变的格子再布局整个网格。
+            return
+        if previous is not None:
+            self._forget_surface(view_id)
+        if not _is_alive(widget):
             self._relayout()
             return
         if widget.parentWidget() is not self:
@@ -726,7 +766,7 @@ class ViewGrid(QWidget):
     def park_surface(self, view_id):
         """视图关了：把它的渲染面留在网格里停靠（隐藏、不销毁、不换父控件）。"""
         widget = self._surfaces.pop(str(view_id), None)
-        if widget is None:
+        if not _is_alive(widget):
             return
         widget.hide()
         widget.setGeometry(QRect(0, 0, 1, 1))
@@ -735,7 +775,11 @@ class ViewGrid(QWidget):
 
     def take_parked_surface(self) -> Optional[QWidget]:
         """取一个停靠着的渲染面给新视图复用。"""
-        return self._parked.pop() if self._parked else None
+        while self._parked:
+            widget = self._parked.pop()
+            if _is_alive(widget):
+                return widget
+        return None
 
     def has_surfaces(self) -> bool:
         """是否所有视图都有自己的实时渲染面（第二期）。"""
@@ -751,8 +795,10 @@ class ViewGrid(QWidget):
         self._active_id = str(active_view_id) if active_view_id else None
         if self._active_id not in self._entries:
             self._active_id = None
+        if self.is_zoomed() and previous_active != self._active_id:
+            self._zoom_target = self._active_id
         self._rebuild_cells()
-        self._relayout()
+        self._relayout(reveal=previous_active != self._active_id or self._active_id in self._cell_rects)
         self._pending_on_change(previous_active)
 
     def set_snapshot(self, view_id, pixmap):
@@ -767,11 +813,13 @@ class ViewGrid(QWidget):
         self._active_id = str(view_id) if view_id else None
         if self._active_id not in self._entries:
             self._active_id = None
+        if self.is_zoomed():
+            self._zoom_target = self._active_id
         for candidate, header in self._headers.items():
             header.set_active(candidate == self._active_id)
         for candidate, body in self._bodies.items():
             body.set_focused(candidate == self._active_id)
-        self._relayout()
+        self._relayout(reveal=True)
         self._pending_on_change(previous_active)
 
     def view_ids(self) -> List[str]:
@@ -783,26 +831,25 @@ class ViewGrid(QWidget):
         return len(self._order) >= 2 and self._active_id is not None
 
     def is_zoomed(self) -> bool:
-        return self._zoomed
+        return self._zoom_target is not None
 
-    def set_zoomed(self, zoomed: bool) -> bool:
+    def set_zoomed(self, zoomed: bool, *, view_id=None) -> bool:
         """放大模式开关：只改显示，视图记录、顺序与渲染面的父子关系都不动。
 
-        放大的是「当前活动视图」：活动视图换了（点左侧标签、开结果页）放大画面跟着换。
+        未指定目标时放大当前活动视图；切换活动视图后放大画面跟着换。
         视图不足两个时不能放大；返回是否真的处于放大状态。
         """
-        zoomed = bool(zoomed) and self.can_zoom()
-        if zoomed == self._zoomed:
-            return self._zoomed
-        self._zoomed = zoomed
-        self._relayout()
-        return self._zoomed
+        target = self._active_id if view_id is None else str(view_id)
+        if not zoomed or len(self._order) < 2 or target not in self._entries:
+            target = None
+        if target != self._zoom_target:
+            self._zoom_target = target
+            self._relayout(reveal=True)
+        return self.is_zoomed()
 
     def visible_view_ids(self) -> List[str]:
-        """当前摆出来的视图；放大时只有活动视图。"""
-        if self._zoomed:
-            return [self._active_id] if self._active_id in self._entries else []
-        return list(self._order)
+        """当前有画面区的视图。放大、滚动不会改变工作区中的完整顺序。"""
+        return list(self._cell_rects)
 
     @property
     def active_view_id(self) -> Optional[str]:
@@ -867,11 +914,10 @@ class ViewGrid(QWidget):
             else:
                 header.set_entry(entry)
             header.set_active(view_id == self._active_id)
-            header.show()
             self._bodies[view_id].set_focused(view_id == self._active_id)
-            self._bodies[view_id].show()
 
     def _dispose_cell(self, view_id):
+        self._forget_surface(view_id)
         for store in (self._headers, self._bodies, self._snapshots):
             widget = store.pop(view_id, None)
             if widget is not None:
@@ -961,9 +1007,14 @@ class ViewGrid(QWidget):
                 ring_width=FOCUS_RING_WIDTH,
                 radius=FOCUS_RING_RADIUS,
             )
-            frame.destroyed.connect(
-                lambda *_args, key=key: self._frames.pop(key, None)
-            )
+            # 同一渲染面可能在旧描边的延迟删除事件到达前已经重新挂载。
+            previous = ref(frame)
+
+            def release_frame(*_args):
+                if self._frames.get(key) is previous():
+                    self._frames.pop(key, None)
+
+            frame.destroyed.connect(release_frame)
             self._frames[key] = frame
         return frame
 
@@ -1029,17 +1080,53 @@ class ViewGrid(QWidget):
                 except RuntimeError:
                     self._surfaces.pop(view_id, None)
 
-    def _relayout(self):
-        if self._zoomed and not self.can_zoom():
-            # 视图关到只剩一个（或没有活动视图）：没有可恢复的多视图布局。
-            self._zoomed = False
-        visible = self.visible_view_ids()
-        rows, cols = grid_shape(len(visible))
+    def _scroll_rows(self, _row):
+        self._relayout()
+        self.geometry_changed.emit()
+
+    def _layout_window(self, area, ids, *, reveal):
+        """有限屏幕放不下操作区时整行滚动，不裁断标题、改动焦点或换原生控件的父级。"""
+        rows, cols = grid_shape(len(ids))
+        scroll = self._row_scroll
+        if rows <= 2:
+            scroll.hide()
+            return rows, cols, ids
+        # 窄窗口减少列数，矮窗口优先利用空余的宽度，仍放不下才显示滚动条。
+        capacity = max(1, (area.height() + CELL_GAP) // (COMPACT_CELL_HEIGHT + CELL_GAP))
+        max_cols = max(1, (area.width() + CELL_GAP) // (COMPACT_CELL_WIDTH + CELL_GAP))
+        needed = (len(ids) - 1) // capacity + 1
+        cols = min(max_cols, max(cols, needed))
+        rows = (len(ids) - 1) // cols + 1
+        if rows <= capacity:
+            scroll.hide()
+            return rows, cols, ids
+
+        extent = scroll.sizeHint().width()
+        scroll.setGeometry(area.right() - extent + 1, area.top(), extent, area.height())
+        area.setRight(scroll.x() - CELL_GAP - 1)
+        cols = min(cols, max(1, (area.width() + CELL_GAP) // (COMPACT_CELL_WIDTH + CELL_GAP)))
+        rows = (len(ids) - 1) // cols + 1
+        blocker = QSignalBlocker(scroll)
+        scroll.setRange(0, rows - capacity)
+        scroll.setPageStep(capacity)
+        if reveal and self._active_id in ids:
+            row = ids.index(self._active_id) // cols
+            scroll.setValue(max(row - capacity + 1, min(row, scroll.value())))
+        del blocker
+        scroll.show()
+        first = scroll.value() * cols
+        return capacity, cols, ids[first:first + capacity * cols]
+
+    def _relayout(self, *, reveal=False):
+        if len(self._order) < 2 or self._zoom_target not in self._entries:
+            self._zoom_target = None
+        ids = [self._zoom_target] if self.is_zoomed() else self._order
         self._cell_rects = {}
         self._body_rects = {}
-        if rows == 0 or cols == 0:
+        if not ids:
             self._pending = False
             self._pending_timer.stop()
+            self._row_scroll.hide()
             self._clear_placeholders()
             if self._stage is not None:
                 self._stage.hide()
@@ -1050,6 +1137,7 @@ class ViewGrid(QWidget):
         area = self.contentsRect().adjusted(CELL_GAP, CELL_GAP, -CELL_GAP, -CELL_GAP)
         if area.width() <= 0 or area.height() <= 0:
             area = QRect(0, 0, max(1, self.width()), max(1, self.height()))
+        rows, cols, visible = self._layout_window(area, ids, reveal=reveal)
         cell_width = max(1, (area.width() - CELL_GAP * (cols - 1)) // cols)
         cell_height = max(1, (area.height() - CELL_GAP * (rows - 1)) // rows)
 
@@ -1087,7 +1175,6 @@ class ViewGrid(QWidget):
                         surface.setGeometry(self._surface_rect(body, surface_inset(surface)))
                     except RuntimeError:
                         self._surfaces.pop(view_id, None)
-            self._apply_snapshot_label(view_id)
 
         # 空缺位：网格里还有没放视图的格子，给它们摆虚线占位框。
         # 占位框只占画面区（整格去掉标题条）：虚线外轮廓与视图的聚焦描边等大。
@@ -1104,6 +1191,8 @@ class ViewGrid(QWidget):
 
         if self.has_surfaces():
             # 第二期：每个视图自己就是实时画面，没有需要收起 / 遮住的东西。
+            if self._stage is not None:
+                self._stage.hide()
             for view_id in visible:
                 self._apply_snapshot_label(view_id, show=False)
         elif self._pending:
@@ -1112,10 +1201,10 @@ class ViewGrid(QWidget):
                 self._stage.hide()
             for view_id in visible:
                 self._apply_snapshot_label(view_id, show=True)
-        elif not self.has_surfaces():
+        else:
             if self._stage is not None:
                 active_body = self._body_rects.get(self._active_id)
-                if active_body is None or active_body.isEmpty():
+                if active_body is None or active_body.isEmpty() or self._active_id in self._surfaces:
                     self._stage.hide()
                 else:
                     self._stage.show()
@@ -1145,7 +1234,7 @@ class ViewGrid(QWidget):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        self._relayout()
+        self._relayout(reveal=self._active_id in self._cell_rects)
         # 画面区几何变了：正在按旧几何播放的双视图迁移必须成对收尾（宿主监听）。
         self.geometry_changed.emit()
 

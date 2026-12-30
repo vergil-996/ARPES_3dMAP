@@ -15,6 +15,7 @@ from bandscope.core.axis_interval import AxisInterval, nearest_index
 from bandscope.core.data_scope import DataScopeDescriptor, ScopedSpatialArray
 from bandscope.core.interval_binding import INTERVAL_KIND_AXIS, INTERVAL_KIND_TIME, IntervalBinding
 from bandscope.core.slice_locator_scene import SliceLocatorScene
+from bandscope.rendering.rotation_grid import RotationGrid
 
 from .common import (
     AXIS_KEYS,
@@ -470,6 +471,7 @@ def compute_axis_slice_model(
     workspace: Any = None,
     snapshot_resolver: Any = None,
     denoise_pipeline: Any = None,
+    for_display: bool = True,
 ):
     """计算轴积分结果快照与摘要；供提供者、导出与测试共用。"""
     params = page_params(page)
@@ -512,6 +514,7 @@ def compute_axis_slice_model(
     ]
 
     original_full_shape = tuple(int(size) for size in volume.shape[:3]) if volume.ndim == 3 else (1, 1, 1)
+    volume_valid = None
     source_bounds = (
         0, int(volume.shape[0]) - 1,
         0, int(volume.shape[1]) - 1,
@@ -544,6 +547,7 @@ def compute_axis_slice_model(
         replayed = replay_crop_regions(ctx_3d, regions_3d, rotation_angle=rotation_3d)
         if replayed.get("crop_empty"):
             raise ValueError("裁剪范围内没有有效数据。")
+        volume_valid = replayed.get("spatial_valid_mask")
         if str(replayed.get("view")) == "3d":
             volume = np.asarray(replayed["data"])
             bounds = replayed.get("data_bounds") or source_bounds
@@ -553,6 +557,8 @@ def compute_axis_slice_model(
             collapsed_axis = int(info2d.get("axis", 2))
             data2d = np.asarray(replayed["data"])
             volume = np.expand_dims(data2d, axis=collapsed_axis)
+            if volume_valid is not None:
+                volume_valid = np.expand_dims(volume_valid, axis=collapsed_axis)
             plot_axes = dict(replayed.get("plot_axes") or {})
             rect = dict(replayed.get("plot_logical_bounds") or {})
             bounds_list = []
@@ -794,6 +800,26 @@ def compute_axis_slice_model(
         base=base_metadata,
         transpose_fields=True,
     )
+    if for_display and rotation_deg and axis_index == 2 and not metadata.get("page_denoise_applied_id"):
+        # E integration commutes with XY geometry. Sum the original samples,
+        # keeping the fixed-grid result above for analysis and tabular export.
+        start = source_bounds[4] + low
+        native = info["volume"][:, :, start:start + up - low + 1]
+        origin = (source_bounds[0], source_bounds[2])
+        if volume_valid is not None:
+            window = RotationGrid(native, rotation_deg, origin, volume.shape[:2])
+            keep = window.project_labels(volume_valid[:, :, low:up + 1])
+            image = np.sum(native, axis=2, dtype=np.float32, where=keep)
+            image[~np.any(keep, axis=2)] = np.nan
+        else:
+            image = np.sum(native, axis=2, dtype=np.float32)
+        grid = RotationGrid(image, rotation_deg, (role_ranges["X"][0], role_ranges["Y"][0]),
+                            result.shape)
+        valid = context_2d.get("spatial_valid_mask")
+        if regions_2d or regions_3d:
+            finite = np.isfinite(result)
+            valid = finite if valid is None else valid & finite
+        metadata["rotation_grid"] = grid.masked(valid)
     snapshot = build_map_snapshot(
         result,
         x_axis,
@@ -944,6 +970,7 @@ class _AxisIntegralBase:
         snapshot, _ = compute_axis_slice_model(
             page, data, crop_page=self.crop_page, cancel=cancel,
             workspace=self._workspace_service(), snapshot_resolver=self._snapshot_resolver,
+            for_display=False,
         )
         return snapshot
 
@@ -1015,6 +1042,7 @@ class _AxisIntegralBase:
             workspace=self._workspace_service(),
             snapshot_resolver=self._snapshot_resolver,
             denoise_pipeline=self._denoise_service(),
+            for_display=False,
         )
         buffer = io.BytesIO()
         np.savez(

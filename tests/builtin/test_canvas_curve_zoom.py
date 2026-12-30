@@ -26,6 +26,7 @@ from bandscope.builtin.canvas.surfaces import BuiltinSurface2D
 from bandscope.builtin.canvas.topics import CANVAS_CURVE_ZOOM_CHANGED_TOPIC
 from bandscope.builtin.spectral_analysis.providers import CurvesViewController
 from bandscope.contracts.canvas import EventAction, Line2D
+from bandscope.contracts.errors import StalePluginInstanceError
 from bandscope.contracts.services import CORE_CANVAS, EXT_UI_SLOTS
 from bandscope.contracts.ui import (
     AnchorSpec,
@@ -461,6 +462,24 @@ class CanvasServiceCurveZoomTests(unittest.TestCase):
         self.assertFalse(reset.isEnabled())
         self.assertFalse(tool.panel.isVisible())
 
+    def test_retired_service_proxy_is_not_used_after_hot_switch(self):
+        class Stale:
+            def __getattr__(self, name):
+                raise StalePluginInstanceError("retired")
+
+        parent = QWidget()
+        self.addCleanup(parent.deleteLater)
+        self.canvas.set_view_focused("v1", True)
+        tool = create_curve_zoom_tool(parent, self.instance.context)
+        reset = create_curve_zoom_reset_button(parent, self.instance.context)
+        self.assertTrue(tool.isEnabled() and reset.isEnabled())
+        tool._service = reset._service = Stale()
+        tool._on_focus_changed()
+        reset._sync_enabled()
+        tool._on_panel_committed()
+        reset._on_clicked()
+        self.assertFalse(tool.isEnabled() or reset.isEnabled())
+
     def test_panel_paints_without_crashing(self):
         """面板真实上屏绘制：曾因 QRect.adjusted 收到 float 而 qFatal 中止进程。"""
         parent = QWidget()
@@ -582,10 +601,12 @@ class CanvasServiceCurveZoomTests(unittest.TestCase):
         self.assertEqual(reset.anchor.position, "after")
         for item in (zoom, reset):
             self.assertIsNone(getattr(item.widget_factory, "__self__", None))
-            for kind in ("1d", "custom"):
-                context = WorkspaceContext(view_kind=kind, has_source=True)
+            for kind, view_id in (("1d", "v1"), ("custom", "v2")):
+                self.canvas.set_view_focused(view_id, True)
+                context = WorkspaceContext(view_kind=kind, view_id=view_id, has_source=True)
                 self.assertTrue(item.when.matches(context), (item.item_id, kind))
                 self.assertTrue(item.enabled_when.matches(context), (item.item_id, kind))
+                self.assertFalse(item.enabled_when.matches(WorkspaceContext(view_kind=kind)))
             for kind in ("2d", "3d", "empty", ""):
                 context = WorkspaceContext(view_kind=kind)
                 self.assertFalse(item.when.matches(context), (item.item_id, kind))

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import copy
 import os
+from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from bandscope.contracts.errors import BandScopeError, ErrorCode
@@ -24,6 +25,7 @@ from bandscope.core.view_recipe import (
     digest as recipe_digest,
     file_digest,
     plain,
+    recipe_view_slots,
     sidecar_path,
 )
 from bandscope.contracts.services import (
@@ -35,7 +37,6 @@ from bandscope.contracts.services import (
     EVENT_KERNEL_PLUGIN_DEACTIVATED,
     EVENT_KERNEL_PLUGIN_RELOADED,
     EXT_PAGE_TYPES,
-    MAX_VIEWS,
     WorkspaceReceipt,
 )
 
@@ -85,6 +86,7 @@ class PersistenceService:
         self._last_recipe_path: Optional[str] = None
         self._digest_cache: Dict[Tuple[str, int, int], str] = {}
         self._restored_publication: Dict[str, Dict[str, Any]] = {}
+        self._last_publication_ids: Tuple[str, ...] = ()
         self._restored_results: Dict[str, Dict[str, Any]] = {}
         self._restored_view_state: Dict[str, Dict[str, Any]] = {}
 
@@ -530,8 +532,13 @@ class PersistenceService:
         )
 
     @staticmethod
-    def _remap_curve_crop_sources(payload: Mapping[str, Any], page_ids: Mapping[str, str]) -> None:
-        """裁剪步骤引用当时提供去噪的祖先页，必须和去噪快照使用相同的页面 ID。"""
+    def _remap_page_references(payload: Mapping[str, Any], page_ids: Mapping[str, str]) -> None:
+        """仅改写已知来源字段，插件自定义参数及缺失页的原始载荷保持原样。"""
+        analysis = payload.get("external_analysis")
+        if isinstance(analysis, dict):
+            ref = str(analysis.get("source_page_id") or "")
+            if ref in page_ids:
+                analysis["source_page_id"] = page_ids[ref]
         steps = payload.get("curve_x_crops")
         if not isinstance(steps, (list, tuple)):
             return
@@ -576,7 +583,7 @@ class PersistenceService:
             }
         else:
             if page_ids:
-                self._remap_curve_crop_sources(payload, page_ids)
+                self._remap_page_references(payload, page_ids)
             deserialized: Any = payload
             deserializer = getattr(provider, "deserialize_page", None)
             if callable(deserializer):
@@ -1022,14 +1029,32 @@ class PersistenceService:
         *,
         publication: Optional[Mapping[str, Any]] = None,
         strict_target: bool = False,
+        source_scope: Optional[Tuple[str, int, Tuple[str, ...]]] = None,
     ) -> Tuple[Dict[str, Any], Tuple[str, ...]]:
-        """构建自洽的单图复现 Schema 8 文档（目标页祖先链 + 身份来源 + 视图状态）。"""
+        """默认仅保留目标祖先链。手动保存整组时只接受文件选择前确认的同一来源。"""
         pages, target = self._select_scope_pages(workspace, target_page_id, strict_target=strict_target)
-        chain_ids = self._scope_chain(pages, target)
-        chain_set = set(chain_ids)
-        chain_pages = [
-            page for page in pages if str(getattr(page, "page_id", "") or "") in chain_set
-        ]
+        if source_scope is None:
+            chain_set = set(self._scope_chain(pages, target))
+            chain_pages = [
+                page for page in pages if str(getattr(page, "page_id", "") or "") in chain_set
+            ]
+        else:
+            source_id, generation, page_ids = source_scope
+            source = next((s for s in workspace.list_sources() if s.source_id == source_id), None)
+            chain_pages = [p for p in pages if p.source_id == source_id]
+            if (not source_id or source is None or workspace.active_source_id() != source_id
+                    or source.data_generation != generation or not chain_pages
+                    or tuple(p.page_id for p in chain_pages) != page_ids):
+                raise RecipeLoadError(
+                    ErrorCode.INPUT_UNAVAILABLE.value, "数据源或页面列表已变化，请核对后重新保存。"
+                )
+            chain_set = set(page_ids)
+            if any(p.parent_page_id and p.parent_page_id not in chain_set for p in chain_pages):
+                raise RecipeLoadError(
+                    ErrorCode.INPUT_UNAVAILABLE.value, "页面依赖的父页不在当前数据源内，无法只保存本数据源。"
+                )
+            if target is None or target.source_id != source_id:
+                target = chain_pages[0]
         runtime_to_doc: Dict[str, str] = {}
         used_doc_ids: set = set()
         page_records: List[Tuple[Any, Any, str]] = []
@@ -1078,7 +1103,7 @@ class PersistenceService:
             )
             page_dict = envelope_to_dict(env)
             if not self._is_placeholder(provider):
-                self._remap_curve_crop_sources(page_dict["payload"], runtime_to_doc)
+                self._remap_page_references(page_dict["payload"], runtime_to_doc)
             pages_payload.append(page_dict)
             if self._is_placeholder(provider):
                 placeholder_ids.append(env.page_id)
@@ -1105,10 +1130,17 @@ class PersistenceService:
         # 视图绑定（跳过空视图槽与未进入复现链的页面）
         views_payload: List[Dict[str, Any]] = []
         view_by_page: Dict[str, str] = {}
+        empty_slots: List[int] = []
+        focused_empty = None
         for view in workspace.list_views() or ():
+            # 只记录目标链和真实空槽。范围外的页面不应在下次追加时变成虚构空槽。
+            slot = len(views_payload) + len(empty_slots)
             state = getattr(view, "view_state", None)
             state_value = getattr(state, "value", state)
             if str(state_value) == "empty":
+                empty_slots.append(slot)
+                if getattr(view, "is_focused", False):
+                    focused_empty = slot
                 continue
             page_id = getattr(view, "page_id", None)
             if page_id is None:
@@ -1119,7 +1151,7 @@ class PersistenceService:
             view_by_page[str(page_id)] = str(view.view_id)
             views_payload.append({
                 "view_id": str(view.view_id),
-                "slot_index": int(getattr(view, "slot_index", 0) or 0),
+                "slot_index": slot,
                 "view_state": "bound",
                 "page_id": doc_page_id,
                 "source_id": view.source_id,
@@ -1189,6 +1221,10 @@ class PersistenceService:
         ))
         environment = self._capture_environment(target, runtime_to_doc)
         extra: Dict[str, Any] = {}
+        if empty_slots:
+            extra["empty_view_slots"] = empty_slots
+            if focused_empty is not None:
+                extra["focused_empty_slot"] = focused_empty
         if target_doc_id:
             extra["target_page_id"] = target_doc_id
         home_doc_id = ""
@@ -1305,6 +1341,16 @@ class PersistenceService:
         page_id: Optional[str] = None,
         publication: Optional[Mapping[str, Any]] = None,
     ) -> PersistenceReceipt:
+        return self._save_document(target_path, page_id=page_id, publication=publication)
+
+    def _save_document(
+        self,
+        target_path: Optional[str],
+        *,
+        page_id: Optional[str] = None,
+        publication: Optional[Mapping[str, Any]] = None,
+        source_scope: Optional[Tuple[str, int, Tuple[str, ...]]] = None,
+    ) -> PersistenceReceipt:
         if self._disposed:
             return self._fail(ErrorCode.STALE_INSTANCE, "持久化服务已停用（stale_instance）。")
         workspace = self._workspace()
@@ -1324,6 +1370,7 @@ class PersistenceService:
                 page_id,
                 publication=publication,
                 strict_target=page_id is not None,
+                source_scope=source_scope,
             )
         except RecipeLoadError as exc:
             return self._fail(exc.code, exc.message)
@@ -1337,11 +1384,13 @@ class PersistenceService:
             return self._fail(exc.code, exc.message, path=str(path))
         except Exception as exc:
             return self._fail(ErrorCode.OUTPUT_VALIDATION_FAILED, f"写配方文件失败：{exc}", path=str(path))
-        self._last_recipe_path = written
-        try:
-            self._ctx.settings_store().set("last_recipe_path", written)
-        except Exception:
-            pass
+        # An implicit subsequent single-page save must not replace a manual set.
+        if source_scope is None:
+            self._last_recipe_path = written
+            try:
+                self._ctx.settings_store().set("last_recipe_path", written)
+            except Exception:
+                pass
         return PersistenceReceipt(
             ok=True,
             code=ErrorCode.OK.value,
@@ -1389,15 +1438,23 @@ class PersistenceService:
         """`build_view_recipe` 的别名（与导出插件探测的方法名保持一致）。"""
         return self.build_view_recipe(page_id, publication=publication)
 
+    def _remember_publications(self, records: Dict[str, Dict[str, Any]]) -> None:
+        # A second recipe can open alongside the first, with new runtime IDs.
+        self._restored_publication.update(records)
+        self._last_publication_ids = tuple(records)
+
+    def on_page_deleted(self, payload: Any) -> None:
+        if isinstance(payload, Mapping):
+            self._restored_publication.pop(str(payload.get("page_id") or ""), None)
+
     def restored_publication(self, page_id: Optional[str] = None) -> Dict[str, Any]:
-        """最近一次成功载入的出版草稿（按新运行时 page_id 查询；缺省取目标页）。"""
+        """按新运行时 page_id 查询出版草稿。省略 ID 时仍只返回最近一次载入的记录。"""
         if page_id is not None:
             value = self._restored_publication.get(str(page_id))
             return copy.deepcopy(dict(value)) if isinstance(value, Mapping) else {}
-        if len(self._restored_publication) == 1:
-            value = next(iter(self._restored_publication.values()))
-            return copy.deepcopy(dict(value)) if isinstance(value, Mapping) else {}
-        return copy.deepcopy(dict(self._restored_publication))
+        recent = {key: self._restored_publication[key] for key in self._last_publication_ids
+                  if key in self._restored_publication}
+        return copy.deepcopy(next(iter(recent.values())) if len(recent) == 1 else recent)
 
     def restored_results(self, page_id: Optional[str] = None) -> Dict[str, Any]:
         """最近一次成功载入的旧版结果快照（按新运行时 page_id 查询）。"""
@@ -1527,6 +1584,50 @@ class PersistenceService:
                     ) from exc
         return ordered
 
+    @staticmethod
+    def _matches_reader_source(data: Any, source_id: str, expected: Mapping[str, Any]) -> bool:
+        """文件相同仍须核对读取条件。旧配方缺版本时走重开，不借已打开的源。"""
+        try:
+            actual = data.source_provenance(source_id)
+        except Exception:
+            return False
+        if not isinstance(actual, Mapping):
+            return False
+        for key in ("reader_id", "reader_version", "dataset_key"):
+            if not expected.get(key) or actual.get(key) != expected[key]:
+                return False
+        if recipe_digest(actual.get("reader_params", {})) != recipe_digest(expected.get("reader_params", {})):
+            return False
+        return all(
+            not expected.get(key) or plain(actual.get(key)) == plain(expected[key])
+            for key in ("file_digest", "shape", "axis_signatures")
+        )
+
+    def _derived_candidate(self, file_name, expected_sha, expected_prov):
+        """Only consider a direct child of the current derived root. Never scan a drive."""
+        if not expected_sha or not file_name.lower().endswith(".npz"):
+            return None
+        if any(char in file_name for char in ("/", "\\", ":", "\0")):
+            return None
+        if expected_prov and expected_prov.get("reader_id") != "builtin.data:npz":
+            return None
+        storage = self._get_service("kernel.storage_paths")
+        if storage is None:
+            return None
+        try:
+            root = Path(storage.path("derived"))
+            candidate = root / file_name
+            if not candidate.is_file() or candidate.is_symlink():
+                return None
+            if candidate.resolve(strict=True).parent != root.resolve(strict=True):
+                return None
+            # Recompute even when size and mtime happen to match an old cache entry.
+            if file_digest(candidate) == expected_sha:
+                return str(candidate)
+        except (OSError, ValueError, RecipeError, RuntimeError):
+            pass  # An unavailable managed directory must not block manual relocation.
+        return None
+
     def _resolve_recipe_sources(
         self,
         workspace: Any,
@@ -1578,22 +1679,10 @@ class PersistenceService:
                     source_shape = [int(value) for value in (getattr(source, "shape", ()) or ())]
                     if shape and source_shape and source_shape != shape:
                         continue
-                    # 校验 reader_id / dataset_key / axis_signatures，禁止同文件同形状跨数据集串用
-                    if expected_prov is not None and data_service is not None and hasattr(data_service, "source_provenance"):
-                        try:
-                            cur_prov = data_service.source_provenance(str(source.source_id))
-                        except Exception:
-                            cur_prov = None
-                        if isinstance(cur_prov, Mapping):
-                            exp_rid = str(expected_prov.get("reader_id") or "")
-                            exp_dk = str(expected_prov.get("dataset_key") or "")
-                            if exp_rid and str(cur_prov.get("reader_id") or "") != exp_rid:
-                                continue
-                            if exp_dk and str(cur_prov.get("dataset_key") or "") != exp_dk:
-                                continue
-                            exp_axes = expected_prov.get("axis_signatures")
-                            if exp_axes and list(cur_prov.get("axis_signatures") or ()) != list(exp_axes):
-                                continue
+                    if expected_prov is not None and not self._matches_reader_source(
+                        data_service, str(source.source_id), expected_prov
+                    ):
+                        continue
                     match = source
                     break
             if match is not None:
@@ -1646,6 +1735,8 @@ class PersistenceService:
                     chosen = candidate
                     break
                 mismatch = True
+            if chosen is None:
+                chosen = self._derived_candidate(file_name, expected_sha, expected_prov)
             if chosen is None and callable(relocate):
                 try:
                     proposed = relocate({
@@ -1809,7 +1900,9 @@ class PersistenceService:
                             resolved_source = original_source
                     if resolved_source is None:
                         resolved_source = active_source_id
-                elif not self._is_placeholder(provider):
+                elif not self._is_placeholder(provider) and getattr(provider, "requires_source", True):
+                    # A standalone page must stay independent when a recipe is
+                    # appended to a workspace that happens to have a source.
                     resolved_source = active_source_id
                 parent_new = None
                 if env.parent_page_id is not None:
@@ -2218,19 +2311,7 @@ class PersistenceService:
         self._apply_denoise_from_environment(
             environment, legacy=legacy, page_map=page_map, root_page_id=root_pid
         )
-        opened_pages, focused_page = self._restore_views(workspace, document, page_map)
-        focus_target = target_new or focused_page or (opened_pages[0] if opened_pages else None)
-        if focus_target is not None:
-            try:
-                workspace.activate_page(focus_target)
-            except Exception:
-                pass
-        elif page_map:
-            first_new = next(iter(page_map.values()))
-            try:
-                workspace.open_page_in_new_view(first_new, activate=True)
-            except Exception:
-                pass
+        opened_pages, _ = self._restore_views(workspace, document, page_map)
         return opened_pages, target_new
 
     def _restore_active_source(
@@ -2296,7 +2377,11 @@ class PersistenceService:
                 placeholder_page_ids=state.get("placeholder_ids") or (),
             )
         page_map = state.get("page_map") or {}
-        self._restore_views_and_focus(workspace, document, page_map)
+        try:
+            self._restore_views_and_focus(workspace, document, page_map)
+        except RecipeLoadError as exc:
+            self._rollback_load(workspace, state["created_ids"], state["added_placeholder_kinds"])
+            return self._fail(exc.code, exc.message, path=str(source_path), migrated_from=migrated_from)
         self._restore_active_source(workspace, document, source_map, migrated_from=migrated_from)
         extra = document.get("extra") if isinstance(document.get("extra"), Mapping) else {}
         legacy = extra.get("legacy_document") if isinstance(extra.get("legacy_document"), Mapping) else None
@@ -2304,7 +2389,7 @@ class PersistenceService:
         restored_publication, restored_results = self._apply_restored_state(
             workspace, document, page_map, source_map, target_new, legacy=legacy
         )
-        self._restored_publication = restored_publication
+        self._remember_publications(restored_publication)
         self._restored_results = restored_results
         placeholder_ids = state.get("placeholder_ids") or []
         message = f"配方已载入（{len(page_map)} 个页面，{len(placeholder_ids)} 个缺失插件占位）。"
@@ -2351,9 +2436,10 @@ class PersistenceService:
         # 3. 原子登记来源
         source_map: Dict[str, Optional[str]] = {}
         newly_loaded: List[str] = []
-        loaded_by_key: Dict[Tuple[str, str, str], str] = {}
+        loaded_by_key: Dict[Tuple[str, str], str] = {}
         data_service = self._get_service(CORE_DATA)
         try:
+            previous_ids = {str(source.source_id) for source in workspace.list_sources()}
             for old_id, info in resolved.items():
                 if info.get("source_id"):
                     source_map[old_id] = str(info["source_id"])
@@ -2361,13 +2447,18 @@ class PersistenceService:
                 path = str(info.get("path") or "")
                 prov = info.get("source_provenance") if isinstance(info.get("source_provenance"), Mapping) else None
                 rid = str(prov.get("reader_id") or "") if prov else ""
-                dkey = str(prov.get("dataset_key") or "") if prov else ""
-                cache_key = (path, rid, dkey)
+                cache_key = (path, recipe_digest(prov or {}))
                 if cache_key in loaded_by_key:
                     source_map[old_id] = loaded_by_key[cache_key]
                     continue
                 # 当配方携带数据读取器 provenance 时，走带摘要/读取器/数据集键/轴校验的统一重开通道
-                if prov is not None and rid and data_service is not None and hasattr(data_service, "reopen_source_from_provenance"):
+                if prov is not None:
+                    if not rid or not callable(getattr(data_service, "reopen_source_from_provenance", None)):
+                        self._unload_source_ids(shell, newly_loaded)
+                        return self._fail(
+                            ErrorCode.INPUT_UNAVAILABLE.value, "无法按配方指定的读取器恢复数据源。",
+                            path=str(source_path), migrated_from=migrated_from,
+                        )
                     reopen_payload = dict(prov)
                     reopen_payload["file_path"] = path
                     if info.get("sha256") and not reopen_payload.get("file_digest"):
@@ -2384,7 +2475,14 @@ class PersistenceService:
                             migrated_from=migrated_from,
                         )
                     new_id = str(reopen_rec.source_id)
-                    newly_loaded.append(new_id)
+                    if new_id not in previous_ids and new_id not in newly_loaded:
+                        newly_loaded.append(new_id)
+                    if prov.get("reader_version") and not self._matches_reader_source(data_service, new_id, prov):
+                        self._unload_source_ids(shell, newly_loaded)
+                        return self._fail(
+                            ErrorCode.INPUT_UNAVAILABLE.value, "重开数据源与配方的读取条件不匹配。",
+                            path=str(source_path), migrated_from=migrated_from,
+                        )
                     source_map[old_id] = new_id
                     loaded_by_key[cache_key] = new_id
                     continue
@@ -2491,7 +2589,12 @@ class PersistenceService:
             )
         page_map = state.get("page_map") or {}
         # 5. 提交视图/焦点/来源状态
-        self._restore_views_and_focus(workspace, document, page_map)
+        try:
+            self._restore_views_and_focus(workspace, document, page_map)
+        except RecipeLoadError as exc:
+            self._rollback_load(workspace, state["created_ids"], state["added_placeholder_kinds"])
+            self._unload_source_ids(shell, newly_loaded)
+            return self._fail(exc.code, exc.message, path=str(source_path), migrated_from=migrated_from)
         self._restore_active_source(workspace, document, source_map, migrated_from=migrated_from)
         extra = document.get("extra") if isinstance(document.get("extra"), Mapping) else {}
         legacy = extra.get("legacy_document") if isinstance(extra.get("legacy_document"), Mapping) else None
@@ -2500,7 +2603,7 @@ class PersistenceService:
         restored_publication, restored_results = self._apply_restored_state(
             workspace, document, page_map, source_map, target_new, legacy=legacy
         )
-        self._restored_publication = restored_publication
+        self._remember_publications(restored_publication)
         self._restored_results = restored_results
         placeholder_ids = state.get("placeholder_ids") or []
         message = f"配方已载入（{len(page_map)} 个页面，{len(placeholder_ids)} 个缺失插件占位）。"
@@ -2566,92 +2669,84 @@ class PersistenceService:
         document: Mapping[str, Any],
         page_map: Mapping[str, str],
     ) -> Tuple[List[str], Optional[str]]:
-        """按保存的 slot_index 恢复视图绑定、空槽、缩放与焦点。"""
-        entries: List[Tuple[int, Mapping[str, Any], str]] = []
-        for item in document.get("views") or ():
-            if not isinstance(item, Mapping):
-                continue
-            page_original = item.get("page_id")
-            if page_original is None:
-                continue
-            new_page_id = page_map.get(str(page_original))
-            if not new_page_id:
-                continue
-            try:
-                slot = int(item.get("slot_index", len(entries)) or 0)
-            except (TypeError, ValueError):
-                slot = len(entries)
-            if slot < 0:
-                slot = 0
-            entries.append((slot, item, new_page_id))
-        entries.sort(key=lambda entry: (entry[0], str(entry[1].get("view_id") or "")))
-        if not entries:
+        """按保存顺序追加。每槽只请求一次，失败不走会重绑活动视图的 activate_page。"""
+        extra = document.get("extra") or {}
+        target = extra.get("target_page_id")
+        layout = recipe_view_slots(document)
+        if not layout and page_map:
+            # 没有布局的旧文档或仅保存未显示页面的单图配方。
+            layout = ({"page_id": target or next(iter(page_map))},)
+        if not layout:
             return [], None
-        try:
-            existing = list(workspace.list_views() or ())
-        except Exception:
-            existing = []
-        # 若工作区已有视图，把配方布局追加在后（保留既有视图，不覆盖用户现状）。
-        base = len(existing)
-        slots = []
-        for slot, item, new_page_id in entries:
-            workspace_slot = base + slot
-            if workspace_slot >= MAX_VIEWS:
-                continue
-            slots.append((workspace_slot, item, new_page_id))
-        if not slots:
-            return [], None
-        desired_count = min(MAX_VIEWS, max(slot for slot, _, _ in slots) + 1)
-        while len(existing) < desired_count:
-            try:
-                receipt = workspace.open_empty_view(activate=False)
-            except Exception:
-                break
-            if not bool(getattr(receipt, "ok", False)):
-                break
-            try:
-                existing = list(workspace.list_views() or ())
-            except Exception:
-                break
-        by_slot: Dict[int, Any] = {}
-        for index, record in enumerate(existing):
-            try:
-                slot_index = int(getattr(record, "slot_index", index))
-            except (TypeError, ValueError):
-                slot_index = index
-            by_slot[slot_index] = record
+
+        original = list(workspace.list_views())
+        existing = {view.view_id for view in original}
+        added: List[str] = []
         opened: List[str] = []
-        focused_page: Optional[str] = None
-        zoomed_view_id: Optional[str] = None
-        for workspace_slot, item, new_page_id in slots:
-            record = by_slot.get(workspace_slot)
-            if record is None:
-                continue
-            view_id = str(getattr(record, "view_id", "") or "")
-            if not view_id:
-                continue
-            state = getattr(record, "view_state", None)
-            state_value = getattr(state, "value", state)
-            if str(state_value) != "empty":
-                current_page = getattr(record, "page_id", None)
-                if current_page is None or str(current_page) != str(new_page_id):
-                    continue
-            try:
-                attach = workspace.attach_page_to_view(view_id, new_page_id, activate=False)
-            except Exception:
-                continue
-            if not bool(getattr(attach, "ok", False)):
-                continue
-            opened.append(new_page_id)
-            if bool(item.get("is_focused", False)) and focused_page is None:
-                focused_page = new_page_id
-            if bool(item.get("is_zoomed", False)) and zoomed_view_id is None:
-                zoomed_view_id = view_id
-        if zoomed_view_id is not None:
-            try:
-                workspace.set_view_zoomed(zoomed_view_id, True)
-            except Exception as exc:
-                self._log_warning(f"恢复视图放大状态失败 {zoomed_view_id}: {exc}")
+        bindings: Dict[str, str] = {}
+        focus_id = zoom_id = focused_page = None
+
+        def check(receipt):
+            if not receipt.ok:
+                raise RecipeLoadError(receipt.code, f"无法恢复视图：{receipt.message}")
+
+        try:
+            for slot, item in enumerate(layout):
+                page_id = None
+                if item is None:
+                    receipt = workspace.open_empty_view(activate=False)
+                else:
+                    page_id = page_map.get(item["page_id"])
+                    if not page_id:
+                        raise RecipeLoadError(ErrorCode.RECIPE_INVALID.value, "视图关联的页面未恢复。")
+                    receipt = workspace.open_page_in_new_view(page_id, activate=False)
+                check(receipt)
+                view_id = receipt.view_id
+                if not view_id or view_id in existing:
+                    raise RecipeLoadError(ErrorCode.VIEW_NOT_OPEN.value, "工作区没有追加新的视图。")
+                added.append(view_id)
+                existing.add(view_id)
+                if page_id is not None:
+                    bindings[page_id] = view_id
+                    opened.append(page_id)
+                if item and item.get("is_zoomed") and zoom_id is None:
+                    zoom_id = view_id
+                if (item and item.get("is_focused")) or slot == extra.get("focused_empty_slot"):
+                    if focus_id is None:
+                        focus_id, focused_page = view_id, page_id
+            if focus_id is None:
+                focused_page = page_map.get(target)
+                if focused_page not in bindings:
+                    focused_page = opened[0] if opened else None
+                focus_id = bindings.get(focused_page, added[0])
+            elif focused_page is None and bindings:
+                # 空槽没有来源。先选中配方目标所属源，避免稍后的切源操作把焦点移到根页。
+                target_id = bindings.get(page_map.get(target), bindings[opened[0]])
+                check(workspace.activate_view(target_id))
+            check(workspace.activate_view(focus_id))
+            if zoom_id is not None:
+                check(workspace.set_view_zoomed(zoom_id, True))
+        except Exception as exc:
+            # 仅回收本次取得的视图，保留用户原有视图和空槽。
+            for view_id in reversed(added):
+                try:
+                    workspace.close_view(view_id)
+                except Exception as close_error:
+                    self._log_warning(f"撤销新视图失败 {view_id}: {close_error}")
+            for view in original:
+                try:
+                    if view.is_focused:
+                        workspace.activate_view(view.view_id)
+                    if view.is_zoomed:
+                        workspace.set_view_zoomed(view.view_id, True)
+                except Exception as restore_error:
+                    self._log_warning(f"恢复原视图失败 {view.view_id}: {restore_error}")
+            if isinstance(exc, RecipeLoadError):
+                raise
+            if isinstance(exc, BandScopeError):
+                raise RecipeLoadError(exc.code.value, exc.message) from exc
+            code = ErrorCode.RESOURCE_LIMIT if isinstance(exc, MemoryError) else ErrorCode.VIEW_NOT_OPEN
+            raise RecipeLoadError(code.value, f"无法恢复视图：{exc}") from exc
         return opened, focused_page
 
     def _rollback_load(
@@ -2698,6 +2793,7 @@ class PersistenceService:
         if self._disposed:
             return
         self._disposed = True
+        self._restored_publication.clear()
         for kind in list(self._placeholders):
             disposable = self._placeholders.pop(kind, None)
             if disposable is not None:

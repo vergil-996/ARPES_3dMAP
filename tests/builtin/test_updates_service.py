@@ -337,7 +337,8 @@ class UpdateCatalogServiceTests(unittest.TestCase):
         self.payload = make_catalog_payload(
             [
                 make_entry("demo.plugin", "1.0.0", name="演示插件"),
-                make_entry("demo.plugin", "1.1.0", name="演示插件", signed=True, private_key=self.key),
+                {**make_entry("demo.plugin", "1.1.0", name="演示插件", signed=True, private_key=self.key),
+                 "localized": {"de": {"name": "Beispiel", "notes": "Beschreibung"}}},
                 make_entry(
                     "other.plugin",
                     "1.0.0",
@@ -449,6 +450,7 @@ class UpdateCatalogServiceTests(unittest.TestCase):
         self.assertTrue(demo["can_install"])
         self.assertTrue(demo["signed"])
         self.assertEqual(demo["name"], "演示插件")
+        self.assertEqual(demo["localized"]["de"], {"name": "Beispiel", "notes": "Beschreibung"})
         self.assertEqual(demo["requires_app"], ">=2.0.0,<3.0.0")
         self.assertIn("可更新：1.0.0 → 1.1.0", demo["status_text"])
         other = by_id["other.plugin"]

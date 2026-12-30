@@ -30,6 +30,22 @@ class WheelLockedComboBox(ChevronComboBox):
     def wheelEvent(self, event: Any) -> None:  # noqa: N802 - Qt API
         event.ignore()
 
+    def set_model_suggestions(self, names: List[str]) -> None:
+        """Filter model IDs without changing the combo's rows or their provider identities."""
+        editor = self.lineEdit()
+        if not names:
+            editor.setCompleter(None)
+            return
+        completer = editor.completer()
+        if completer is None or not isinstance(completer.model(), QtCore.QStringListModel):
+            completer = QtWidgets.QCompleter(names, editor)
+            completer.setCaseSensitivity(QtCore.Qt.CaseInsensitive)
+            completer.setFilterMode(QtCore.Qt.MatchContains)
+            completer.setMaxVisibleItems(14)
+            editor.setCompleter(completer)
+        else:
+            completer.model().setStringList(names)
+
 
 class WheelLockedSpinBox(QtWidgets.QSpinBox):
     """滚动页面时始终忽略滚轮，避免误改数值。"""
@@ -192,6 +208,7 @@ def _mono(text):
 
 def _bubble(text):
     label = QtWidgets.QLabel(text)
+    label.setProperty("i18nSkip", True)
     label.setObjectName("agent_message_user")
     label.setWordWrap(True)
     label.setTextFormat(QtCore.Qt.PlainText)
@@ -482,6 +499,7 @@ class MarkdownLabel(QtWidgets.QLabel):
     def __init__(self, parent: Optional[QtWidgets.QWidget] = None) -> None:
         super().__init__(parent)
         self._markdown_text = ""
+        self.setProperty("i18nSkip", True)
         self.setWordWrap(True)
         self.setTextFormat(QtCore.Qt.RichText)
         self.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
@@ -574,6 +592,8 @@ class ChipWidget(QtWidgets.QFrame):
         layout.setContentsMargins(8, 2, 4, 2)
         layout.setSpacing(4)
         self.label_widget = QtWidgets.QLabel(self)
+        if isinstance(key, tuple) and key[0] == "skill":
+            self.label_widget.setProperty("i18nSkip", True)
         self.label_widget.setTextFormat(QtCore.Qt.PlainText)
         self.label_widget.setToolTip(self.full_name)
         self.label_widget.setAccessibleName(self.full_name)

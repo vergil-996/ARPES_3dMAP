@@ -61,6 +61,30 @@ python -m unittest tests.kernel.test_packaging_trust tests.kernel.test_plugin_ma
 - 官方外部插件：`tests/plugins/`（含 `test_official_plugin_selftests.py`、`test_official_plugins_integration.py`、`test_command_reregistration.py` 及 `flat_band_opacity/`、`integral_demo/`、`edc_waterfall/`、`voxel_swarm_intro/` 的业务测试）。
 - 发布链路：`python scripts/validation/verify_v2_plugin_release.py` 分进程运行插件发布预检，包含 `tests/release/test_plugin_release.py`（临时密钥、真实官方插件包、跨版本签名目录与防回退）、`tests/release/test_publish_matelab.py`；`scripts/release/*` 与目录/签名逻辑由 `tests/kernel/test_packaging_trust.py`、`tests/builtin/test_updates_catalog.py`、`tests/builtin/test_updates_official_download.py`、`tests/release/test_publish_matelab.py` 覆盖。
 
+## 存储管理验证
+
+本地测试和探测由外层进程在 `.local/outputs/` 下创建本次专用目录。仅对子进程设置同一绝对路径的 `TMPDIR`、`TEMP`、`TMP`，先用 `tempfile.gettempdir()` 核对。涉及账户位置时，还应将测试进程的 `LOCALAPPDATA`、`APPDATA` 指向该临时树内的专用子目录。日志另存 `.local/logs/`。结束、超时或崩溃后等待相关进程退出，在 `finally` 核对归属并只删除本轮目录，最后检查仓库根目录有无新增残留。
+
+显式 `--data-root` 优先。未指定时，`--smoke`、离屏启动与自测入口使用独立临时目录，跳过安装版位置选择和迁移。存储用例可以向 `KernelRuntime` 注入 `StoragePaths`，分别设置合成数据和缓存目录。安装版的首启、重启和旧副本确认需要另外验收，见[安装与存储验收](releasing.md#安装与存储验收)。
+
+在完成上述隔离的进程中，按责任模块运行以下检查。
+
+```powershell
+python -m unittest tests.kernel.test_storage_paths tests.kernel.test_storage_cleanup tests.kernel.test_storage_migration
+python -m unittest tests.builtin.test_shell_storage tests.builtin.test_storage_consumers tests.builtin.test_updates_storage tests.integration.test_storage_migration
+python -m unittest tests.builtin.test_data_compute tests.builtin.test_data_async_load tests.builtin.test_persistence_phase5 tests.integration.test_data_export_reader
+python -m unittest tests.builtin.test_export_blender_recipe_export tests.exporting.test_recipe_export tests.builtin.test_agent_session_storage tests.release.test_frozen_static_check
+```
+
+核对同名不同内容的 NPZ 和不兼容的读取器能否被拒绝，MAT 卸载前是否仍占用临时目录，取消或失败后是否释放。另检查 Blender 回滚再次失败时保留的原件与提示路径。一次性计算的模拟运行器只覆盖输入、结果及目录生命周期，真实 Windows 受限子进程需另验读写边界。
+
+两种 Windows 冻结程序完成静态审计后，在上述隔离环境中分别运行无参数验证。脚本将干净的程序树复制到带中文和空格的独立路径，从不同工作目录启动，在临时桌面核对主窗口、关闭重启、数据根与缓存根的身份。第二次启动用合成回执核对更新包回收，保留无记录的同名副本。正式安装器写入回执的检查仍须在独立 Windows 测试账户执行。
+
+```powershell
+python -m scripts.validation.qa_wave6.qa6.verify_storage_startup --exe dist/BandScope/BandScope.exe --out-dir .local/outputs/storage-check/cpu
+python -m scripts.validation.qa_wave6.qa6.verify_storage_startup --exe dist/BandScope_NVIDIA/BandScope_NVIDIA.exe --out-dir .local/outputs/storage-check/nvidia
+```
+
 ## 离屏规则
 
 - 自动化测试默认在 `QT_QPA_PLATFORM=offscreen` 下运行；`tests/__init__.py` 会设置该默认值并通过 `tests/support/environment.py` 的 `isolate_runtime()` 把 `BANDSCOPE_EXTENSION_ROOT`、`BANDSCOPE_AGENT_HOME`、`BANDSCOPE_PERSONAL_ROOT`、`BANDSCOPE_ISOLATION_VERDICT`、Agent 凭据前缀与 `QSettings` 重定向到临时目录，并调用 `bandscope.kernel.bootstrap` 的 Qt 高 DPI/插件路径配置。
@@ -93,9 +117,92 @@ python scripts/validation/v2_numeric_baseline.py --compare .local/outputs/v2-bas
 
 ## Agent 工具审查与离线验收
 
+2.3.0 本地联验使用合成数据和临时制作工程。先按仓库根目录约定隔离临时目录，再在仓库虚拟环境执行以下命令。每条命令单独起进程。
+
+```powershell
+python -m unittest tests.integration.test_action_access_migration tests.integration.test_action_access_cross_entry tests.integration.test_action_lifetime tests.integration.test_delegation_holdout -v
+python -m unittest tests.integration.test_c_spectral_public tests.integration.test_c_spectral_stale tests.integration.test_spectral_cross_entry tests.integration.test_calibration_delegation tests.integration.test_calibration_cross_entry -v
+python -m unittest tests.integration.test_science_challenge tests.integration.test_authoring_challenge tests.integration.test_authoring_challenge_limits tests.integration.test_mcp_challenges -v
+python -m tests.builtin.test_agent_catalog_replay
+python -m tests.builtin.test_agent_harness_controls
+```
+
+首组覆盖旧七项、作者和用户范围、缓存、撤权和重新开放。第二组核对普通插件、画布菜单、内置运行时和本机协议。第三组要求回读已经生成的数表、曲线、插件控件、工程和运行版本。最后两项输出逐次目录开销和保留对照，验证工具投影、提示、模式、取消、超时和错误恢复。使用本机协议、真实 stdio 进程或脚本模型时，分别记录使用的入口，不能由此推断第三方客户端兼容性或真实模型表现。
+
 从仓库根目录执行 `python -m scripts.validation.audit_agent_tools`。脚本使用临时内核目录，加载随附插件和四个仓库内的独立官方插件，核对目录、入口、MCP 参数、非法字段拒绝、独立插件停用和重新加载。结果写入 `.local/outputs/agent-catalog.json`。目录审查不代表所有动作都已实际执行。
 
 附加 `--wse2` 时，脚本从默认样本提取 0 fs 帧，沿用[价带顶复盘](../handoffs/agent-vbm-slice-gap-2026-12-12.md)的独立参考位置，在 E 索引 96–100 投影上寻峰。通过脚本模拟模型回复，走对话控制器、工具授权、后台计算与插件命令。要求六个峰与六个参考区一一对应，各中心距参考位置小于 0.18 Å⁻¹，并核对 18 个逐层峰值和最终框选范围。输出 `.local/outputs/agent-wse2.json` 和由选区回读结果绘制的 `agent-wse2.png`。此项不调用外部模型，不能替代自主选择能量窗或桌面窗口视觉验收。
+
+## Agent 并行与模型压力测试
+
+单元测试使用合成输入和脚本回复，命令在根目录执行。按本页临时目录约定隔离每个进程。
+
+```powershell
+python -m unittest tests.integration.test_agent_parallel_stress tests.integration.test_stress_scenarios tests.integration.test_stress_protocol tests.integration.test_stress_plugin_check -v
+python -m unittest tests.builtin.test_agent_numeric_schema tests.builtin.test_f_agent_operations tests.builtin.test_g_live_controller tests.builtin.test_e_live_conflicts tests.builtin.test_d_live_project_conflicts -v
+```
+
+真实模型验证单独运行，需要本机已保存的 DeepSeek 服务，会产生 API 费用。在仓库根目录为本次运行分配新的输出路径。下面示例让两个分析会话和两个制作会话共用一个隔离宿主。相同输出目录不会重复使用。
+
+```powershell
+python -m scripts.validation.agent_stress.live --live --tasks A01 P02 A03 P04 --output .local/outputs/example-live
+python -m scripts.validation.agent_stress.contention --live --out .local/outputs/example-contention.json
+```
+
+`A01` 至 `A10` 读取合成数据，`P01` 至 `P10` 制作同题工程。程序核对主请求实际使用的 `high` 档，记录请求时间区间、工具名、简要回执、用量和读回产物。制作工具限于查询、编辑和静态检查。对话不包含独立参考值、留出输入或真实实验文件。
+
+运行 `python -m scripts.validation.agent_stress.grade --out .local/outputs/example-grade.json <本轮各输出目录>`。同一轮每项只能出现一次。缺题、判据失败和实际请求缺失均记为未通过。判分器对生成的业务函数仅解释受限数值语法。解释器无法识别的语法需另行检查。
+
+**试用会执行插件代码。** 先完整审核源码与清单，确认无越权操作且仅开放手动范围，再独立记录各文件的 SHA-256。每项记录形如 `{"P01":{"ok":true,"files":{"entry.py":"…","analysis.py":"…","plugin.json":"…"}}}`。切勿让待测模型自己生成审核结论。以 `python -m scripts.validation.agent_stress.trial --review <审核记录> --out <试用报告> <本轮插件输出目录>` 复核摘要，在临时宿主内注册、调用、比对、结束试用并检查资源撤回。该步骤使用当前用户权限。
+
+对一轮已试用的工程，执行 `python -m scripts.validation.agent_stress.recheck --report <判分报告> --trials <试用报告> --output <新目录>` 比对独立测量和插件结果。它默认离线列出分歧帧。另加 `--live` 才会启动一轮真实复算，提示中只追加帧号与核对要求。首次得分和复算结果分别保存。详见[本轮验收记录](../handoffs/bandscope-agent-pressure.md)。
+
+### Agent 十项极限任务
+
+[实施记录](../archive/bandscope-agent-extreme/implementation.md)按普通入口首轮、模型恢复、必要的用户选择、外部纠正和时序回放分开计数。下面的入口与前面的二十项分析和制作题分别计分。每次用新的本地目录，按本页开头的临时目录规定启动及清理进程。用同一内核内的并发会话施压，避免在同一台机器并发启动大量 Qt、VTK 或科学计算进程。入场前检查系统可用物理内存及提交余量，内存不足时排队，禁止通过耗尽系统内存模拟故障。
+
+真实服务组需要明确授权、有费用。只给模型合成样品。以下命令从仓库根运行，每次选一条。目录和文件名仅为示例。用进程级 `BANDSCOPE_STRESS_MODEL` 选择 `deepseek-flash`（已保存的官方服务，high）或 `MiniMax-M4`（当前登录会话的专用测试凭据，max）。显式选择后，缺少凭据就停止。M4 测试凭据从 Windows 凭据管理器的 `BandScopeTests/AgentStress/Session` 读取，与用户的默认服务隔离。测试入口在 HTTPS 请求前检查实际目标、模型和思考档位。不同服务使用独立会话和输出目录，不跨服务重放。原始凭据不得放入命令、仓库或验收报告。
+
+```powershell
+python -m scripts.validation.agent_stress.author --live --matrix 0 120 --out .local/outputs/example-01
+python -m scripts.validation.agent_stress.science_live --live --case 02 --branch normal --output .local/outputs/example-02
+python -m scripts.validation.agent_stress.science_live --live --case 03 --branch perturb --output .local/outputs/example-03
+python -m scripts.validation.agent_stress.science_parallel --live --output .local/outputs/example-04
+python -m scripts.validation.agent_stress.views --live --out .local/outputs/example-07
+python -m scripts.validation.agent_stress.delivery --live --count 64 --existing --output .local/outputs/example-08
+python -m scripts.validation.agent_stress.delivery_resume --live --count 64 --interrupt-after 33 --output .local/outputs/example-08-resume
+python -m scripts.validation.agent_stress.delivery_resume --live --count 64 --interrupt-after 33 --fail-session --output .local/outputs/example-08-save
+python -m scripts.validation.agent_stress.delivery --live --count 64 --existing --fault write_intent --fault-after 24 --output .local/outputs/example-08-intent
+python -m scripts.validation.agent_stress.delivery --live --count 64 --existing --fault lose_receipt --fault-after 61 --output .local/outputs/example-08-lost
+python -m scripts.validation.agent_stress.continuity --live --turns 300 --output .local/outputs/example-09
+python -m scripts.validation.agent_stress.continuity_projects --live --output .local/outputs/example-09-projects
+```
+
+05、06 的 `author_science` 和 `author_versions` 涉及模型生成代码和试用，先查看 `--help`，在独立空白宿主进行，逐次审核即将运行的版本，不能承接用户实际工程。受限运行环境不可用时须记录拒绝，禁止切到普通 Python 执行一次性代码。试用、插件自测和原生操作单独核验。真实 WSe₂ 仅在离线核对脚本中使用。
+
+08 的 `--fault-after` 指已经写成的文件数。用 `--fail-session` 让随后的会话 JSON 替换失败，重启时仅读入最后一次成功落盘的会话。若卡片明确询问缺回执的文件，验收者独立检查旧件后作出保留或另存的选择。该步骤计入用户选择，不能算成宿主已凭写入记录验证成功。完整的 64 对文件可用以下命令在本地独立复查。验证器比较每条曲线的九个顶点、标题数字的一致性、CSV 全部行和文件摘要。所有批次应使用相同主题和字体。
+
+```powershell
+python -m scripts.validation.agent_stress.delivery_audit --output .local/outputs/example-08-check.json .local/outputs/example-08 .local/outputs/example-08-resume
+```
+
+为 `continuity_projects` 加 `--stop` 验证明示停止。工程重新读入后，用户单说“继续”不能扩大已完成的单文件编辑范围。用 `--recheck` 代替 `--live` 可仅核对现有样本的文件摘要和受限数值表达式，不重新生成工程。验证器不能识别的语法须保留为未判定。单独用 `continuity --live --review-recovery` 测试模型复算时，首答来自受控注入，自动再请求才连接真实服务。
+
+下列命令使用确定性时序或本地回环服务。检查进程退出码、报告和实际副作用三者，包括旧文件完整性、迟到回调和授权拒绝后零写入。仅有日志中的成功回执不能证明完成。原生窗口的首帧和拾取另做桌面验收。
+
+```powershell
+python -m scripts.validation.agent_stress.author_races --count 100 --out .local/outputs/example-06-races
+python -m scripts.validation.agent_stress.views_replay --layers 64 --loops 100 --out .local/outputs/example-07-replay
+python -m scripts.validation.agent_stress.delivery_replay --cycles 100 --output .local/outputs/example-08-replay
+python -m scripts.validation.agent_stress.delivery_replay --same-name --cycles 100 --output .local/outputs/example-08-concurrent
+python -m scripts.validation.agent_stress.delivery_replay --refusals-only --cycles 100 --output .local/outputs/example-08-denied
+python -m scripts.validation.agent_stress.restart_delivery --output .local/outputs/example-08-restart
+python -m scripts.validation.agent_stress.recovery --cycles 100 --output .local/outputs/example-09-replay
+python -m scripts.validation.agent_stress.soak --qualify-hourly --seed 2786431 --out .local/outputs/example-10-hourly
+python -m scripts.validation.agent_stress.soak --qualify --continuous --endpoint --rounds 480 --period 30 --seed 2786431 --out .local/outputs/example-10
+```
+
+10 需保存实际时间轴与种子，逐轮核对结果和资源回收。按首尾时间与额外端点核对持续时长。加速、重启续跑和中断的记录必须单列。实际模型请求并行度以请求起止区间的交集为准，不能用队列长度或活跃会话数代替。
 
 ## 真实数据与视觉验收（1.x 历史遗留说明）
 

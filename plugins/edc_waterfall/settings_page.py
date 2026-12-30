@@ -9,6 +9,7 @@ from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
 from bandscope.ui import theme
+from bandscope.ui.plugin_text import PluginText
 
 from .settings_panel import EdcSettingsPanel
 
@@ -20,6 +21,8 @@ class EdcSettingsPage(QWidget):
     def __init__(self, parent: Optional[QWidget] = None, runtime: Any = None) -> None:
         super().__init__(parent)
         self.setObjectName(UI_PAGE_OBJECT_NAME)
+        self.setProperty("i18nScope", "edc_waterfall")
+        self._text = getattr(runtime, "text", None) or PluginText()
         self._runtime = runtime
         self._disposed = False
         layout = QVBoxLayout(self)
@@ -76,9 +79,9 @@ class EdcSettingsPage(QWidget):
         except Exception:
             pass
 
-    def _set_status(self, text: str) -> None:
+    def _set_status(self, text: str, **values: Any) -> None:
         try:
-            self.status_label.setText(str(text or ""))
+            self._text.bind(self.status_label, str(text or ""), **values)
         except RuntimeError:
             pass
 
@@ -101,7 +104,7 @@ class EdcSettingsPage(QWidget):
             runtime.update_settings(self.panel.export_state(), persist=True)
             self._set_status("已保存为新建默认值。")
         except Exception as exc:
-            self._set_status(f"保存设置失败：{exc}")
+            self._set_status("保存设置失败：{error}", error=str(exc))
 
     def _apply_to_current(self) -> None:
         runtime = self._runtime
@@ -110,7 +113,7 @@ class EdcSettingsPage(QWidget):
         try:
             result = runtime.apply_settings_to_current_page(self.panel.export_state())
         except Exception as exc:
-            self._set_status(f"应用到当前瀑布图失败：{exc}")
+            self._set_status("应用到当前瀑布图失败：{error}", error=str(exc))
             return
         if isinstance(result, dict) and result.get("ok"):
             self._set_status(str(result.get("message") or "已应用到当前瀑布图。"))

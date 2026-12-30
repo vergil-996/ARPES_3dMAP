@@ -22,7 +22,8 @@ import json
 import os
 import sys
 import tempfile
-from dataclasses import dataclass
+from contextlib import ExitStack
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, List, Mapping, Optional, Protocol, Sequence, Tuple
@@ -202,6 +203,17 @@ class CatalogEntry:
     package: CatalogAsset
     signature: Optional[CatalogAsset] = None
     notes: str = ""
+    localized: Mapping[str, Mapping[str, str]] = field(default_factory=dict, hash=False)
+
+    def _localized(self, language: str, key: str, original: str) -> str:
+        return (self.localized.get(language, {}).get(key)
+                or self.localized.get("en", {}).get(key) or original)
+
+    def localized_name(self, language: str) -> str:
+        return self._localized(language, "name", self.name)
+
+    def localized_notes(self, language: str) -> str:
+        return self._localized(language, "notes", self.notes)
 
     @property
     def signed(self) -> bool:
@@ -257,7 +269,7 @@ def _parse_asset(value, what: str, *, limit: int) -> CatalogAsset:
     data = _require_mapping(value, what)
     name = str(data.get("name") or "").strip()
     url = str(data.get("url") or "").strip()
-    if not name or Path(name).name != name:
+    if not net.valid_filename(name):
         raise CatalogError(f"{what}的文件名无效：{name!r}")
     if not url:
         raise CatalogError(f"{what}缺少下载地址。")
@@ -283,6 +295,19 @@ def _parse_plugin_id(value) -> str:
     return text
 
 
+def _parse_localized(value) -> dict[str, dict[str, str]]:
+    """Optional display metadata. Keep original fields for older signed catalogues."""
+    result = {}
+    if isinstance(value, dict):
+        for locale, fields in value.items():
+            if isinstance(fields, dict):
+                result[locale] = {
+                    key: fields[key].strip() for key in ("name", "notes")
+                    if isinstance(fields.get(key), str) and fields[key].strip()
+                }
+    return result
+
+
 def _parse_entry(value) -> CatalogEntry:
     data = _require_mapping(value, "插件记录")
     plugin_id = _parse_plugin_id(data.get("id"))
@@ -305,6 +330,7 @@ def _parse_entry(value) -> CatalogEntry:
         ),
         signature=signature,
         notes=str(data.get("notes") or ""),
+        localized=_parse_localized(data.get("localized")),
     )
 
 
@@ -413,18 +439,29 @@ def _cache_meta_path(directory: Path) -> Path:
     return Path(directory) / f"{CATALOG_FILENAME}.meta"
 
 
+def checked_cache_files(folder: Path) -> tuple[Path, Path, Path]:
+    """三件套一起预检，任一位置有链接就不读写、清理其他文件。"""
+    net.check_directory(folder)
+    index = folder / CATALOG_FILENAME
+    files = (index, sidecar_path(index), _cache_meta_path(folder))
+    for path in files:
+        try:
+            net.file_identity(path, single_link=True)
+        except FileNotFoundError:
+            pass
+    return files
+
+
 def read_cached_catalog(
     directory: Optional[Path] = None, *, trusted_keys=None
 ) -> Optional[Catalog]:
     """读取本地缓存的目录；缓存缺失、损坏或验签失败时返回 None（不抛异常）。"""
     folder = catalog_cache_dir(directory)
-    path = folder / CATALOG_FILENAME
-    if not path.is_file():
-        return None
     try:
+        path, _, _ = checked_cache_files(folder)
         payload = path.read_bytes()
         catalog = parse_catalog(payload)
-    except (OSError, CatalogError):
+    except (OSError, ValueError, CatalogError):
         return None
     # 缓存也要能验签：断网时展示的仍是“最后一次验证通过”的内容。
     try:
@@ -437,10 +474,11 @@ def read_cached_catalog(
 def cached_verified_at(directory: Optional[Path] = None) -> str:
     folder = catalog_cache_dir(directory)
     try:
-        payload = json.loads(_cache_meta_path(folder).read_text(encoding="utf-8"))
+        _, _, meta = checked_cache_files(folder)
+        payload = json.loads(meta.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return ""
-    return str(payload.get("verified_at") or "")
+    return str(payload.get("verified_at") or "") if isinstance(payload, dict) else ""
 
 
 def store_cached_catalog(
@@ -454,24 +492,25 @@ def store_cached_catalog(
 ) -> bool:
     """写入缓存；修订号低于本机已接受值时拒绝替换。返回是否写入。"""
     folder = catalog_cache_dir(directory)
-    existing = (
-        read_cached_catalog(folder, trusted_keys=trusted_keys)
-        if (folder / CATALOG_FILENAME).is_file()
-        else None
-    )
+    targets = checked_cache_files(folder)
+    existing = read_cached_catalog(folder, trusted_keys=trusted_keys)
     if existing is not None and catalog.revision < existing.revision:
         return False
     folder.mkdir(parents=True, exist_ok=True)
-    (folder / CATALOG_FILENAME).write_bytes(bytes(payload))
-    sidecar_path(folder / CATALOG_FILENAME).write_bytes(bytes(signature))
-    _cache_meta_path(folder).write_text(
-        json.dumps(
-            {"revision": catalog.revision, "verified_at": verified_at},
-            ensure_ascii=False,
-            indent=2,
-        ),
-        encoding="utf-8",
-    )
+    meta = json.dumps({"revision": catalog.revision, "verified_at": verified_at},
+                      ensure_ascii=False, indent=2).encode("utf-8")
+    # 所有内容先在同目录独立写好，避免跟随被换入的文件链接或截断已有文件。
+    with ExitStack() as cleanup:
+        staged = []
+        for content in (payload, signature, meta):
+            with tempfile.NamedTemporaryFile(dir=folder, prefix=".bandscope-", delete=False) as f:
+                temporary = Path(f.name)
+                cleanup.callback(net.discard_created, temporary, net.file_identity(temporary))
+                f.write(content)
+                staged.append(temporary)
+        checked_cache_files(folder)
+        for source, target in zip(staged, targets):
+            os.replace(source, target)
     return True
 
 
@@ -621,11 +660,13 @@ class CatalogClient:
         timeout: int = net.DEFAULT_TIMEOUT_SECONDS,
         opener: Optional[Callable[..., object]] = None,
         trusted_keys: Optional[Mapping[str, str]] = None,
+        storage=None,
     ) -> None:
         self.release_client = release_client or GitHubReleaseClient(timeout=timeout)
         self.timeout = int(timeout)
         self._opener = opener
         self._trusted_keys = trusted_keys
+        self._storage = storage
         #: 源若提供目录记录发现与按名取件就用它；否则退回 GitHub 的地址直取。
         self._catalog_release_fetcher = getattr(self.release_client, "fetch_catalog_release", None)
         self._source_opener = getattr(self.release_client, "open_asset", None)
@@ -685,12 +726,30 @@ class CatalogClient:
         self._require_source_digest(index_asset, "插件目录")
         self._require_source_digest(signature_asset, "插件目录签名")
 
-        folder = (
-            Path(destination_dir)
-            if destination_dir
-            else Path(tempfile.mkdtemp(prefix="bandscope-catalog-"))
-        )
-        folder.mkdir(parents=True, exist_ok=True)
+        with ExitStack() as stack:
+            if destination_dir is not None:
+                folder = Path(destination_dir)
+                folder.mkdir(parents=True, exist_ok=True)
+            elif self._storage is not None:
+                folder = Path(self._storage.allocate_temp("catalog"))
+                stack.callback(self._storage.release_temp, str(folder))
+                stack.callback(self._remove_empty, folder)
+            else:
+                folder = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="bandscope-catalog-")))
+            with ExitStack() as written:
+                result = self._fetch_into(folder, index_asset, signature_asset, written)
+                if destination_dir is not None:
+                    written.pop_all()  # 仅用户指定目录下的成功下载交给调用者。
+                return result
+
+    @staticmethod
+    def _remove_empty(folder: Path) -> None:
+        try:
+            folder.rmdir()
+        except OSError:
+            pass
+
+    def _fetch_into(self, folder, index_asset, signature_asset, written: ExitStack) -> FetchedCatalog:
         index_path = folder / CATALOG_FILENAME
         with self._open_asset(
             CATALOG_FILENAME,
@@ -706,6 +765,7 @@ class CatalogClient:
                 expected_size=index_asset.size,
                 expected_sha256=index_asset.sha256,
             )
+            written.callback(net.discard_created, index_path, net.file_identity(index_path))
         signature_path = sidecar_path(index_path)
         with self._open_asset(
             signature_asset.name,
@@ -720,6 +780,7 @@ class CatalogClient:
                 expected_size=signature_asset.size,
                 expected_sha256=signature_asset.sha256,
             )
+            written.callback(net.discard_created, signature_path, net.file_identity(signature_path))
         catalog = load_catalog(index_path, trusted_keys=self._trusted_keys)
         return FetchedCatalog(
             catalog=catalog,
@@ -740,6 +801,14 @@ class CatalogClient:
         folder = Path(destination_dir)
         folder.mkdir(parents=True, exist_ok=True)
         target = folder / entry.package.name
+        if not net.valid_filename(entry.package.name) or os.path.lexists(sidecar_path(target)):
+            raise CatalogError("插件文件名无效或签名已存在，未覆盖。")
+        with ExitStack() as written:
+            result = self._download_into(entry, target, written, progress, cancelled)
+            written.pop_all()
+            return result
+
+    def _download_into(self, entry, target, written: ExitStack, progress, cancelled) -> DownloadedPackage:
         with self._open_asset(
             entry.package.name,
             entry.package.url,
@@ -755,6 +824,7 @@ class CatalogClient:
                 progress=progress,
                 cancelled=cancelled,
             )
+            written.callback(net.discard_created, path, net.file_identity(path))
         verified = False
         if entry.signature is not None:
             signature_target = sidecar_path(path)
@@ -771,11 +841,10 @@ class CatalogClient:
                     expected_size=entry.signature.size,
                     expected_sha256=entry.signature.sha256,
                 )
+                written.callback(net.discard_created, signature_target, net.file_identity(signature_target))
             try:
                 verify_file(path, purpose=PURPOSE_PLUGIN, trusted_keys=self._trusted_keys)
             except TrustError as exc:
-                path.unlink(missing_ok=True)
-                sidecar_path(path).unlink(missing_ok=True)
                 raise CatalogError(f"插件包验签失败：{exc}") from exc
             verified = True
         return DownloadedPackage(entry=entry, path=path, sha256=digest, verified=verified)

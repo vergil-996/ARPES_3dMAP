@@ -11,11 +11,10 @@
 """
 from __future__ import annotations
 
-from typing import Iterable, List, Sequence, Tuple
+from typing import Iterable, List, Mapping, Sequence, Tuple
 
-from PyQt5.QtCore import QEvent, Qt, pyqtSignal
-from typing import Mapping
-from PyQt5.QtWidgets import QComboBox, QHBoxLayout, QLabel, QSizePolicy, QWidget
+from PyQt5.QtCore import QEvent, QSize, Qt, pyqtSignal
+from PyQt5.QtWidgets import QAbstractButton, QComboBox, QHBoxLayout, QLabel, QSizePolicy, QWidget
 from siui.components.combobox_ import SiCapsuleComboBox
 
 from bandscope.ui import theme
@@ -24,7 +23,7 @@ from bandscope.ui.control_layout_utils import animate_widget_width
 #: 展开动画时长（与底栏时间轴、位置滑条共用同一套节奏）。
 EXPAND_DURATION_MS = 220
 
-#: 展开后的固定宽度：工具栏里给"加载数据"按钮右侧留出的位置。
+#: 短别名沿用原来的宽度，长别名按顶栏剩余空间展开。
 SWITCHER_WIDTH = 220
 
 
@@ -42,12 +41,36 @@ class SourceSwitcher(SiCapsuleComboBox):
         self.setEditable(True)
         self.setInsertPolicy(QComboBox.NoInsert)
         self._syncing = False
+        # 胶囊编辑器自带标题、按钮和文字边距，不叠加应用的通用输入框内边距。
+        self.setStyleSheet(self.styleSheet() + "QComboBox, QLineEdit { padding: 0; }")
         theme.raise_well_on_card(self)
+        self._menu.aboutToShow.connect(self._prepare_menu)
         self.currentIndexChanged.connect(self._emit_source_change)
         editor = self.lineEdit()
         if editor is not None:
             editor.installEventFilter(self)
+            editor.textChanged.connect(self.updateGeometry)
             editor.editingFinished.connect(self._commit_alias)
+            arrow = editor.rightEdgeContainer().findChild(QAbstractButton)
+            if arrow is not None:
+                theme.set_button_icon(arrow, "ic_fluent_chevron_down_regular", 20)
+
+    def sizeHint(self):
+        editor = self.lineEdit()
+        return QSize(max(SWITCHER_WIDTH, editor.widthForText(editor.text())), self.height())
+
+    def _prepare_menu(self):
+        # SiUI 在弹出前把菜单锁为编辑区宽度，此时条目及勾选标记已完成布局。
+        container = self._menu.container()
+        shadow = self._menu.sizeHint().width() - container.width()
+        limit = self.screen().availableGeometry().width() - shadow
+        width = max(container.width(), container.sizeHint().width())
+        container.setFixedWidth(min(width, limit))
+        # 外部切源没有增删条目，SiUI 会复用上一次打开的菜单。
+        for action in self._menu.actions():
+            if action.data() == self.currentIndex():
+                action.setChecked(True)
+                break
 
     # ------------------------------------------------------------------
     # 条目同步
@@ -158,14 +181,14 @@ class SourceSwitcherBar(QWidget):
         super().__init__(parent)
         self.setObjectName("source_switcher_bar")
         self.setFixedHeight(32)
-        self.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        self.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
         self.setMinimumWidth(0)
 
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
         self.switcher = SourceSwitcher(self)
-        self.switcher.setFixedWidth(SWITCHER_WIDTH)
+        self.switcher.setMinimumWidth(SWITCHER_WIDTH)
         self.switcher.source_selected.connect(self.source_selected)
         self.switcher.alias_committed.connect(self.alias_committed)
         layout.addWidget(self.switcher)
@@ -206,7 +229,7 @@ class SourceSwitcherBar(QWidget):
             self,
             visible,
             duration=EXPAND_DURATION_MS,
-            target_width=SWITCHER_WIDTH,
+            target_width=min(self.switcher.sizeHint().width(), self.screen().availableGeometry().width()),
         )
         if visible:
             self.switcher.setFocusPolicy(Qt.StrongFocus)
@@ -214,19 +237,22 @@ class SourceSwitcherBar(QWidget):
             self.switcher.setFocusPolicy(Qt.NoFocus)
 
 
-#: 单源只读徽标尺寸与文字省略宽度（对齐 1.x single_source_badge）。
+#: 单源只读徽标的最小尺寸及左右留白。
 SINGLE_BADGE_WIDTH = 180
 SINGLE_BADGE_HEIGHT = 36
-SINGLE_BADGE_ELIDE_WIDTH = 164
+SINGLE_BADGE_PADDING = 16
 
 
 class SingleSourceBadge(QLabel):
-    """1 份数据源时的只读别名徽标：180×36，中间省略到 164px，tooltip 为完整别名。"""
+    """只有一份数据源时按别名取宽，空间不足时省略中间部分。"""
 
     def __init__(self, parent=None):
         super().__init__("数据源", parent)
         self.setObjectName("single_source_badge")
-        self.setFixedSize(SINGLE_BADGE_WIDTH, SINGLE_BADGE_HEIGHT)
+        self.setFixedHeight(SINGLE_BADGE_HEIGHT)
+        self.setMinimumWidth(SINGLE_BADGE_WIDTH)
+        self.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
+        self.setTextFormat(Qt.PlainText)
         self.setAlignment(Qt.AlignCenter)
         self.hide()
         self._alias = ""
@@ -243,10 +269,22 @@ class SingleSourceBadge(QLabel):
 
     def apply_alias(self, alias: str) -> None:
         self._alias = str(alias or "")
-        self.setText(
-            self.fontMetrics().elidedText(self._alias, Qt.ElideMiddle, SINGLE_BADGE_ELIDE_WIDTH)
-        )
         self.setToolTip(self._alias)
+        self._update_text()
+        self.updateGeometry()
+
+    def sizeHint(self):
+        width = self.fontMetrics().horizontalAdvance(self._alias) + SINGLE_BADGE_PADDING
+        return QSize(max(SINGLE_BADGE_WIDTH, width), SINGLE_BADGE_HEIGHT)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._update_text()
+
+    def _update_text(self):
+        self.setText(self.fontMetrics().elidedText(
+            self._alias, Qt.ElideMiddle, self.width() - SINGLE_BADGE_PADDING
+        ))
 
 
 class SourceSwitcherGroup(QWidget):
@@ -256,7 +294,7 @@ class SourceSwitcherGroup(QWidget):
 
     - 0 份数据源：整组隐藏，不占布局空间（不出现「（无数据源）」占位）；
     - 1 份数据源：显示只读别名徽标，切换器隐藏且不占宽；
-    - 2 份及以上：隐藏徽标，显示可编辑 SourceSwitcherBar（220 px / 220 ms 收放）。
+    - 2 份及以上：隐藏徽标，显示随当前别名调整宽度的可编辑 SourceSwitcherBar。
     """
 
     source_selected = pyqtSignal(str)
@@ -265,7 +303,7 @@ class SourceSwitcherGroup(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("source_switcher_group")
-        self.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        self.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
         self.setFixedHeight(SINGLE_BADGE_HEIGHT)
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -279,6 +317,12 @@ class SourceSwitcherGroup(QWidget):
         self._items: List[Tuple[str, str]] = []
         self._paths: dict = {}
         self.setVisible(False)
+
+    def minimumSizeHint(self):
+        # 收放动画会临时锁定 bar 的宽度，不能让长名称抬高主窗口最小宽度。
+        size = super().minimumSizeHint()
+        size.setWidth(min(size.width(), SWITCHER_WIDTH))
+        return size
 
     # 兼容既有的切换器访问方式（tests/builtin/test_workspace_ui.py 经此驱动切换）。
     @property
@@ -309,9 +353,7 @@ class SourceSwitcherGroup(QWidget):
         self._sync_tooltip(active_id)
 
     def _sync_tooltip(self, active_id) -> None:
-        active = str(active_id or "")
-        if not active and len(self._items) == 1:
-            active = self._items[0][0]
+        active = str(active_id or self.switcher.current_session_id())
         alias = ""
         for session_id, candidate in self._items:
             if session_id == active:
@@ -326,7 +368,9 @@ class SourceSwitcherGroup(QWidget):
         lines.append(
             f"共 {len(self._items)} 份数据，可在下拉框改名（Enter 提交，Esc 撤销）"
         )
-        self.bar.switcher.setToolTip("\n".join(lines))
+        tooltip = "\n".join(lines)
+        self.switcher.setToolTip(tooltip)
+        self.switcher.lineEdit().setToolTip(tooltip)
 
     def items(self) -> List[Tuple[str, str]]:
         return list(self._items)

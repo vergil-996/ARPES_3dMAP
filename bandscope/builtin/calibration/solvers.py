@@ -1,19 +1,16 @@
 # -*- coding: utf-8 -*-
-"""``builtin.calibration`` 的外部定标求解器扩展目录（``ext.calibration_solvers``）。
-
-求解器只负责返回候选坐标、单位与依据，绝不直接写入数据源；宿主核对轴长、数据代次和用户显式确认后，
-统一完成写入、选区重映射并广播 ``builtin.calibration.applied`` 事件。
-"""
+"""外部求解器只生成候选。数据服务负责原位提交及唯一一次页面、选区换算。"""
 from __future__ import annotations
 
 import copy
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Mapping, Optional
 
 import numpy as np
 
 from bandscope.contracts.errors import BandScopeError, ErrorCode
-from bandscope.contracts.services import EXT_CALIBRATION_SOLVERS
+from bandscope.contracts.params import ParameterSchema
+from bandscope.contracts.services import CORE_WORKSPACE, EXT_CALIBRATION_SOLVERS
 
 CALIBRATION_SOLVER_POINT_VERSION = "1.0"
 EVENT_CALIBRATION_APPLIED = "builtin.calibration.applied"
@@ -22,19 +19,26 @@ CROP_SELECTION_SERVICE_ID = "builtin.crop_selection.service"
 
 @dataclass(frozen=True)
 class CalibrationCandidate:
-    """外部定标求解器返回的不可变候选结果（提交前不修改任何数据源或选区）。"""
+    """持有求解实例句柄和输入快照。公开回执仅给出副本及宿主管理的引用。"""
 
     solver_id: str
     provider_plugin_id: str
     version: str
-    kind: str  # "momentum" | "energy" | "both"
+    kind: str
     source_id: str
     expected_generation: int
     axes: Mapping[str, np.ndarray]
     units: Mapping[str, str]
-    evidence: Mapping[str, Any] = field(default_factory=dict)
+    evidence: Mapping[str, Any]
+    params: Mapping[str, Any]
+    source_name: str
+    page_id: Optional[str]
+    revisions: Mapping[str, tuple[int, Optional[int]]]
+    old_axes: Mapping[str, np.ndarray] = field(repr=False)
+    old_units: Mapping[str, str]
+    handle: Any = field(repr=False)
 
-    def to_record(self) -> Dict[str, Any]:
+    def to_record(self) -> dict:
         return {
             "schema_version": 1,
             "solver_id": self.solver_id,
@@ -42,15 +46,37 @@ class CalibrationCandidate:
             "version": self.version,
             "kind": self.kind,
             "source_id": self.source_id,
-            "expected_generation": int(self.expected_generation),
-            "axes_lengths": {role: int(np.asarray(vals).size) for role, vals in self.axes.items()},
+            "source_name": self.source_name,
+            "page_id": self.page_id,
+            "expected_generation": self.expected_generation,
+            "axes_lengths": {role: int(vals.size) for role, vals in self.axes.items()},
             "units": dict(self.units),
+            "params": copy.deepcopy(dict(self.params)),
             "evidence": copy.deepcopy(dict(self.evidence)),
+            "affected_pages": [
+                {"page_id": pid, "params_revision": rev, "selection_revision": selection_rev}
+                for pid, (rev, selection_rev) in self.revisions.items()
+            ],
         }
+
+    def preview(self) -> dict:
+        changes = {}
+        for role, new in self.axes.items():
+            old = self.old_axes[role]
+            changes[role] = {
+                "length": int(new.size),
+                "old": [float(old[0]), float(old[-1])],
+                "new": [float(new[0]), float(new[-1])],
+                "old_unit": self.old_units[role],
+                "new_unit": self.units[role],
+                "max_abs_change": (float(np.max(np.abs(new - old)))
+                                   if self.old_units[role] == self.units[role] else None),
+            }
+        return {**self.to_record(), "changes": changes}
 
 
 class CalibrationSolverCatalog:
-    """管理 ``ext.calibration_solvers`` 扩展点及安全核对提交事务。"""
+    """管理 ext.calibration_solvers、候选验证和提交事务。"""
 
     def __init__(self, ctx: Any = None) -> None:
         self._ctx = ctx
@@ -59,10 +85,8 @@ class CalibrationSolverCatalog:
     def register_with_kernel(self, ctx: Any = None) -> None:
         if ctx is not None:
             self._ctx = ctx
-        if self._ctx is None or self._registered:
-            return
         ext = getattr(self._ctx, "extensions", None)
-        if ext is None:
+        if ext is None or self._registered:
             return
         ext.define_point(
             EXT_CALIBRATION_SOLVERS,
@@ -71,240 +95,193 @@ class CalibrationSolverCatalog:
         )
         self._registered = True
 
-    def list_solvers(self, *, available_only: bool = False) -> Tuple[Dict[str, Any], ...]:
-        ext = getattr(self._ctx, "extensions", None) if self._ctx is not None else None
+    def list_solvers(self, *, available_only: bool = False) -> tuple[dict, ...]:
+        ext = getattr(self._ctx, "extensions", None)
         if ext is None:
             return ()
-        items: List[Dict[str, Any]] = []
-        try:
-            descs = ext.list(EXT_CALIBRATION_SOLVERS, available_only=available_only)
-        except Exception:
-            descs = ()
-        for desc in descs:
-            meta = dict(getattr(desc, "metadata", None) or {})
-            items.append(
-                {
-                    "solver_id": str(getattr(desc, "contribution_id", "") or ""),
-                    "display_name": str(getattr(desc, "display_name", "") or ""),
-                    "description": str(getattr(desc, "description", "") or ""),
-                    "owner_plugin_id": str(getattr(desc, "owner_plugin_id", "") or ""),
-                    "version": str(getattr(desc, "version", "1.0") or "1.0"),
-                    "kind": str(meta.get("kind") or "momentum"),
-                    "available": bool(getattr(desc, "available", True)),
-                    "unavailable_reason": str(getattr(desc, "unavailable_reason", "") or ""),
-                }
-            )
+        items = []
+        for desc in ext.list(EXT_CALIBRATION_SOLVERS, available_only=available_only):
+            meta = desc.metadata or {}
+            schema = meta.get("schema")
+            items.append({
+                "solver_id": desc.contribution_id,
+                "display_name": desc.display_name or desc.contribution_id,
+                "description": desc.description,
+                "owner_plugin_id": desc.owner_plugin_id,
+                "version": desc.version,
+                "kind": str(meta.get("kind") or "momentum"),
+                "available": desc.available,
+                "unavailable_reason": desc.unavailable_reason,
+                "params_schema": schema.to_json_schema() if isinstance(schema, ParameterSchema) else None,
+            })
         return tuple(items)
 
     @staticmethod
-    def _source_generation_and_axes(data: Any, source_id: str) -> Tuple[int, Dict[str, np.ndarray], Dict[str, str]]:
-        snap = data.capture_view_data(scope="source_raw", include_source_transforms=False)
-        generation = int(getattr(snap, "data_generation", 0) or 0)
-        axes_map: Dict[str, np.ndarray] = {}
-        units_map: Dict[str, str] = {}
-        for ax in data.list_axes(source_id) or ():
-            role = str(getattr(ax, "role", "") or "").upper()
+    def _source(workspace, source_id):
+        for source in workspace.list_sources():
+            if source.source_id == source_id:
+                return source
+        raise BandScopeError(ErrorCode.SOURCE_NOT_FOUND, "目标数据源不存在，请重新选择。")
+
+    def _revisions(self, workspace, source_id):
+        crop = self._ctx.get_service(CROP_SELECTION_SERVICE_ID, required=False)
+        revisions = {}
+        for page in workspace.list_pages(source_id):
+            if page.source_id != source_id:
+                raise BandScopeError(ErrorCode.REVISION_CONFLICT, "页面与目标数据源不匹配。")
+            rev = None
+            if crop is not None:
+                snapshot = crop.get_selection_snapshot(page_id=page.page_id)
+                if not snapshot.get("ok") or snapshot.get("page_id") != page.page_id:
+                    raise BandScopeError(ErrorCode.INPUT_UNAVAILABLE, "无法核实目标页面的选区。")
+                rev = int(snapshot["revision"])
+            revisions[page.page_id] = (int(page.provenance.get("params_revision", 0)), rev)
+        return revisions
+
+    @staticmethod
+    def _axes(data, source_id):
+        axes, units = {}, {}
+        for axis in data.list_axes(source_id):
+            role = str(axis.role).upper()
             if role in ("X", "Y", "E"):
-                arr = np.array(getattr(ax, "values", ()), dtype=np.float64, copy=True)
-                arr.setflags(write=False)
-                axes_map[role] = arr
-                units_map[role] = str(getattr(ax, "unit", "") or "")
-        return generation, axes_map, units_map
+                values = np.array(axis.values, dtype=np.float64, copy=True)
+                values.setflags(write=False)
+                axes[role] = values
+                units[role] = str(axis.unit or "")
+        return axes, units
 
-    def solve_candidate(
-        self,
-        solver_id: str,
-        *,
-        source_id: str,
-        data: Any,
-        params: Optional[Mapping[str, Any]] = None,
-    ) -> CalibrationCandidate:
-        """运行外部定标求解器，返回待宿主核对与用户确认的候选坐标（零写入副作用）。"""
-        ext = getattr(self._ctx, "extensions", None) if self._ctx is not None else None
-        if ext is None:
-            raise BandScopeError(ErrorCode.PLUGIN_PROVIDER_MISSING, "扩展目录不可用。")
-        sid = str(solver_id or "").strip()
-        handle = ext.resolve(EXT_CALIBRATION_SOLVERS, sid)
-        desc = next(
-            (d for d in ext.list(EXT_CALIBRATION_SOLVERS, available_only=False) if d.contribution_id == sid),
-            None,
-        )
-        gen, cur_axes, cur_units = self._source_generation_and_axes(data, source_id)
-        request = {
-            "source_id": str(source_id),
-            "data_generation": gen,
-            "axes": cur_axes,
-            "units": dict(cur_units),
-            "params": copy.deepcopy(dict(params or {})),
-        }
-        raw = handle.invoke(request)
-        if not isinstance(raw, Mapping):
-            raise BandScopeError(
-                ErrorCode.OUTPUT_VALIDATION_FAILED,
-                f"定标求解器 {sid} 必须返回包含 axes/units/evidence 的字典。",
-            )
-        raw_axes = raw.get("axes")
-        if not isinstance(raw_axes, Mapping) or not raw_axes:
-            raise BandScopeError(
-                ErrorCode.OUTPUT_VALIDATION_FAILED,
-                f"定标求解器 {sid} 未返回任何候选坐标轴。",
-            )
-        parsed_axes: Dict[str, np.ndarray] = {}
-        for role_k, vals in raw_axes.items():
-            role = str(role_k).upper()
-            if role not in ("X", "Y", "E"):
-                continue
-            arr = np.asarray(vals, dtype=np.float64).reshape(-1)
+    def solve_candidate(self, solver_id: str, *, source_id: str, data: Any,
+                        page_id: Optional[str] = None, params: Optional[Mapping[str, Any]] = None
+                        ) -> CalibrationCandidate:
+        """不读焦点数据。轴和代次始终来自同一指定源，求解前后都核对。"""
+        handle = self._ctx.extensions.resolve(EXT_CALIBRATION_SOLVERS, solver_id)
+        desc = handle.descriptor
+        workspace = self._ctx.get_service(CORE_WORKSPACE)
+        source = self._source(workspace, source_id)
+        revisions = self._revisions(workspace, source_id)
+        if page_id is not None and page_id not in revisions:
+            raise BandScopeError(ErrorCode.PAGE_NOT_FOUND, "指定页面不属于目标数据源。")
+        old_axes, old_units = self._axes(data, source_id)
+        if params is not None and not isinstance(params, Mapping):
+            raise BandScopeError(ErrorCode.INVALID_PARAMS, "求解参数必须是键值映射。")
+        canonical = copy.deepcopy(dict(params or {}))
+        schema = desc.metadata.get("schema")
+        if isinstance(schema, ParameterSchema):
+            validation = schema.validate(canonical, data_shape=source.shape)
+            if not validation.ok:
+                raise BandScopeError(ErrorCode.INVALID_PARAMS, validation.error_message)
+            canonical = dict(validation.params)
+        if self._source(workspace, source_id).data_generation != source.data_generation:
+            raise BandScopeError(ErrorCode.REVISION_CONFLICT, "数据源已变化，请重新求解。")
+        # 回调可能替换字典或保留数组引用，禁止写穿预览和实际提交。
+        raw = handle.invoke({
+            "source_id": source_id, "page_id": page_id, "data_generation": source.data_generation,
+            "axes": {k: v.view() for k, v in old_axes.items()}, "units": dict(old_units),
+            "params": copy.deepcopy(canonical),
+        })
+        if not isinstance(raw, Mapping) or not isinstance(raw.get("axes"), Mapping) or not raw["axes"]:
+            raise BandScopeError(ErrorCode.OUTPUT_VALIDATION_FAILED, "求解器须返回至少一条候选坐标轴。")
+        axes = {}
+        for key, values in raw["axes"].items():
+            role = str(key).upper()
+            if role not in old_axes or role in axes:
+                raise BandScopeError(ErrorCode.OUTPUT_VALIDATION_FAILED, "候选轴须为不重复的 X、Y 或 E。")
+            try:
+                if np.iscomplexobj(values):
+                    raise ValueError("坐标不能含虚部")
+                arr = np.array(values, dtype=np.float64, copy=True)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise BandScopeError(ErrorCode.OUTPUT_VALIDATION_FAILED, f"候选轴 {role} 格式无效。") from exc
             arr.setflags(write=False)
-            parsed_axes[role] = arr
-        if not parsed_axes:
-            raise BandScopeError(
-                ErrorCode.OUTPUT_VALIDATION_FAILED,
-                f"定标求解器 {sid} 返回的轴角色无效（仅支持 X/Y/E）。",
-            )
-        raw_units = raw.get("units") if isinstance(raw.get("units"), Mapping) else {}
-        parsed_units = {str(k).upper(): str(v or "") for k, v in raw_units.items()}
-        kind = str(raw.get("kind") or ("energy" if set(parsed_axes) == {"E"} else "momentum"))
-        return CalibrationCandidate(
-            solver_id=sid,
-            provider_plugin_id=str(getattr(desc, "owner_plugin_id", "") or ""),
-            version=str(getattr(desc, "version", "1.0") or "1.0"),
-            kind=kind,
-            source_id=str(source_id),
-            expected_generation=gen,
-            axes=parsed_axes,
-            units=parsed_units,
-            evidence=copy.deepcopy(dict(raw.get("evidence") or {})),
+            axes[role] = arr
+        if any(not isinstance(raw.get(k, {}), Mapping) for k in ("units", "evidence")):
+            raise BandScopeError(ErrorCode.OUTPUT_VALIDATION_FAILED, "定标单位与依据须为键值映射。")
+        units = {str(k).upper(): v for k, v in raw.get("units", {}).items()}
+        if any(not isinstance(v, str) and v is not None for v in units.values()):
+            raise BandScopeError(ErrorCode.OUTPUT_VALIDATION_FAILED, "定标单位须为文本。")
+        kind = "energy" if set(axes) == {"E"} else "both" if "E" in axes else "momentum"
+        candidate = CalibrationCandidate(
+            solver_id=desc.contribution_id, provider_plugin_id=desc.owner_plugin_id,
+            version=desc.version, kind=str(raw.get("kind") or kind),
+            source_id=source_id, source_name=source.display_name, page_id=page_id,
+            expected_generation=int(source.data_generation), revisions=revisions, axes=axes,
+            units={r: units.get(r) or old_units[r] for r in axes},
+            evidence=copy.deepcopy(dict(raw.get("evidence", {}))), params=canonical,
+            old_axes=old_axes, old_units=old_units, handle=handle,
         )
+        self.check_target(candidate, workspace)
+        return candidate
 
-    def commit_candidate(
-        self,
-        candidate: CalibrationCandidate,
-        *,
-        confirmed: bool,
-        runtime: Any,
-        page_id: Optional[str] = None,
-    ) -> Dict[str, Any]:
-        """在用户明确确认、轴长匹配且数据代次未变的前提下，统一写入坐标、重映射选区并广播事件。"""
-        if not confirmed:
-            return {
-                "ok": False,
-                "code": ErrorCode.CANCELLED.value,
-                "message": "用户已取消定标，原始坐标与选区保持不变。",
-                "committed": False,
-            }
-        data = getattr(runtime, "_data", None)
-        workspace = getattr(runtime, "_workspace", None)
-        if data is None:
-            return {"ok": False, "code": ErrorCode.INPUT_UNAVAILABLE.value, "message": "数据服务不可用。"}
+    def check_target(self, candidate, workspace):
+        if not candidate.handle.is_valid():
+            raise BandScopeError(ErrorCode.STALE_INSTANCE, "求解器实例或授权已变化，请重新求解。")
+        source = self._source(workspace, candidate.source_id)
+        if source.data_generation != candidate.expected_generation:
+            raise BandScopeError(ErrorCode.REVISION_CONFLICT, "数据源已变化，请重新求解。",
+                                 details={"expected_generation": candidate.expected_generation,
+                                          "current_generation": source.data_generation})
+        if self._revisions(workspace, candidate.source_id) != candidate.revisions:
+            raise BandScopeError(ErrorCode.REVISION_CONFLICT, "受影响的页面或选区已变化，请重新预览。")
 
-        # 1) 核对数据代次
+    @staticmethod
+    def validate_axes(candidate):
+        for role, values in candidate.axes.items():
+            if values.ndim != 1 or not values.size or values.shape != candidate.old_axes[role].shape:
+                raise BandScopeError(ErrorCode.OUTPUT_VALIDATION_FAILED, f"候选轴 {role} 维度或长度不匹配。")
+            if not np.all(np.isfinite(values)):
+                raise BandScopeError(ErrorCode.OUTPUT_VALIDATION_FAILED, f"候选轴 {role} 含非有限值。")
+
+    def commit_candidate(self, candidate: CalibrationCandidate, *, confirmed: bool,
+                         runtime: Any, page_id: Optional[str] = None) -> dict:
+        """宿主确认后再次核对实例与目标。数据服务原子复核代次，负责页面和选区换算。"""
+        if confirmed is not True:
+            return {"ok": False, "code": ErrorCode.CANCELLED.value, "committed": False,
+                    "message": "用户已取消定标，原始坐标与选区保持不变。"}
         try:
-            cur_gen, old_axes, _old_units = self._source_generation_and_axes(data, candidate.source_id)
-        except Exception as exc:
-            return {"ok": False, "code": ErrorCode.INPUT_UNAVAILABLE.value, "message": f"无法读取目标数据源：{exc}"}
-        if cur_gen != int(candidate.expected_generation):
-            return {
-                "ok": False,
-                "code": ErrorCode.REVISION_CONFLICT.value,
-                "message": f"数据源在求解后已发生变化（代次 {candidate.expected_generation} -> {cur_gen}），已拒绝提交并保持原状态。",
-                "expected_generation": int(candidate.expected_generation),
-                "current_generation": cur_gen,
-                "committed": False,
-            }
+            if page_id is not None and page_id not in candidate.revisions:
+                raise BandScopeError(ErrorCode.PAGE_NOT_FOUND, "指定页面不属于目标数据源。")
+            self.validate_axes(candidate)
+            self.check_target(candidate, runtime._workspace)
+        except BandScopeError as exc:
+            return {**exc.to_receipt(), **exc.details, "committed": False}
 
-        # 2) 核对轴长与有限性
-        for role, new_vals in candidate.axes.items():
-            if role not in old_axes:
-                return {
-                    "ok": False,
-                    "code": ErrorCode.OUTPUT_VALIDATION_FAILED.value,
-                    "message": f"数据源不包含轴 {role}。",
-                    "committed": False,
-                }
-            if new_vals.ndim != 1 or new_vals.size != old_axes[role].size:
-                return {
-                    "ok": False,
-                    "code": ErrorCode.OUTPUT_VALIDATION_FAILED.value,
-                    "message": f"候选轴 {role} 长度 {new_vals.size} 与当前数据源轴长 {old_axes[role].size} 不一致，已保持原状态。",
-                    "committed": False,
-                }
-            if not np.all(np.isfinite(new_vals)):
-                return {
-                    "ok": False,
-                    "code": ErrorCode.OUTPUT_VALIDATION_FAILED.value,
-                    "message": f"候选轴 {role} 包含非有限值，已拒绝提交。",
-                    "committed": False,
-                }
-
-        # 3) 经宿主统一原位定标命令写入
-        cmd_kwargs: Dict[str, Any] = {
-            "source_id": candidate.source_id,
-            "units": {r: (candidate.units.get(r) or None) for r in candidate.axes},
-        }
-        if "X" in candidate.axes:
-            cmd_kwargs["x"] = candidate.axes["X"].tolist()
-        if "Y" in candidate.axes:
-            cmd_kwargs["y"] = candidate.axes["Y"].tolist()
-        if "E" in candidate.axes:
-            cmd_kwargs["e"] = candidate.axes["E"].tolist()
-
-        receipt = runtime._invoke_data_calibration(cmd_kwargs)
-        if not isinstance(receipt, Mapping) or not receipt.get("ok"):
-            return {
-                "ok": False,
-                "code": str((receipt or {}).get("code") or ErrorCode.INVALID_PARAMS.value),
-                "message": str((receipt or {}).get("message") or "定标写入失败。"),
-                "committed": False,
-            }
-
-        # 4) 重映射受影响页面的选区
-        remapped_pages: List[str] = []
-        page_ids: List[str] = []
-        if workspace is not None:
-            try:
-                page_ids = [
-                    str(getattr(p, "page_id", "") or "")
-                    for p in (workspace.list_pages(candidate.source_id) or ())
-                    if getattr(p, "page_id", None)
-                ]
-            except Exception:
-                page_ids = []
-        if page_id and str(page_id) not in page_ids:
-            page_ids.append(str(page_id))
-
-        new_coords_map = {role: np.asarray(vals, dtype=np.float64) for role, vals in candidate.axes.items()}
-        old_coords_map = {role: np.asarray(old_axes[role], dtype=np.float64) for role in candidate.axes}
-        crop_svc = None
-        if self._ctx is not None:
-            try:
-                crop_svc = self._ctx.get_service(CROP_SELECTION_SERVICE_ID, required=False)
-            except Exception:
-                crop_svc = None
-        if crop_svc is not None and page_ids:
-            try:
-                remap_res = crop_svc.remap_selections(page_ids, old_coords_map, new_coords_map)
-                if remap_res.get("ok"):
-                    remapped_pages = list(page_ids)
-            except Exception:
-                pass
-
-        # 5) 广播定标应用事件
         record = candidate.to_record()
-        payload = {
+        receipt = runtime._invoke_data_calibration({
             "source_id": candidate.source_id,
-            "solver_id": candidate.solver_id,
+            "expected_data_generation": candidate.expected_generation,
             "kind": candidate.kind,
-            "units": dict(candidate.units),
-            "evidence": copy.deepcopy(dict(candidate.evidence)),
-            "remapped_pages": remapped_pages,
-            "record": record,
+            "units": {r: u or None for r, u in candidate.units.items()},
+            "metadata": record,
+            **{role.lower(): values.tolist() for role, values in candidate.axes.items()},
+        })
+        if not receipt or receipt.get("code") in ("command_failed", "invalid_result", "write_unknown"):
+            return {"ok": False, "code": "write_unknown", "committed": None, "source_id": candidate.source_id,
+                    "message": "未收到可靠的定标回执，请先检查原数据源，勿重复提交。"}
+        if not receipt.get("ok"):
+            return {"ok": False, "code": receipt.get("code") or ErrorCode.INVALID_PARAMS.value,
+                    "message": receipt.get("message") or "定标写入失败。", "committed": False}
+
+        # 不重试已派发的写入。只有回读到新代次和目标坐标才报告提交完成。
+        try:
+            source = self._source(runtime._workspace, candidate.source_id)
+            axes, units = self._axes(runtime._data, candidate.source_id)
+            if source.data_generation == candidate.expected_generation or any(
+                not np.array_equal(axes[role], values) or units[role] != candidate.units[role]
+                for role, values in candidate.axes.items()
+            ):
+                raise ValueError("回读的代次、坐标或单位不符")
+        except Exception as exc:
+            return {"ok": False, "code": "write_unknown", "committed": None, "source_id": candidate.source_id,
+                    "message": f"定标已派发，无法核实结果，请检查原数据源，勿重复提交。{exc}"}
+
+        payload = {
+            "source_id": candidate.source_id, "page_id": candidate.page_id or page_id,
+            "solver_id": candidate.solver_id, "kind": candidate.kind,
+            "data_generation": int(source.data_generation),
+            "units": dict(candidate.units), "evidence": copy.deepcopy(dict(candidate.evidence)),
+            "remapped_pages": list(candidate.revisions), "record": record,
         }
         runtime._publish(EVENT_CALIBRATION_APPLIED, payload)
-        return {
-            "ok": True,
-            "code": ErrorCode.OK.value,
-            "message": f"定标求解器 {candidate.solver_id} 结果已提交。",
-            "committed": True,
-            **payload,
-        }
+        runtime._refresh_source_views(candidate.source_id)
+        return {"ok": True, "code": ErrorCode.OK.value, "status": "committed", "committed": True,
+                "message": "已将定标结果应用于原数据源。", **payload}

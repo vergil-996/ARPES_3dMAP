@@ -149,6 +149,21 @@ class DataSnapshot:
         object.__setattr__(self, "array", as_readonly(self.array))
         if self.mask is not None:
             object.__setattr__(self, "mask", as_readonly(self.mask))
+        # 旧切片提供者用 replace(snapshot, array=array.T)，连同旧维序一起复制。
+        # 仅在原形状、原维序和两条坐标均能证实此次转置时更新，方阵不作猜测。
+        meta = self.metadata or {}
+        if self.kind is DataKind.MAP_2D and meta.get("slice") and len(self.axes) == 2:
+            order = meta.get("array_axis_order")
+            old_shape = meta.get("result_shape")
+            if (isinstance(order, (tuple, list)) and tuple(order) in ((0, 1), (1, 0))
+                    and all(type(i) is int for i in order) and isinstance(old_shape, (tuple, list))
+                    and tuple(old_shape) == tuple(self.axes[i].values.size for i in order)
+                    and self.array.shape != tuple(old_shape) and self.array.shape == tuple(reversed(old_shape))):
+                layout = tuple(reversed(order))
+                object.__setattr__(self, "metadata", {
+                    **meta, "array_axis_order": layout, "result_shape": self.array.shape,
+                    "image_order": "yx" if layout == (1, 0) else "xy",
+                })
 
     def blocks(
         self,
@@ -300,6 +315,19 @@ class PreparedDatasetResult:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "array", as_readonly(self.array))
+
+
+@dataclass(frozen=True)
+class SpectralAnalysisRequest:
+    """ext.spectral_analyses 1.0 的只读输入。插件仍可按属性读取，不需构造请求。"""
+
+    analysis_id: str
+    page_id: str
+    page_kind: str
+    semantics: Mapping[str, Any]
+    snapshot: DataSnapshot
+    selection: Optional[Mapping[str, Any]] = None
+    params: Mapping[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

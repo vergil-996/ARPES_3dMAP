@@ -280,10 +280,19 @@ def axis_label_text(axis: Any, fallback: str = "") -> str:
     return label or unit or fallback
 
 
-def scan_label_text(scan: Any, fallback: str = "时间") -> str:
+def scan_label_text(scan: Any, fallback: str = "Delay") -> str:
     if scan is None:
         return fallback
     label = str(getattr(scan, "label", "") or "").strip()
+    # The host's built-in scan names are Chinese in the assignment metadata.
+    # A custom coordinate, even one with the same text, belongs to the user.
+    default_name = {
+        "time": ("时间", "Delay"),
+        "temperature": ("温度", "Temperature"),
+        "angle": ("角度", "Angle"),
+    }.get(getattr(scan, "scan_type", None))
+    if default_name and label == default_name[0]:
+        label = default_name[1]
     unit = str(getattr(scan, "unit", "") or "").strip()
     if label and unit:
         return f"{label} ({unit})"
@@ -348,6 +357,8 @@ def snapshot_coords(snapshot: Any) -> Dict[str, np.ndarray]:
 def normalize_curve_snapshot(snapshot: Any) -> Optional[Dict[str, Any]]:
     if not isinstance(snapshot, Mapping):
         return None
+    if snapshot.get("x_data") is None or snapshot.get("y_data") is None:
+        return None
     try:
         x_data = np.asarray(snapshot.get("x_data"), dtype=np.float64).ravel()
         y_data = np.asarray(snapshot.get("y_data"), dtype=np.float64).ravel()
@@ -380,9 +391,9 @@ def normalize_curve_snapshot(snapshot: Any) -> Optional[Dict[str, Any]]:
         result["x_axis_key"] = str(snapshot["x_axis_key"])
     if snapshot.get("recipe_id"):
         result["recipe_id"] = str(snapshot["recipe_id"])
-    for key in ("provenance_error", "source_path"):
+    for key in ("provenance_error", "source_path", "ylabel", "x_unit", "y_unit"):
         if key in snapshot:
-            result[key] = str(snapshot[key])
+            result[key] = str(snapshot[key] or "")
     return result
 
 
@@ -421,6 +432,15 @@ def normalize_curves(params: Any) -> Optional[Dict[str, Any]]:
     series = spec.get("series")
     if not isinstance(series, (list, tuple)) or not 1 <= len(series) <= MAX_CURVES:
         return None
+    policy = spec.get("x_match_policy", params.get("x_match_policy", "shared"))
+    if policy not in ("shared", "per_curve"):
+        return None
+    units = {}
+    for key in ("x_unit", "y_unit"):
+        declared = _text(spec.get(key))
+        if declared is None:
+            return None
+        units[key] = declared
     shared = None
     curves: List[Dict[str, Any]] = []
     for index, item in enumerate(series):
@@ -436,20 +456,31 @@ def normalize_curves(params: Any) -> Optional[Dict[str, Any]]:
             return None
         if not _finite_or_missing(y):
             return None
+        # Preserve the historical data-export label. Plotting determines
+        # separately whether this text came from the user.
         label = _text(item.get("label"), default=f"曲线 {index + 1}")
         if label is None:
             return None
+        if any(key in item and item[key] != value for key, value in units.items()):
+            return None
         if shared is None:
             shared = x
-        elif not np.array_equal(shared, x):
+        elif policy == "shared" and not np.array_equal(shared, x):
             return None
-        curves.append({"label": label, "y_data": [float(value) for value in y]})
+        curve = {"label": label, "y_data": y.tolist()}
+        if policy == "per_curve":
+            curve["x_data"] = x.tolist()
+        curves.append(curve)
     return {
+        **units,
         "xlabel": xlabel,
         "ylabel": ylabel,
-        "x": [float(value) for value in shared],
+        "x_axis_key": str(spec.get("x_axis_key") or ""),
+        "x_match_policy": policy,
+        "x": shared.tolist() if policy == "shared" else None,
         "series": curves,
-        "point_count": int(shared.size),
+        "point_count": int(shared.size) if policy == "shared" else None,
+        "point_counts": [len(curve["y_data"]) for curve in curves],
         "curve_count": len(curves),
     }
 
@@ -504,14 +535,19 @@ def normalize_map(params: Any) -> Optional[Dict[str, Any]]:
     return result
 
 
+def label_with_unit(label: str, unit: str) -> str:
+    if not unit or label.endswith((f"({unit})", f"（{unit}）")):
+        return label
+    return f"{label} ({unit})" if label else unit
+
+
 def curves_context(title: str, snapshot: Mapping[str, Any]) -> Dict[str, Any]:
-    x = [float(value) for value in snapshot["x"]]
     curves = [
         {
             "curve_id": f"plugin:{index + 1}",
             "label": str(item["label"]),
             "source_title": str(title or ""),
-            "x_data": list(x),
+            "x_data": list(item.get("x_data", snapshot["x"])),
             "y_data": list(item["y_data"]),
             "palette_slot": index,
             "is_base": index == 0,
@@ -521,8 +557,12 @@ def curves_context(title: str, snapshot: Mapping[str, Any]) -> Dict[str, Any]:
     return {
         "view": "1d_comparison",
         "title": str(title or ""),
-        "xlabel": str(snapshot["xlabel"]),
-        "ylabel": str(snapshot["ylabel"]),
+        "xlabel": label_with_unit(snapshot["xlabel"], snapshot.get("x_unit", "")),
+        "ylabel": label_with_unit(snapshot["ylabel"], snapshot.get("y_unit", "")),
+        "x_unit": snapshot.get("x_unit", ""),
+        "y_unit": snapshot.get("y_unit", ""),
+        "x_axis_key": snapshot.get("x_axis_key", ""),
+        "x_match_policy": snapshot.get("x_match_policy", "shared"),
         "declared_axis_labels": True,
         "curve_group": True,
         "curves": curves,
@@ -547,7 +587,7 @@ def map_context(title: str, snapshot: Mapping[str, Any]) -> Dict[str, Any]:
 
 
 def value_label_text(snapshot: Mapping[str, Any]) -> str:
-    label = str(snapshot.get("value_label") or "").strip() or "值"
+    label = str(snapshot.get("value_label") or "").strip() or "Value"
     unit = str(snapshot.get("value_unit") or "").strip()
     return f"{label}（{unit}）" if unit else label
 
@@ -751,7 +791,7 @@ def build_map_snapshot(
         rotation_deg=float(rotation_deg or 0.0),
         e_flipped=bool(e_flipped),
         z_rotated=bool(z_rotated),
-        metadata=dict(metadata or {}),
+        metadata={**dict(metadata or {}), "array_axis_order": (1, 0)},
     )
 
 

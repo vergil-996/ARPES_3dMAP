@@ -217,11 +217,18 @@ class CalibrationPhase4Tests(unittest.TestCase):
                 },
             ],
         }
+        # Geometry remapping also covers stored legacy regions that do not
+        # form a renderable crop chain (3-D followed by Y/X without collapse).
         page_receipt = workspace.create_page(
             "builtin:home", source_id=source_id, params=params, title="主页",
-            open_view=False, activate=True,
+            open_view=False, activate=False,
         )
         self.assertTrue(page_receipt.ok, page_receipt.message)
+        views_before = workspace.list_views()
+        invalid_chain = workspace.open_page_in_new_view(page_receipt.page_id)
+        self.assertFalse(invalid_chain.ok)
+        self.assertEqual(invalid_chain.code, "surface_unavailable")
+        self.assertEqual(workspace.list_views(), views_before)
         e_params = {
             "axis_interval": {
                 "axis_key": "E",

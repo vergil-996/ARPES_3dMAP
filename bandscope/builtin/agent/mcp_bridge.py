@@ -22,8 +22,6 @@ class WindowBridge(QObject):
         self.pair = pair
         self.report = report
         self.reading = False
-        self._completed = {}
-        self._client = None
 
     def open(self):
         self.stop()
@@ -34,8 +32,6 @@ class WindowBridge(QObject):
 
     def stop(self):
         self.server.close()
-        self._completed.clear()
-        self._client = None
         if self.socket:
             self.socket.abort()
             if self.socket:
@@ -52,44 +48,26 @@ class WindowBridge(QObject):
                 sock.deleteLater()
                 continue
             self.socket = sock
-            self.protocol = Protocol(self._authorize, self._report_tool)
+            self.protocol = Protocol(self._authorize, self.report)
             sock.setReadBufferSize(MAX_LINE + 1)
             sock.disconnected.connect(lambda s=sock: self._drop(s))
             sock.readyRead.connect(self._read)
             self._read()
 
-    def _report_tool(self, name, args, data):
-        self.report(name, args, data)
-        session = self.protocol.session if self.protocol is not None else None
-        hook = getattr(session, "on_reported", None)
-        if callable(hook):
-            try:
-                hook(name, args, data, self.protocol.client if self.protocol is not None else "")
-            except Exception:
-                pass
-
     def _authorize(self, client):
-        # Reconnects always require fresh local approval. Keep only the operation
-        # receipts of this grant, never a live session or its permissions.
+        # The local confirmation can process socket events. A late answer must
+        # never bind a disconnected client or a replacement connection.
+        sock = self.socket
         session = self.pair(client)
-        if session is not None:
-            lock = getattr(session, "lock_to_analysis", None)
-            if callable(lock):
-                lock()
-            scope = (client, session.sources, session.mode, session.directory)
-            if scope == self._client:
-                session.history.update(self._completed)
-            else:
-                self._completed.clear()
-            self._client = scope
+        if session is not None and (self.socket is not sock or sock is None):
+            session.revoke()
+            return None
         return session
 
     def _drop(self, sock):
         if self.socket is sock:
             self.socket = None
             if self.protocol and self.protocol.session:
-                if self.server.isListening():
-                    self._completed.update(self.protocol.session.history)
                 self.protocol.session.revoke()
             self.protocol = None
         sock.deleteLater()

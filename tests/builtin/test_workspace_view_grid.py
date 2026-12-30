@@ -59,10 +59,16 @@ class GridShapeTests(unittest.TestCase):
         self.assertEqual(grid_shape(5), (2, 3))
         self.assertEqual(grid_shape(6), (2, 3))
 
-    def test_more_than_the_limit_is_rejected(self):
+    def test_shape_grows_without_treating_legacy_constant_as_a_limit(self):
         self.assertEqual(MAX_VIEWS, 6)
-        with self.assertRaises(ValueError):
-            grid_shape(MAX_VIEWS + 1)
+        for count, shape in ((7, (3, 3)), (9, (3, 3)), (12, (3, 4)), (13, (4, 4)),
+                             (17, (4, 5)), (101, (10, 11)), (10001, (100, 101))):
+            self.assertEqual(grid_shape(count), shape)
+        for n in (10**20, 10**20 + 1):
+            rows, cols = grid_shape(n)
+            self.assertLess((rows - 1) * cols, n)
+            self.assertLessEqual(n, rows * cols)
+            self.assertIn(cols - rows, (0, 1))
 
 
 class _GridFixture(unittest.TestCase):
@@ -122,6 +128,81 @@ class _GridFixture(unittest.TestCase):
 
 
 class ViewGridLayoutTests(_GridFixture):
+    def test_extended_grid_covers_all_views_and_supports_drag_focus_and_close(self):
+        for count in (7, 9, 12, 13, 17, 37):
+            with self.subTest(count=count):
+                cells = entries(count)
+                cells[-1].title = "very long title " * 30
+                self.grid.set_views(cells, "v1")
+                self.app.processEvents()
+                rows, cols = grid_shape(count)
+                self.assertEqual(self.grid.active_view_id, "v1")
+                self.assertEqual(self.grid.visible_view_ids(), [item.view_id for item in cells])
+                self.assertEqual(self.grid.placeholder_count(), rows * cols - count)
+                rects = self.grid.placeholder_rects()
+                for entry in cells:
+                    key = entry.view_id
+                    cell = self.grid.cell_rect(key)
+                    self.assertTrue(self.grid.rect().contains(cell))
+                    self.assertFalse(any(cell.intersects(other) for other in rects))
+                    rects.append(cell)
+                    self.assertTrue(cell.contains(self.grid.body_rect(key)))
+                    header = self.grid._headers[key]
+                    self.assertTrue(cell.contains(header.geometry()))
+                    self.assertTrue(header.rect().contains(header.close_button.geometry()))
+                    self.assertEqual(self.grid.view_at(self.center_of(key)), key)
+                target = f"v{count}"
+                self.assertTrue(self.drop(VIEW_MIME, "v2", self.center_of(target)).isAccepted())
+                self.assertEqual(self.swapped[-1], ("v2", target))
+                self.press(self.grid._bodies[target])
+                self.assertEqual(self.clicked[-1], target)
+                self.grid._headers[target].close_button.click()
+                self.assertEqual(self.closed[-1], target)
+
+    def test_wide_shallow_grid_uses_available_width_before_scrolling(self):
+        self.grid.resize(900, 170)
+        self.grid.set_views(entries(13), "v7")
+        self.app.processEvents()
+        self.assertTrue(self.grid._row_scroll.isHidden())
+        self.assertEqual(self.grid.visible_view_ids(), self.grid.view_ids())
+        self.assertEqual(self.grid.cell_rect("v1").top(), self.grid.cell_rect("v7").top())
+        self.assertGreater(self.grid.cell_rect("v8").top(), self.grid.cell_rect("v7").top())
+
+    def test_tiny_grid_scroll_reaches_last_view_without_implicit_activation(self):
+        self.grid.resize(380, 240)
+        self.grid.set_views(entries(101), "v101")
+        self.app.processEvents()
+        scroll = self.grid._row_scroll
+        self.assertTrue(scroll.isVisible())
+        self.assertEqual(len(self.grid.view_ids()), 101)
+        self.assertIn("v101", self.grid.visible_view_ids())
+        seen = set()
+        for row in range(scroll.maximum() + 1):
+            scroll.setValue(row)
+            for key in self.grid.visible_view_ids():
+                rect = self.grid.cell_rect(key)
+                self.assertTrue(self.grid.rect().contains(rect))
+                self.assertFalse(rect.intersects(scroll.geometry()))
+                self.assertEqual(self.grid.view_at(self.center_of(key)), key)
+                seen.add(key)
+        self.assertEqual(seen, set(self.grid.view_ids()))
+        scroll.setValue(0)
+        self.assertEqual(self.grid.active_view_id, "v101")
+        self.assertEqual(self.clicked, [])
+        self.assertTrue(self.grid.set_zoomed(True))
+        self.assertTrue(scroll.isHidden())
+        self.assertEqual(self.grid.visible_view_ids(), ["v101"])
+        self.grid.set_zoomed(False)
+        self.assertIn("v101", self.grid.visible_view_ids())
+        self.grid.set_active_view("v1")
+        self.assertIn("v1", self.grid.visible_view_ids())
+        self.grid.resize(160, 120)
+        self.grid.set_views(entries(6), "v1")
+        self.app.processEvents()
+        self.assertTrue(scroll.isHidden())
+        for header in self.grid._headers.values():
+            self.assertTrue(header.rect().contains(header.close_button.geometry()))
+
     def test_row_major_fill_for_five_views(self):
         self.grid.set_views(entries(5), "v1")
         first_row = {self.grid.cell_rect(f"v{index}").top() for index in (1, 2, 3)}
@@ -917,6 +998,19 @@ class ViewRoundedCornerTests(_GridFixture):
             image.pixelColor(body.width() // 2, body.height() // 2), QColor(Qt.red)
         )
 
+    def test_deferred_frame_delete_preserves_new_frame_for_same_surface(self):
+        self.grid.set_views(entries(7), "v7")
+        surface = self._native_surface()
+        self.grid.attach_surface("v7", surface)
+        old = self.grid._frames[id(surface)]
+        self.grid.attach_surface("v7", None)
+        self.grid.attach_surface("v7", surface)
+        new = self.grid._frames[id(surface)]
+        self.assertIsNot(new, old)
+        QApplication.sendPostedEvents(old, QEvent.DeferredDelete)
+        self.assertIs(self.grid._frames[id(surface)], new)
+        self.assertTrue(new.is_focused())
+
     def test_native_surface_is_inset_further_and_gets_a_frame(self):
         self.grid.set_views(entries(2), "v1")
         plain = QWidget()
@@ -1153,6 +1247,22 @@ class ViewGridZoomTests(_GridFixture):
 
         self.assertEqual(list(self.grid._surfaces), ["v2"])
 
+    def test_explicit_zoom_target_does_not_steal_focus(self):
+        self.grid.set_views(entries(13), "v1")
+        surfaces = self._attach(13)
+        for target in ("v7", "v13"):
+            self.assertTrue(self.grid.set_zoomed(True, view_id=target))
+            self.grid.set_views(entries(13), "v1")
+            self.assertEqual(self.grid.active_view_id, "v1")
+            self.assertEqual(self.grid.visible_view_ids(), [target])
+            self.assertTrue(surfaces[target].isVisible())
+            self.assertTrue(surfaces["v1"].isHidden())
+            self.assertEqual(self.clicked, [])
+        self.grid.set_active_view("v3")
+        self.assertEqual(self.grid.visible_view_ids(), ["v3"])
+        self.assertFalse(self.grid.set_zoomed(False))
+        self.assertEqual(self.grid.visible_view_ids(), self.grid.view_ids())
+
     def test_zoom_follows_the_active_view(self):
         self.grid.set_views(entries(3), "v1")
         surfaces = self._attach(3)
@@ -1245,6 +1355,26 @@ class ViewGridZoomTests(_GridFixture):
 
 class ViewSurfaceOwnershipTests(_GridFixture):
     """一套渲染面只归一个视图：换主后旧键不能留着（按键隐藏会把它藏掉）。"""
+
+    def test_repeated_sync_does_not_multiply_layout_or_surface_connections(self):
+        from unittest.mock import patch
+        self.grid.set_views(entries(13), "v7")
+        stack = QStackedWidget(self.grid)
+        stack.addWidget(QWidget())
+        stack.addWidget(QWidget())
+        self.grid.attach_surface("v13", stack)
+        with patch.object(self.grid, "_relayout", wraps=self.grid._relayout) as layout:
+            for _ in range(13):
+                self.grid.attach_surface("v13", stack)
+            self.assertEqual(layout.call_count, 0)
+            stack.setCurrentIndex(1)
+            self.assertEqual(layout.call_count, 1)
+            self.grid.set_views(entries(12), "v7")
+            self.assertNotIn("v13", self.grid._surfaces)
+            self.assertTrue(stack.isHidden())
+            layout.reset_mock()
+            stack.setCurrentIndex(0)
+            self.assertEqual(layout.call_count, 0)
 
     def test_reattaching_the_same_widget_under_a_new_view_drops_the_old_key(self):
         self.grid.set_views(entries(1), "v1")

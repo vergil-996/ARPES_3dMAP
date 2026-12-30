@@ -875,6 +875,7 @@ class ContractFreezeTests(unittest.TestCase):
             topics,
             {
                 "shell.theme_changed",
+                "shell.language_changed",
                 "workspace.source_changed", "workspace.page_created", "workspace.page_updated",
                 "workspace.page_deleted", "workspace.view_opened", "workspace.view_closed",
                 "workspace.focus_changed",

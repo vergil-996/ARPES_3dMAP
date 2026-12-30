@@ -39,6 +39,7 @@ from bandscope.builtin.canvas.axis_title_controller import (
     AxisTitleState,
     RESTORE_DEFAULT_TEXT,
     axis_title_key,
+    volume_axis_defaults,
 )
 from bandscope.builtin.canvas.geometry2d import (
     Canvas2DMapper, CurveCanvasMapper, Map2DTransform, axis_fraction_array,
@@ -76,6 +77,7 @@ from bandscope.core.camera_pose import (
     vectors_from_pose as camera_vectors_from_pose,
     wrap_signed_degrees as camera_wrap_signed_degrees,
 )
+from bandscope.rendering.rotation_grid import rotation_grid, volume_clip
 from bandscope.ui.mpl_canvas import BandScopeFigureCanvas
 from bandscope.ui.surface_style import SURFACE_CORNER_RADIUS
 
@@ -777,6 +779,9 @@ class BuiltinSurface2D:
                 _LOGGER.debug("2D 画布圆角半径设置失败", exc_info=True)
         self.ax = self.figure.add_subplot(111)
         self.ax.set_facecolor(theme.CANVAS_BG)
+        margins = self.figure.subplotpars
+        self._plot_margins = (margins.left, margins.bottom, margins.right, margins.top)
+        self._resize_connection = self.canvas.mpl_connect("resize_event", self._fit_plot)
         self._tooltip = PlotCoordinateTooltip(
             self.canvas,
             self.ax,
@@ -1168,6 +1173,32 @@ class BuiltinSurface2D:
                 self._reset_axis_label(axis_key)
             else:
                 axis.set_label_coords(float(position[0]), float(position[1]))
+        self._fit_plot()
+
+    def _fit_plot(self, _event=None) -> None:
+        """刻度和轴标题的字号按点计算，缩小画布时按点留白，放大后恢复原边距。"""
+        if self._closed:
+            return
+        width, height = self.figure.get_size_inches() * 72
+        ticks = width >= 92 and height >= 56
+        labels = width >= 130 and height >= 80
+        # 过小的预览优先显示数据。保持轴范围、标题文本及自定义标题坐标不变。
+        for axis in (self.ax.xaxis, self.ax.yaxis):
+            axis.set_visible(ticks)
+            axis.label.set_visible(labels)
+        self.ax.title.set_visible(labels)
+        if not ticks:
+            self.figure.subplots_adjust(left=.04, bottom=.04, right=.96, top=.96)
+            return
+        left, bottom, right, top = self._plot_margins
+        # 刻度、间距和一行文字所需的最小空间，含首尾刻度超出图框的部分。
+        y_space = 50 if labels and self.ax.get_ylabel() else 32
+        x_space = 36 if labels and self.ax.get_xlabel() else 21
+        title_space = 20 if labels and self.ax.get_title() else 10
+        self.figure.subplots_adjust(
+            left=max(left, y_space / width), bottom=max(bottom, x_space / height),
+            right=min(right, 1 - 14 / width), top=min(top, 1 - title_space / height),
+        )
 
     @staticmethod
     def _axis_label(axis: Any, *, x: Optional[bool] = None) -> str:
@@ -1225,7 +1256,11 @@ class BuiltinSurface2D:
         self.enhancement = metadata.get("enhancement") or metadata.get("local_enhancement")
         cmap = str(metadata.get("colormap") or "magma")
         rgba = None
+        grid = rotation_grid(metadata)
+        picture = grid.samples.T if grid is not None else array
         fields = metadata.get("enhancement") or metadata.get("local_enhancement")
+        if grid is not None:
+            fields = grid.display_fields(fields)
         if isinstance(fields, Mapping):
             color = fields.get("color")
             alpha = fields.get("alpha")
@@ -1234,7 +1269,7 @@ class BuiltinSurface2D:
                     from bandscope.rendering.local_enhancement import display_rgba
 
                     candidate = display_rgba(np.asarray(color), np.asarray(alpha), cmap)
-                    if tuple(np.asarray(candidate).shape[:2]) == tuple(array.shape):
+                    if tuple(np.asarray(candidate).shape[:2]) == tuple(picture.shape):
                         rgba = candidate
                 except Exception:
                     rgba = None
@@ -1249,8 +1284,17 @@ class BuiltinSurface2D:
                 and np.array_equal(record["x_values"], x_values)
                 and np.array_equal(record["y_values"], y_values)):
             image = self.ax.images[0]
-            pixels = array if rgba is None else rgba
+            pixels = picture if rgba is None else rgba
             image.set_data(np.flipud(pixels) if e_flipped else pixels)
+            fill = record.pop("corner_fill", None)
+            if grid is not None:
+                record["corner_fill"] = grid.transform_image(
+                    image, flipped=e_flipped, cmap=cmap, fields=fields, fill=fill
+                )
+            else:
+                if fill is not None:
+                    fill.remove()
+                image.set_transform(self.ax.transData)
             if rgba is None:
                 image.autoscale()
             record.update(array=array.copy(), rgba=rgba, metadata=self.render_metadata,
@@ -1351,10 +1395,16 @@ class BuiltinSurface2D:
         from bandscope.rendering.drawing_geometry import unit_box_aspect
 
         aspect = unit_box_aspect(metadata_map.get("drawing_aspect"), x_arr, y_arr)
+        grid = rotation_grid(metadata_map)
         if rgba is not None:
-            draw_map_rgba(self.ax, rgba, transform, aspect=aspect, smoothing=resolved_smoothing)
+            image = draw_map_rgba(self.ax, rgba, transform, aspect=aspect, smoothing=resolved_smoothing)
         else:
-            draw_map_image(self.ax, data, transform, cmap=cmap, aspect=aspect, smoothing=resolved_smoothing)
+            picture = grid.samples.T if grid is not None else data
+            image = draw_map_image(self.ax, picture, transform, cmap=cmap, aspect=aspect, smoothing=resolved_smoothing)
+        if grid is not None:
+            self._map_record["corner_fill"] = grid.transform_image(
+                image, flipped=e_flipped, cmap=cmap, fields=self._map_record["enhancement"]
+            )
         if aspect != "auto" or metadata_map.get("hide_x_ticks"):
             # 自定义横轴标签的图也要显示真实纵坐标。图像翻转时刻度随像素一起反向。旋转不改变图框的两根基轴。
             for axis, values in ((self.ax.xaxis, x_arr),
@@ -1623,13 +1673,20 @@ class BuiltinSurface2D:
             self._tooltip.clear()
 
     def export_view_state(self) -> Dict[str, Any]:
-        return {
+        state = {
             "schema_version": 1,
             "surface": "2d",
             "e_flipped": bool(self._e_flipped),
             "z_rotated": bool(self._z_rotated),
             "rotation_deg": float(self._rotation_deg),
         }
+        if self._curve_zoom.available():
+            state["curve_zoom"] = {**self._curve_zoom.snapshot(), "scale": self._curve_zoom.state.scale}
+        return state
+
+    def restore_curve_limits(self, xlim, ylim) -> bool:
+        """旧配方只有轴限时也同步曲线缩放器，避免下一次滚轮跳回全窗。"""
+        return self._curve_zoom.restore_window((*xlim, *ylim))
 
     def restore_view_state(self, state: Mapping[str, Any]) -> None:
         if not isinstance(state, Mapping):
@@ -1659,11 +1716,17 @@ class BuiltinSurface2D:
             self._e_flipped = e_flipped
             self._z_rotated = z_rotated
             self._rotation_deg = rotation_deg
+            zoom = state.get("curve_zoom")
+            if isinstance(zoom, Mapping):
+                self._curve_zoom.restore_window(
+                    zoom.get("window"), requested=zoom.get("requested"), scale=zoom.get("scale")
+                )
 
     def dispose(self) -> None:
         if self._closed:
             return
         self._closed = True
+        self.canvas.mpl_disconnect(self._resize_connection)
         self._dispatch_sink = None
         self._escape_sink = None
         self._context_sink = None
@@ -1832,6 +1895,7 @@ class BuiltinSurface3D:
         self._focused = False
         self.geometry = VolumeGeometry(viewport_size=viewport_size)
         self._snapshot: Optional[DataSnapshot] = None
+        self._axis_defaults = volume_axis_defaults()
         self._overlay_items: Tuple[Any, ...] = ()
         self._opacity_multiplier: Optional[np.ndarray] = None
         self._dispatch_sink: Any = None
@@ -1880,6 +1944,9 @@ class BuiltinSurface3D:
         self._render_batch_quality: str = "exact"
         self._volume_render_count: int = 0
         self._plotter_render_count: int = 0
+        self._viewport_transform = None
+        self._viewport_scale = 1.0
+        self._viewport_resize_pending = False
 
         self._widget = QWidget()
         self._widget.setObjectName("canvas_3d_view")
@@ -1930,6 +1997,8 @@ class BuiltinSurface3D:
 
     def _teardown_native_backend(self) -> None:
         self._clear_native_boxes()
+        self._viewport_transform = None
+        self._viewport_scale = 1.0
         plotter = self.plotter
         observer_tag = self._camera_observer_tag
         self._camera_observer_tag = None
@@ -2203,7 +2272,13 @@ class BuiltinSurface3D:
         if not callable(reset):
             return
         try:
-            reset()
+            # A rotated actor's bounding box includes the invisible corners
+            # outside the clipping planes. Fit only the displayed window.
+            if rotation_grid(self.render_metadata) is not None:
+                ctx = self._render_context_for(self.geometry.shape)
+                reset(bounds=volume_clip(ctx["data_bounds"], ctx["spacing"]), render=False)
+            else:
+                reset()
         except Exception:
             pass
 
@@ -2315,8 +2390,46 @@ class BuiltinSurface3D:
         if not callable(renderer):
             return
         self._plotter_render_count += 1
+        self._layout_native_viewport()
         self._sync_projection_camera()
         renderer()
+
+    def _layout_native_viewport(self) -> None:
+        """Leave room for labels without modifying pose, lens or the world-space box."""
+        layout = getattr(getattr(self, "volume_session", None), "update_viewport_layout", None)
+        if not callable(layout) or not self.native_backend:
+            return
+        camera = self.plotter.camera
+        width, height = self.plotter.ren_win.GetSize()
+        if min(width, height) < 32:
+            return
+        scale = layout(width, height)
+        current = camera.GetUserTransform()
+        if current is not None and current != self._viewport_transform:
+            # Preserve transforms owned by the host or another tool.
+            self._viewport_scale = 1.0
+            self._viewport_transform = None
+            return
+        if scale == 1.0:
+            if current is not None:
+                camera.SetUserTransform(None)
+                self._viewport_transform = None
+        elif scale != self._viewport_scale or current is None:
+            from vtkmodules.vtkCommonTransforms import vtkTransform
+
+            transform = vtkTransform()
+            transform.Scale(scale, scale, 1.0)
+            camera.SetUserTransform(transform)
+            self._viewport_transform = transform
+        self._viewport_scale = scale
+
+    def _finish_native_resize(self) -> None:
+        self._viewport_resize_pending = False
+        if not self._closed and self.native_backend and self.plotter is not None:
+            try:
+                self._render_plotter()
+            except (AttributeError, RuntimeError, ValueError):
+                _LOGGER.exception("更新 3D 视口布局失败（view_id=%s）", self.view_id)
 
     def _sync_projection_camera(self) -> None:
         """让插件投影和拾取使用当前体渲染相机和 Qt 的逻辑像素尺寸。"""
@@ -2325,13 +2438,19 @@ class BuiltinSurface3D:
             return
         try:
             parallel = bool(camera.GetParallelProjection())
+            scale = getattr(self, "_viewport_scale", 1.0)
+            angle = float(camera.GetViewAngle())
+            if scale != 1.0:
+                # The VTK user transform multiplies both projected coordinates.
+                # Match its focal length in the analytical picker, not in the lens.
+                angle = math.degrees(2.0 * math.atan(math.tan(math.radians(angle) / 2.0) / scale))
             self.geometry.render_camera = Camera3D(
                 position=tuple(camera.position),
                 focal_point=tuple(camera.focal_point),
                 up=tuple(camera.up),
-                fov_deg=float(camera.GetViewAngle()),
+                fov_deg=angle,
                 projection="orthographic" if parallel else "perspective",
-                ortho_scale=2.0 * float(camera.GetParallelScale()),
+                ortho_scale=2.0 * float(camera.GetParallelScale()) / scale,
             )
             self.geometry.set_viewport_size(self._widget.width(), self._widget.height())
         except (AttributeError, TypeError, ValueError, RuntimeError):
@@ -2419,7 +2538,12 @@ class BuiltinSurface3D:
         try:
             if watched is not self._widget and watched is not self.plotter:
                 return False
-            from PyQt5.QtCore import QEvent
+            from PyQt5.QtCore import QEvent, QTimer
+
+            if event.type() == QEvent.Resize and self.native_backend and not self._viewport_resize_pending:
+                # QVTK updates the render-window size after the event filter.
+                self._viewport_resize_pending = True
+                QTimer.singleShot(0, self._finish_native_resize)
 
             if event.type() == QEvent.KeyPress and event.key() == Qt.Key_Escape:
                 if callable(self._escape_sink):
@@ -2515,9 +2639,11 @@ class BuiltinSurface3D:
         if kind is DataKind.VOLUME_4D:
             snapshot_frame = getattr(snapshot, "frame_index", None)
             snapshot_interval = getattr(snapshot, "time_interval", None)
+            if snapshot_frame is not None and snapshot_interval is not None:
+                raise ValueError("四维快照不能同时指定单帧和时间区间")
             if snapshot_frame is not None:
                 display_scope = "single_frame"
-                frame_index = int(snapshot_frame)
+                frame_index = snapshot_frame
             elif snapshot_interval is not None:
                 display_scope = "time_interval_sum"
                 time_interval = (float(snapshot_interval[0]), float(snapshot_interval[1]))
@@ -2530,6 +2656,7 @@ class BuiltinSurface3D:
         self._snapshot = snapshot
         metadata = getattr(snapshot, "metadata", None)
         self.render_metadata = dict(metadata) if isinstance(metadata, Mapping) else {}
+        self._axis_defaults = volume_axis_defaults(getattr(snapshot, "axes", ()), self.render_metadata)
         self.display_style = self.render_metadata.get("display_style")
         self.enhancement = (
             self.render_metadata.get("enhancement")
@@ -2702,7 +2829,6 @@ class BuiltinSurface3D:
             _LOGGER.debug("3D 显示面应用相机位姿失败", exc_info=True)
 
     _THREE_D_AXIS_KEYS = ("X", "Y", "E")
-    _THREE_D_AXIS_DEFAULTS = ("Kx", "Ky", "E (eV)")
 
     @staticmethod
     def _validated_domain(full_shape: Any, bounds: Any, shape: Tuple[int, ...]):
@@ -2753,16 +2879,12 @@ class BuiltinSurface3D:
                 coords[role] = values
         return coords or None
 
-    def _three_d_axis_titles_for_render(self) -> Tuple[str, str, str]:
-        defaults = dict(zip(self._THREE_D_AXIS_KEYS, self._THREE_D_AXIS_DEFAULTS))
-        try:
-            from bandscope.rendering.render_core import VisualEngine
+    def volume_axis_titles(self) -> Dict[str, str]:
+        """Defaults for the currently displayed coordinates, before user overrides."""
+        return dict(self._axis_defaults)
 
-            titles = tuple(str(value) for value in VisualEngine.DEFAULT_3D_AXIS_TITLES)
-            if len(titles) == len(self._THREE_D_AXIS_KEYS):
-                defaults = dict(zip(self._THREE_D_AXIS_KEYS, titles))
-        except Exception:
-            pass
+    def _three_d_axis_titles_for_render(self) -> Tuple[str, str, str]:
+        defaults = self.volume_axis_titles()
         page_id = str(self._page_id or "")
         if not page_id:
             return tuple(defaults[axis] for axis in self._THREE_D_AXIS_KEYS)
@@ -2838,10 +2960,13 @@ class BuiltinSurface3D:
                 domain = validated
         data_bounds, full_shape = domain
         coords = provided.get("core_coords")
+        axes = provided.get("core_axes")
         if not isinstance(coords, Mapping) or not all(
             role in coords for role in self._THREE_D_AXIS_KEYS
         ):
             coords = self._snapshot_coords(snapshot)
+            axes = None
+        self._axis_defaults = volume_axis_defaults(axes or getattr(snapshot, "axes", ()), metadata)
         spacing = self._normalise_spacing(provided.get("spacing"), full_shape)
         return {
             "core_coords": dict(coords) if isinstance(coords, Mapping) else None,
@@ -2861,19 +2986,26 @@ class BuiltinSurface3D:
         self._apply_native_volume(render=True, quality="exact")
 
     def preview_volume_rotation(self, angle: float) -> bool:
-        """Keep the last sampled grid while the dial moves, as in 1.x."""
+        """Use the native lattice while dragging. Recompute moving masks when needed."""
         session = self.volume_session
         if not self.native_backend or not getattr(session, "active", False):
+            return False
+        if (self.render_metadata.get("crop_regions_applied")
+                or (self.enhancement or {}).get("active")):
             return False
         actor = session.volume
         try:
             from bandscope.core.display_style import effective_volume_quality
             from bandscope.rendering.render_core import configure_volume_quality
 
-            if self._rotation_preview_actor is None:
-                self._rotation_preview_actor = (actor, actor.GetOrigin(), actor.GetOrientation())
-            actor.SetOrigin(*session.grid.GetCenter())
-            actor.SetOrientation(0.0, 0.0, float(angle) - self.rotation_deg)
+            native_grid = rotation_grid(self.render_metadata) is not None or not self.rotation_deg
+            if native_grid and hasattr(session, "rotate_grid"):
+                session.rotate_grid(float(angle))
+            else:
+                if self._rotation_preview_actor is None:
+                    self._rotation_preview_actor = (actor, actor.GetOrigin(), actor.GetOrientation())
+                actor.SetOrigin(*session.grid.GetCenter())
+                actor.SetOrientation(0.0, 0.0, float(angle) - self.rotation_deg)
             effective_quality = (
                 effective_volume_quality(self._quality_config, self._display_smoothing)
                 if self._has_explicit_smoothing
@@ -2911,9 +3043,16 @@ class BuiltinSurface3D:
             levels = (0.0, 50.0, 100.0)
         opac_mode = str(style.get("opacity_mode") or "linear")
         cmap = str(self.render_metadata.get("colormap") or "magma")
-        volume_data = self._rotate_display_volume(np.asarray(volume))
-        display_fields = self._enhancement_fields_for(volume_data)
-        render_context = self._render_context_for(tuple(int(size) for size in np.asarray(volume_data).shape))
+        grid = rotation_grid(self.render_metadata)
+        render_context = self._render_context_for(tuple(int(size) for size in np.asarray(volume).shape))
+        if grid is None:
+            volume_data = self._rotate_display_volume(np.asarray(volume))
+            display_fields = self._enhancement_fields_for(volume_data)
+        else:
+            volume_data = grid.samples
+            display_fields = grid.display_fields(self.enhancement)
+            if display_fields is None:
+                display_fields = self._enhancement_fields_for(volume_data)
         from bandscope.core.display_style import effective_volume_quality
 
         effective_quality = (
@@ -2938,6 +3077,11 @@ class BuiltinSurface3D:
                 "opacity_multiplier": self._opacity_multiplier,
                 "render": False,
             }
+            if grid is not None:
+                bounds = render_context["data_bounds"]
+                kwargs["data_bounds"] = grid.source_bounds(bounds)
+                kwargs["clip_ranges"] = volume_clip(bounds, render_context["spacing"])
+                kwargs["rotation_angle"] = grid.angle
             if display_fields is not None:
                 kwargs["display_fields"] = display_fields
                 kwargs["display_token"] = int(getattr(self, "_display_token", 1) or 1)
@@ -3323,12 +3467,50 @@ class BuiltinSurface3D:
             except Exception:
                 pass
 
+    def _primitive_mesh(self, item):
+        """点、折线和裁到体边界的平面共用当前体的物理轴、中心与间距。"""
+        import vtk
+
+        if isinstance(item, Plane3D):
+            boundary = self.geometry.plane_boundary(item.origin, item.normal)
+            if len(boundary) < 3:
+                return None
+            positions = self.geometry.render_center + boundary * self.geometry.render_span
+        else:
+            points = (item.data_xyz,) if isinstance(item, Point3D) else item.points
+            positions = [self._render_point_for_data(point) for point in points]
+            if any(point is None for point in positions):
+                return None
+        mesh = vtk.vtkPolyData()
+        vertices = vtk.vtkPoints()
+        vertices.SetDataTypeToDouble()
+        for position in positions:
+            vertices.InsertNextPoint(*position)
+        mesh.SetPoints(vertices)
+        count = len(positions)
+        cells = vtk.vtkCellArray()
+        if count == 1:
+            cells.InsertNextCell(1, (0,))
+            mesh.SetVerts(cells)
+        elif isinstance(item, Plane3D) and item.style.fill:
+            for i in range(1, count - 1):
+                cells.InsertNextCell(3, (0, i, i + 1))
+            mesh.SetPolys(cells)
+        else:
+            indices = list(range(count))
+            if isinstance(item, Plane3D):
+                indices.append(0)
+            cells.InsertNextCell(len(indices), indices)
+            mesh.SetLines(cells)
+        return mesh
+
     def _sync_native_boxes(self) -> None:
         # 复用 VTK 盒框线框与按盒框尺寸缩放的球体手柄；输入仍由画布统一分派。
         items = [
             item
             for item in self._overlay_items
-            if isinstance(item, (Box3D, Handle3D, Label3D)) and item.style.visible
+            if isinstance(item, (Box3D, Handle3D, Label3D, Point3D, Polyline3D, Plane3D))
+            and item.style.visible and item.style.alpha > 0
         ]
         if not items or self.plotter is None:
             self._clear_native_boxes()
@@ -3398,7 +3580,28 @@ class BuiltinSurface3D:
             current[key] = actor
 
         for item in items:
-            if isinstance(item, Handle3D):
+            if isinstance(item, (Point3D, Polyline3D, Plane3D)):
+                mesh = self._primitive_mesh(item)
+                if mesh is None:
+                    continue
+                key = (type(item), item.id)
+                actor = self._box_props.get(key)
+                if actor is None:
+                    actor = vtk.vtkActor()
+                    actor.SetMapper(vtk.vtkPolyDataMapper())
+                    actor.PickableOff()
+                    renderer.AddViewProp(actor)
+                actor.GetMapper().SetInputData(mesh)
+                prop = actor.GetProperty()
+                prop.LightingOff()
+                prop.SetColor(*to_rgb(item.style.color))
+                prop.SetOpacity(item.style.alpha)
+                prop.SetLineWidth(item.style.line_width)
+                if isinstance(item, Point3D):
+                    prop.SetPointSize(max(1., 2. * item.hit_radius_px))
+                    prop.RenderPointsAsSpheresOn()
+                current[key] = actor
+            elif isinstance(item, Handle3D):
                 point = self._render_point_for_data(item.data_xyz)
                 if point is None:
                     continue
@@ -3477,7 +3680,7 @@ class BuiltinSurface3D:
                 self.intro_overlay.base_size = self._voxel_edge()
                 self.intro_overlay.clear(render=False)
                 for item in self._overlay_items:
-                    if isinstance(item, ParticleCloud3D):
+                    if isinstance(item, ParticleCloud3D) and item.style.visible and item.style.alpha > 0:
                         center = self.geometry.render_center.astype(np.float32)
                         span = self.geometry.render_span.astype(np.float32)
                         cloud = replace(

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from typing import Any, Callable, Dict, Mapping, Optional
 
+from PyQt5.QtCore import QLocale
 from PyQt5.QtWidgets import QComboBox, QDoubleSpinBox, QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
 from bandscope.ui import theme
@@ -50,6 +51,7 @@ class EdcSettingsPanel(QWidget):
         row.addWidget(self.combo_mode, 1)
 
         self.box_step = QDoubleSpinBox(self)
+        self.box_step.setLocale(QLocale.c())
         self.box_step.setObjectName("edc_waterfall_step_box")
         self.box_step.setFixedHeight(28)
         self.box_step.setDecimals(4)

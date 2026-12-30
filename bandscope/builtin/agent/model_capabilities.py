@@ -2,7 +2,7 @@
 """Model capability presets, strict validation, and non-sensitive override storage.
 
 Pure Python (no Qt, no network, no credentials).  All UI controls, system prompt
-assembly, Chat Completions transport, tool gating, and session records read the
+assembly, API transports, tool gating, and session records read the
 same immutable ``ModelCapabilities`` snapshot resolved here.
 """
 from __future__ import annotations
@@ -10,14 +10,18 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import dataclass, replace
-from typing import Any, Dict, FrozenSet, Mapping, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, FrozenSet, Mapping, Optional, Tuple
 from urllib.parse import urlsplit
 
 from .tools import Rejected
 
+if TYPE_CHECKING:
+    from .provider_catalog import ModelInfo
+
 SETTINGS_KEY = "model_capabilities_v1"
 SCHEMA_VERSION = 1
 
+SUPPORTED_APIS = ("openai-completions", "openai-responses", "anthropic-messages")
 DEEPSEEK_HOST = "api.deepseek.com"
 DEEPSEEK_DEFAULT_MODEL = "deepseek-flash"
 LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1")
@@ -62,7 +66,7 @@ PRESET_LABELS = {
     "text_only": "纯文字（无工具）",
 }
 
-_TERMINAL_PATHS = ("/chat/completions", "/models")
+_TERMINAL_PATHS = ("/chat/completions", "/responses", "/messages", "/models")
 
 
 class CapabilityError(Rejected):
@@ -83,13 +87,12 @@ def _format_host(host: str) -> str:
 
 
 def validate_endpoint(endpoint: str) -> Any:
-    """Validate a Chat Completions base URL and return ``urlsplit`` result.
+    """Validate a model service base URL and return ``urlsplit`` result.
 
     Rules:
     - HTTPS for remote hosts; HTTP only for loopback (localhost / 127.0.0.1 / ::1).
     - No userinfo, query string, or fragment.
-    - Base URL must not repeat or include terminal resource paths
-      (``/chat/completions`` or ``/models``).
+    - Base URL must not include terminal resource paths.
     - Preserves custom path prefixes and their case.
     """
     if not isinstance(endpoint, str):
@@ -162,6 +165,16 @@ def is_official_deepseek(endpoint: str) -> bool:
     return scheme == "https" and host == DEEPSEEK_HOST and port in (None, 443)
 
 
+def is_minimax_m4(endpoint: str, model: str) -> bool:
+    """Only match the official OpenAI-compatible M4 endpoint, never a lookalike proxy."""
+    if model != "MiniMax-M4":
+        return False
+    try:
+        return normalize_endpoint(endpoint) in ("https://api.minimax.cn/v1", "https://api.minimax.io/v1")
+    except Rejected:
+        return False
+
+
 def is_local_endpoint(endpoint: str) -> bool:
     try:
         host = (urlsplit(str(endpoint or "")).hostname or "").lower()
@@ -175,18 +188,25 @@ def recipient_id(provider_id: str, endpoint: str) -> Tuple[str, str]:
     return (str(provider_id or ""), normalize_endpoint(endpoint))
 
 
+def recipient_digest(provider_id: str, endpoint: str, api: str = "openai-completions") -> str:
+    """Separate wire protocols while preserving existing Chat session keys."""
+    pid, canon = recipient_id(provider_id, endpoint)
+    suffix = "" if api == "openai-completions" else f"\n{api}"
+    return hashlib.sha256(f"{pid}\n{canon}{suffix}".encode("utf-8")).hexdigest()[:24]
+
+
 def provider_digest(provider_id: str) -> str:
     return hashlib.sha256(f"provider:{provider_id}".encode("utf-8")).hexdigest()[:24]
 
 
-def scope_key(provider_id: str, endpoint: str, model: str) -> str:
-    """Stable digest key for ``(provider_id, canonical_endpoint, case_sensitive_model)``."""
+def scope_key(provider_id: str, endpoint: str, model: str, api: str = "openai-completions") -> str:
+    """Stable model capability key preserving existing Chat overrides."""
     canon = normalize_endpoint(endpoint)
     model_id = str(model or "").strip()
-    payload = json.dumps(
-        [str(provider_id or ""), canon, model_id],
-        ensure_ascii=False, separators=(",", ":"),
-    ).encode("utf-8")
+    parts = [str(provider_id or ""), canon, model_id]
+    if api != "openai-completions":
+        parts.append(api)
+    payload = json.dumps(parts, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(payload).hexdigest()[:32]
 
 
@@ -218,6 +238,8 @@ class ModelCapabilities:
     max_retries: int = 2
     overridden_fields: FrozenSet[str] = frozenset()
     tested_status: str = "untested"
+    # Ephemeral for the current tool chain only. Never persisted in overrides or summaries.
+    replay_tool_reasoning: bool = False
 
     def effective_context(self, user_context: int) -> int:
         base = int(user_context)
@@ -360,6 +382,52 @@ def auto_preset_for(endpoint: str) -> str:
     return "deepseek" if is_official_deepseek(endpoint) else "generic"
 
 
+_KIMI_CHAT = {
+    "https://api.moonshot.cn/v1", "https://api.moonshot.ai/v1",
+    "https://api.kimi.com/coding/v1", "https://api.kimi.ai/coding/v1",
+}
+_GLM_CHAT = {
+    f"https://{host}/api/{route}paas/v4"
+    for host in ("open.bigmodel.cn", "api.z.ai") for route in ("", "coding/")
+}
+_MINIMAX_MESSAGES = {
+    f"https://{host}/anthropic"
+    for host in ("api.minimax.cn", "api.minimaxi.com", "api.minimax.io", "api-us.minimax.io")
+}
+
+
+def _auto_defaults(endpoint: str, model: str, api: str, info: Optional[ModelInfo]) -> ModelCapabilities:
+    """Start with protocol defaults, then apply known model limits and vendor features."""
+    chat = api == "openai-completions"
+    preset = auto_preset_for(endpoint) if chat else "generic"
+    base = _preset_defaults(preset, endpoint, model, auto_matched=True)
+    if info is not None:
+        context, output = info.context_window, info.max_output_tokens
+        base = replace(
+            base,
+            vision=info.vision,
+            image_role="tool" if preset == "deepseek" else "user",
+            context_window=min(MAX_CONTEXT, max(MIN_CONTEXT, context)) if context else None,
+            max_output_tokens=min(MAX_OUTPUT_TOKENS, max(MIN_OUTPUT_TOKENS, output)) if output else None,
+        )
+    # models.dev's reasoning flag alone doesn't define accepted effort levels.
+    try:
+        canon = normalize_endpoint(endpoint)
+    except Rejected:
+        return base
+    if chat and (canon in _KIMI_CHAT or canon in _GLM_CHAT):
+        base = replace(base, replay_tool_reasoning=True)
+        if canon in _KIMI_CHAT and model in ("kimi-k3.2-flash", "kimi-k3", "kimi-k3.1-pro", "kimi-k3.1-pro-highspeed"):
+            levels = EFFORT_LEVELS[1:] if model == "kimi-k3.2-flash" else ("low", "high", "max")
+            base = replace(base, reasoning_format="effort", effort_levels=levels)
+    native_mini = (api == "anthropic-messages" and canon.removesuffix("/v1") in _MINIMAX_MESSAGES
+                   and model in ("MiniMax-M4", "MiniMax-M4-Highspeed", "MiniMax-M3.1-Flash"))
+    if native_mini or (chat and is_minimax_m4(endpoint, model)):
+        base = replace(base, vision=True, image_role="user", reasoning_format="effort",
+                       effort_levels=EFFORT_LEVELS[1:])
+    return base
+
+
 def validate_capabilities(caps: ModelCapabilities, *, user_context: Optional[int] = None) -> ModelCapabilities:
     """Strictly validate all capability fields and cross-field constraints."""
     if caps.preset not in CONCRETE_PRESETS:
@@ -498,9 +566,10 @@ def resolve_capabilities(
     override: Optional[Mapping[str, Any]] = None,
     *,
     user_context: Optional[int] = None,
+    api: str = "openai-completions",
+    model_info: Optional[ModelInfo] = None,
 ) -> ModelCapabilities:
     """Resolve effective capabilities: auto preset -> explicit preset -> field overrides."""
-    auto_preset = auto_preset_for(endpoint)
     requested_preset = "auto"
     raw_fields: Dict[str, Any] = {}
     if override is not None:
@@ -514,7 +583,14 @@ def resolve_capabilities(
         raw_fields = _parse_override_fields(override.get("fields"))
 
     if requested_preset == "auto":
-        base = _preset_defaults(auto_preset, endpoint, model, auto_matched=True)
+        base = _auto_defaults(endpoint, model, api, model_info)
+        if model_info is not None:
+            if raw_fields.get("tool_calling") is False:
+                base = replace(base, vision=False)
+            window = raw_fields.get("context_window", base.context_window) or MAX_CONTEXT
+            if base.max_output_tokens is not None:
+                base = replace(base, max_output_tokens=min(base.max_output_tokens, window - 1,
+                                                           (user_context or MAX_CONTEXT) - 1))
     else:
         base = _preset_defaults(requested_preset, endpoint, model, auto_matched=False)
 
@@ -546,13 +622,15 @@ def build_override(
     model: str,
     *,
     user_context: Optional[int] = None,
+    api: str = "openai-completions",
+    model_info: Optional[ModelInfo] = None,
 ) -> Dict[str, Any]:
     """Validate and compact an override dict containing only differences from the preset."""
     if not isinstance(preset, str) or preset not in PRESETS:
         raise CapabilityError("invalid_capabilities", field="preset", message=f"未知预设：{preset}")
     parsed = _parse_override_fields(fields)
-    effective_preset = auto_preset_for(endpoint) if preset == "auto" else preset
-    base = _preset_defaults(effective_preset, endpoint, model, auto_matched=(preset == "auto"))
+    base = resolve_capabilities("", endpoint, model, {"preset": preset}, user_context=user_context,
+                                api=api, model_info=model_info)
 
     diff: Dict[str, Any] = {}
     for key, value in parsed.items():
@@ -566,7 +644,8 @@ def build_override(
     candidate = {"preset": preset, "fields": diff}
     # Validate the resolved result (including raw parsed fields to catch explicit conflicts like json + stream_usage=True)
     raw_candidate = {"preset": preset, "fields": parsed}
-    resolve_capabilities("", endpoint, model, raw_candidate, user_context=user_context)
+    resolve_capabilities("", endpoint, model, raw_candidate, user_context=user_context,
+                         api=api, model_info=model_info)
     return candidate
 
 
@@ -685,17 +764,18 @@ class CapabilityStore:
         self._ensure_loaded()
         return self._load_error
 
-    def _raw_entry(self, provider_id: str, endpoint: str, model: str) -> Tuple[str, Optional[Dict[str, Any]]]:
+    def _raw_entry(self, provider_id: str, endpoint: str, model: str, api: str) -> Tuple[str, Optional[Dict[str, Any]]]:
         self._ensure_loaded()
-        key = scope_key(provider_id, endpoint, model)
+        key = scope_key(provider_id, endpoint, model, api)
         if key in self._memory:
             return key, self._memory[key]
         if self._load_error is not None:
             raise self._load_error
         return key, self._entries.get(key)
 
-    def get_override(self, provider_id: str, endpoint: str, model: str) -> Optional[Dict[str, Any]]:
-        _key, entry = self._raw_entry(provider_id, endpoint, model)
+    def get_override(self, provider_id: str, endpoint: str, model: str, *,
+                     api: str = "openai-completions") -> Optional[Dict[str, Any]]:
+        _key, entry = self._raw_entry(provider_id, endpoint, model, api)
         if entry is None:
             return None
         return {
@@ -710,18 +790,12 @@ class CapabilityStore:
         model: str,
         *,
         user_context: Optional[int] = None,
+        api: str = "openai-completions",
+        model_info: Optional[ModelInfo] = None,
     ) -> ModelCapabilities:
-        self._ensure_loaded()
-        key = scope_key(provider_id, endpoint, model)
-        if key in self._memory:
-            entry = self._memory[key]
-            return resolve_capabilities(provider_id, endpoint, model, entry, user_context=user_context)
-        if self._load_error is not None:
-            raise self._load_error
-        entry = self._entries.get(key)
-        if entry is None:
-            return resolve_capabilities(provider_id, endpoint, model, None, user_context=user_context)
-        return resolve_capabilities(provider_id, endpoint, model, entry, user_context=user_context)
+        _, entry = self._raw_entry(provider_id, endpoint, model, api)
+        return resolve_capabilities(provider_id, endpoint, model, entry, user_context=user_context,
+                                    api=api, model_info=model_info)
 
     def save_override(
         self,
@@ -733,13 +807,17 @@ class CapabilityStore:
         *,
         persist: bool = True,
         user_context: Optional[int] = None,
+        api: str = "openai-completions",
+        model_info: Optional[ModelInfo] = None,
     ) -> ModelCapabilities:
         self._ensure_loaded()
         if persist and self._load_error is not None:
             raise self._load_error
-        candidate = build_override(preset, fields, endpoint, model, user_context=user_context)
-        caps = resolve_capabilities(provider_id, endpoint, model, candidate, user_context=user_context)
-        key = scope_key(provider_id, endpoint, model)
+        candidate = build_override(preset, fields, endpoint, model, user_context=user_context,
+                                   api=api, model_info=model_info)
+        caps = resolve_capabilities(provider_id, endpoint, model, candidate, user_context=user_context,
+                                    api=api, model_info=model_info)
+        key = scope_key(provider_id, endpoint, model, api)
         record = {
             "provider_ref": provider_digest(provider_id),
             "preset": candidate["preset"],
@@ -761,9 +839,9 @@ class CapabilityStore:
         self.revision += 1
         return caps
 
-    def reset_override(self, provider_id: str, endpoint: str, model: str) -> bool:
+    def reset_override(self, provider_id: str, endpoint: str, model: str, *, api: str = "openai-completions") -> bool:
         self._ensure_loaded()
-        key = scope_key(provider_id, endpoint, model)
+        key = scope_key(provider_id, endpoint, model, api)
         removed = False
         if key in self._memory:
             self._memory.pop(key, None)
@@ -809,6 +887,7 @@ class CapabilityStore:
 
 __all__ = [
     "SETTINGS_KEY",
+    "SUPPORTED_APIS",
     "SCHEMA_VERSION",
     "DEEPSEEK_HOST",
     "DEEPSEEK_DEFAULT_MODEL",
@@ -836,6 +915,7 @@ __all__ = [
     "is_official_deepseek",
     "is_local_endpoint",
     "recipient_id",
+    "recipient_digest",
     "provider_digest",
     "scope_key",
     "auto_preset_for",

@@ -3,6 +3,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from bandscope.kernel import projects
 from bandscope.kernel.lifecycle import KernelRuntime
@@ -33,6 +34,86 @@ INSTALLED_SOURCE = TRIAL_V1_SOURCE.replace('return "v1"', 'return "installed"')
 
 
 class ProjectStoreTests(unittest.TestCase):
+    @staticmethod
+    def initial_manifest(pid, entry="entry:CustomPlugin"):
+        return json.dumps(dict(manifest_version=2, id=pid, name="新建作品", version="0.2.0",
+                               api_version="2.0", requires_app=">=2.3.0,<3.0.0", entry_point=entry,
+                               description="测试", action_access={"version":1, "actions":{}}),
+                          ensure_ascii=False)
+
+    def test_initial_revision_contains_only_requested_manifest_and_entry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = projects.ProjectStore(Path(tmp) / "work")
+            for pid, entry in (("first", "entry:NewTool"), ("nested", "pkg.widget:Panel")):
+                content = self.initial_manifest(pid, entry)
+                folder = store.root / pid
+                actual = []
+                write = projects._atomic_write
+
+                def check_stage(path, data):
+                    if path.relative_to(store.root).parts[0].startswith(".create-"):
+                        self.assertFalse(folder.exists())
+                        actual.append(path.name)
+                    return write(path, data)
+
+                with patch.object(projects, "_atomic_write", check_stage):
+                    result = store.create_from_manifest(pid, content)
+                self.assertEqual(actual.count("plugin.json"), 1)
+                self.assertEqual(result.revision, 1)
+                self.assertEqual(store.revisions(pid)[0].digest, result.project_digest)
+                self.assertEqual(store.file_digest(pid, "plugin.json"), result.digest)
+                self.assertEqual(store.read_file(pid, "plugin.json"), content.encode("utf8"))
+                module, symbol = entry.split(":")
+                rel = module.replace(".", "/") + ".py"
+                self.assertIn("class " + symbol + "(BandScopePlugin):", (folder / rel).read_text("utf8"))
+                self.assertEqual(set(store.list_files(pid)), {"plugin.json", rel, "README.md"})
+                self.assertTrue(store.check(pid).ok)
+                with self.assertRaises(projects.ProjectError) as exc:
+                    store.create_from_manifest(pid, content)
+                self.assertEqual(exc.exception.code, "exists")
+                self.assertEqual(len(store.revisions(pid)), 1)
+
+    def test_initial_failure_cannot_publish_a_partial_tree_or_erase_competitor(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = projects.ProjectStore(Path(tmp) / "work")
+            folder = store.root / "first"
+            content = self.initial_manifest("first")
+            write = projects._atomic_write
+
+            def disk_full(path, data):
+                if path.name == "entry.py":
+                    raise OSError("controlled write failure")
+                return write(path, data)
+
+            with patch.object(projects, "_atomic_write", disk_full), self.assertRaises(projects.ProjectError):
+                store.create_from_manifest("first", content)
+            self.assertFalse(folder.exists())
+            self.assertFalse(list(store.root.iterdir()))
+
+            def competing_write(path, data):
+                if path.name == "plugin.json":
+                    folder.mkdir()
+                    (folder / "other.txt").write_bytes(b"other")
+                return write(path, data)
+
+            with patch.object(projects, "_atomic_write", competing_write), self.assertRaises(projects.ProjectError):
+                store.create_from_manifest("first", content)
+            self.assertEqual((folder / "other.txt").read_bytes(), b"other")
+            self.assertEqual(list(folder.iterdir()), [folder / "other.txt"])
+            self.assertFalse(store.revisions("first"))
+
+    def test_snapshot_failure_after_new_project_is_an_uncertain_write(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = projects.ProjectStore(Path(tmp) / "work")
+            content = self.initial_manifest("first")
+            with patch.object(store, "_write_index", side_effect=OSError("index full")), \
+                    self.assertRaises(projects.ProjectError) as exc:
+                store.create_from_manifest("first", content)
+            self.assertEqual(exc.exception.code, "write_unknown")
+            self.assertTrue(exc.exception.details["executed"])
+            self.assertFalse(exc.exception.details["retryable"])
+            self.assertEqual(store.read_file("first", "plugin.json"), content.encode("utf8"))
+
     def test_create_check_read_write_conflict_and_delete(self):
         with tempfile.TemporaryDirectory() as tmp:
             store = projects.ProjectStore(Path(tmp) / "projects")
@@ -148,6 +229,32 @@ class ProjectStoreTests(unittest.TestCase):
                 store.import_folder(reserved)
             self.assertEqual(reserved_ctx.exception.code, "reserved")
 
+    def test_draft_publish_rechecks_authority_and_does_not_replace_concurrent_project(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            source = write_plugin(base / "source", "draft.copy")
+            store = projects.ProjectStore(base / "projects")
+            target = store.root / "draft.copy"
+
+            def revoke():
+                self.assertFalse(target.exists())
+                raise PermissionError("grant withdrawn")
+
+            with self.assertRaises(PermissionError):
+                store.import_folder(source, before_publish=revoke)
+            self.assertEqual(list(store.root.iterdir()), [])
+
+            def create_other():
+                target.mkdir()
+                (target / "keep").write_text("other session", encoding="utf8")
+
+            with self.assertRaises(projects.ProjectError) as conflict:
+                store.import_folder(source, before_publish=create_other)
+            self.assertEqual(conflict.exception.code, "exists")
+            self.assertEqual(list(store.root.iterdir()), [target])
+            self.assertEqual((target / "keep").read_text(encoding="utf8"), "other session")
+            self.assertTrue((source / "plugin.json").is_file())
+
     def test_check_does_not_import_plugin_code(self):
         with tempfile.TemporaryDirectory() as tmp:
             store = projects.ProjectStore(Path(tmp) / "projects")
@@ -209,6 +316,44 @@ class TrialManagerTests(unittest.TestCase):
                 self.assertIsNone(kernel.services.lookup("svc.trial"))
             finally:
                 kernel.shutdown()
+
+    def test_failed_third_trial_restores_second_exactly_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            pid = "p.recovery"
+            project = self._make_project(base / "projects", pid, TRIAL_V1_SOURCE)
+            kernel = KernelRuntime(data_root=base / "data")
+            self.addCleanup(kernel.shutdown)
+            trials = TrialManager(kernel)
+            manifest_path = project.path / "plugin.json"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+            def update(version, entry):
+                manifest["version"] = version
+                manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+                (project.path / "entry.py").write_text(entry, encoding="utf-8")
+
+            update("0.1.0", TRIAL_V1_SOURCE)
+            self.assertTrue(trials.load(project.path).ok)
+            update("0.2.0", TRIAL_V2_SOURCE)
+            good = trials.reload(pid)
+            self.assertTrue(good.ok)
+            update("0.3.0", TRIAL_V2_SOURCE + "        raise ValueError('failed trial')\n")
+            failed = trials.reload(pid)
+            self.assertFalse(failed.ok)
+            self.assertTrue(failed.restored_previous)
+            self.assertEqual(failed.status, trials.status(pid))
+            self.assertEqual(failed.status.version, "0.2.0")
+            self.assertEqual(failed.status.content_sha256, good.status.content_sha256)
+            self.assertEqual(kernel.active_instance(pid).version, "0.2.0")
+            self.assertEqual(kernel.services.lookup("svc.trial").marker(), "v2")
+            self.assertEqual(json.loads(manifest_path.read_text(encoding="utf-8"))["version"], "0.3.0")
+            self.assertTrue(trials.restore_previous(pid).ok)
+            self.assertFalse(trials.restore_previous(pid).ok)
+            self.assertEqual(kernel.services.lookup("svc.trial").marker(), "v1")
+            self.assertFalse(trials.status(pid).failure)
+            trials.end(pid)
+            kernel.shutdown()
 
     def test_trial_static_failure_and_digest_mismatch_keep_old_instance(self):
         with tempfile.TemporaryDirectory() as tmp:

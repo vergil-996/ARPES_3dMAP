@@ -206,6 +206,9 @@ class TaskRecord:
     record_version: int = 2
     operations: list = field(default_factory=list)
     retry_state: dict = field(default_factory=dict)
+    # Host-side cancellation decisions survive model changes to step labels.
+    skipped_steps: list = field(default_factory=list)
+    reply_locale: str = ""
 
     def to_dict(self):
         out = {
@@ -224,6 +227,8 @@ class TaskRecord:
             "criteria": [item.to_dict() if isinstance(item, Criterion) else dict(item)
                          for item in self.criteria],
             "steps": [dict(item) if isinstance(item, dict) else item for item in self.steps],
+            "skipped_steps": [dict(item) for item in self.skipped_steps if isinstance(item, dict)],
+            "reply_locale": self.reply_locale,
             "evidence": [dict(item) if isinstance(item, dict) else item for item in self.evidence],
             "usage": dict(self.usage),
             "pending": [dict(item) if isinstance(item, dict) else item for item in self.pending],
@@ -290,6 +295,9 @@ class TaskRecord:
             deliverables=list(_list(data.get("deliverables"))),
             criteria=criteria,
             steps=list(_list(data.get("steps"))),
+            skipped_steps=[dict(item) for item in _list(data.get("skipped_steps"))
+                           if isinstance(item, dict) and isinstance(item.get("action"), str)],
+            reply_locale=data.get("reply_locale") if data.get("reply_locale") in ("zh", "en", "de") else "",
             evidence=list(_list(data.get("evidence"))),
             usage=usage,
             pending=list(_list(data.get("pending"))),

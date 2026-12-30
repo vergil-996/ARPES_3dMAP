@@ -460,7 +460,7 @@ class Flow7OfficialPluginTests(unittest.TestCase):
         # build packages once
         dist = self.tmp_root / "dist"
         packages = {
-            pid: build_plugin_package(pid, dist, app_version="2.0.0") for pid in PLUGIN_IDS
+            pid: build_plugin_package(pid, dist) for pid in PLUGIN_IDS
         }
         runtime, _receipt, window = self.boot(name="lifecycle", show=True)
         manager = runtime.plugin_manager()

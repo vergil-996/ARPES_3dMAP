@@ -1134,19 +1134,28 @@ class PathSliceProvider:
         snapshot, sample, model, meta = compute_path_model(
             page, data, self.sampler, sampler_catalog=self.sampler_catalog,
             snapshot_resolver=self._snapshot_resolver,
+            denoise_pipeline=self._denoise_service(),
         )
         calibration = meta["calibration"]
         buffer = io.BytesIO()
         np.savez(
             buffer,
-            k=np.asarray(sample.k, dtype=np.float32),
-            E=np.asarray(sample.energy, dtype=np.float32),
-            intensity=np.asarray(sample.intensity, dtype=np.float32),
+            k=np.asarray(snapshot.axes[0].values, dtype=np.float64),
+            E=np.asarray(snapshot.axes[1].values, dtype=np.float64),
+            intensity=np.asarray(snapshot.array.T, dtype=np.float32),
+            source_id=np.asarray([snapshot.source_id]),
+            page_id=np.asarray([snapshot.page_id]),
+            data_generation=np.asarray([snapshot.data_generation]),
+            E_unit=np.asarray([snapshot.axes[1].unit]),
+            path_k_trim=np.asarray(snapshot.metadata["path_k_trim"], dtype=np.int32),
+            path_e_trim=np.asarray(snapshot.metadata["path_e_trim"], dtype=np.int32),
             path_nodes=np.asarray([[node.x, node.y] for node in model.nodes], dtype=np.float64),
             path_node_names=np.asarray([node.label for node in model.nodes]),
             path_node_k=np.asarray(sample.node_k, dtype=np.float64),
             path_thickness=np.asarray([style.thickness for style in model.segments], dtype=np.float64),
-            path_segment_ranges=np.asarray(sample.segment_ranges, dtype=np.int32),
+            path_segment_ranges=np.asarray(
+                [(row["start"], row["stop"]) for row in _path_segment_range_entries(sample)], dtype=np.int32
+            ),
             path_show_guides=np.asarray([bool(model.show_guides)]),
             path_show_labels=np.asarray([bool(model.show_labels)]),
             path_coordinate_mode=np.asarray(["physical" if calibration.calibrated else "index"]),

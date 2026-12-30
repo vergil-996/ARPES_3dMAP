@@ -70,8 +70,11 @@ class MatelabInstallerDownloadTests(unittest.TestCase):
             sha256=digest,
         )
         with tempfile.TemporaryDirectory() as tmp:
+            partial = Path(tmp) / (INSTALLER_NAME + ".part")
+            partial.write_bytes(b"existing")
             path, actual = client.download_installer(asset, destination_dir=Path(tmp))
             self.assertEqual(Path(path).read_bytes(), payload)
+            self.assertEqual(partial.read_bytes(), b"existing")
         self.assertEqual(actual, digest)
         self.assertEqual(refreshes, [True])
         self.assertEqual(len(requests), 1)

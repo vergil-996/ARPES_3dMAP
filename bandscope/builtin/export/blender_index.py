@@ -16,6 +16,7 @@ import datetime
 import json
 import os
 from pathlib import Path
+import sys
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 import uuid
 
@@ -42,8 +43,31 @@ def _norm_path(path: Any) -> str:
     return os.path.normcase(os.path.normpath(resolved))
 
 
+def _storage(ctx: Any):
+    getter = getattr(ctx, "get_service", None)
+    return getter("kernel.storage_paths", required=False) if callable(getter) else None
+
+
+def blender_log_path(ctx: Any, operation: str) -> Path:
+    storage = _storage(ctx)
+    if storage is not None:
+        root = Path(storage.path("logs"))
+    elif getattr(sys, "_MEIPASS", None):
+        from PyQt5.QtCore import QStandardPaths
+        root = Path(QStandardPaths.writableLocation(QStandardPaths.AppLocalDataLocation)) / "logs"
+    else:
+        root = Path.cwd() / ".local" / "logs"
+    return root / f"blender-{operation}-{datetime.datetime.now():%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:8]}.log"
+
+
 def default_blender_index_path(ctx: Any = None) -> Path:
-    """优先使用插件 ``data_dir``（测试环境自动隔离），否则回退到本机用户数据目录。"""
+    """索引保存在数据根，工程与资产始终留在用户选定的位置。"""
+    override = os.environ.get("BANDSCOPE_BLENDER_INDEX_PATH", "").strip()
+    if override:
+        return Path(override)
+    storage = _storage(ctx)
+    if storage is not None:
+        return Path(storage.path("blender_index"))
     if ctx is not None:
         try:
             data_dir = getattr(ctx, "data_dir", None)
@@ -51,9 +75,6 @@ def default_blender_index_path(ctx: Any = None) -> Path:
             data_dir = None
         if data_dir:
             return Path(data_dir) / INDEX_FILENAME
-    override = os.environ.get("BANDSCOPE_BLENDER_INDEX_PATH", "").strip()
-    if override:
-        return Path(override)
     local_app = os.environ.get("LOCALAPPDATA", "").strip()
     if local_app:
         return Path(local_app) / "BandScope" / "plugin-data" / "builtin.export" / INDEX_FILENAME
@@ -156,6 +177,8 @@ class BlenderProjectIndexStore:
 
     def __init__(self, path: Optional[Path] = None, ctx: Any = None) -> None:
         self.path = Path(path) if path is not None else default_blender_index_path(ctx)
+        managed = path is None and not os.environ.get("BANDSCOPE_BLENDER_INDEX_PATH", "").strip()
+        self._check_data = getattr(_storage(ctx), "check_data", None) if managed else None
         self._loaded = False
         self._groups: List[Dict[str, str]] = []
         self._expanded: Dict[str, bool] = {}
@@ -266,6 +289,12 @@ class BlenderProjectIndexStore:
                 current = by_id[current]["parent_id"]
 
     def _save(self) -> None:
+        if self._check_data:
+            try:
+                self._check_data()
+            except (OSError, ValueError) as exc:
+                self._loaded = False
+                raise OSError("Blender 索引所在的用户数据目录不可用，请重新定位。") from exc
         payload = {
             "version": INDEX_VERSION,
             "groups": [dict(g) for g in self._groups],

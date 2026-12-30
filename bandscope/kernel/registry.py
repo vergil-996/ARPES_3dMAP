@@ -22,6 +22,7 @@ from bandscope.contracts.errors import (
     CoreServiceFatalError,
     ErrorCode,
     ExtensionPointNotFoundError,
+    NotAuthorizedError,
     StalePluginInstanceError,
     VersionIncompatibleError,
 )
@@ -407,7 +408,9 @@ class ManagedExtensionCatalog:
         *,
         on_change: Optional[Callable[[Mapping[str, Any]], None]] = None,
         logger: Optional[logging.Logger] = None,
+        access: Any = None,
     ) -> None:
+        self._access = access
         self._lock = threading.RLock()
         self._in_flight_cond = threading.Condition(self._lock)
         self._points: Dict[str, _ManagedPointRecord] = {}
@@ -792,6 +795,9 @@ class ManagedExtensionCatalog:
                 if point_id is None or rec.point_id == str(point_id)
             ]
             descriptors = [self._evaluate_contribution(rec) for rec in records]
+        if self._access is not None:
+            descriptors = [d for d in descriptors
+                           if self._access.allows_extension(d.owner_plugin_id, d.contribution_id)]
         if available_only:
             descriptors = [d for d in descriptors if d.available]
         descriptors.sort(key=lambda item: (item.point_id, item.contribution_id))
@@ -828,6 +834,10 @@ class ManagedExtensionCatalog:
         bound_point_rec = point_rec
         bound_contrib_rec = contrib_rec
         caller_plugin = _sealed_caller_plugin_id(caller) or ""
+        allowed = (self._access.capture(desc.owner_plugin_id, cid)
+                   if self._access is not None else lambda: True)
+        if not allowed():
+            raise NotAuthorizedError("此入口无权调用该扩展。")
 
         class _ControlledHandle:
             __slots__ = ()
@@ -853,6 +863,8 @@ class ManagedExtensionCatalog:
                 return bound_contrib_token
 
             def is_valid(self) -> bool:
+                if not allowed():
+                    return False
                 try:
                     guard()
                 except StalePluginInstanceError:
@@ -888,6 +900,8 @@ class ManagedExtensionCatalog:
                 **kwargs: Any,
             ) -> Any:
                 guard()
+                if not allowed():
+                    raise NotAuthorizedError("该扩展的调用授权已失效。")
                 with catalog._lock:
                     cur_point = catalog._points.get(pid)
                     cur_contrib = catalog._contributions.get((pid, cid))
@@ -916,19 +930,27 @@ class ManagedExtensionCatalog:
                     in_val = cur_point.input_validator
                     out_val = cur_point.output_validator
 
-                validated_request = in_val(request) if in_val is not None else request
-                inv_ctx = ExtensionInvocationContext(
-                    caller_plugin_id=caller_plugin,
-                    point_id=pid,
-                    contribution_id=cid,
-                    cancel=cancel,
-                    progress=progress,
-                    metadata=dict(bound_contrib_rec.metadata),
-                )
-                tracked = catalog._enter_in_flight(
-                    (bound_contrib_rec.owner_plugin_id, bound_point_rec.owner_plugin_id)
-                )
+                    # 和暂停判断共用临界区。两端校验均可能进入插件代码。
+                    tracked = catalog._enter_in_flight(
+                        (bound_contrib_rec.owner_plugin_id, bound_point_rec.owner_plugin_id, caller_plugin)
+                    )
                 try:
+                    check_cancel = getattr(cancel, "raise_if_cancelled", None)
+                    if callable(check_cancel):
+                        check_cancel()
+                    validated_request = in_val(request) if in_val is not None else request
+                    inv_ctx = ExtensionInvocationContext(
+                        caller_plugin_id=caller_plugin,
+                        point_id=pid,
+                        contribution_id=cid,
+                        cancel=cancel,
+                        progress=progress,
+                        metadata=dict(bound_contrib_rec.metadata),
+                    )
+                    if callable(check_cancel):
+                        check_cancel()
+                    if not self.is_valid():
+                        raise StalePluginInstanceError(f"扩展贡献 {pid}/{cid} 输入校验期间已失效。")
                     with caller_scope(bound_contrib_rec.owner_plugin_id or None):
                         output = _invoke_contribution_handler(
                             bound_contrib_rec.handler,
@@ -936,17 +958,19 @@ class ManagedExtensionCatalog:
                             inv_ctx,
                             kwargs,
                         )
+                    if callable(check_cancel):
+                        check_cancel()
+                    if not self.is_valid():
+                        raise StalePluginInstanceError(f"扩展贡献 {pid}/{cid} 在执行期间已失效。")
+                    if out_val is not None:
+                        output = out_val(output)
+                    if callable(check_cancel):
+                        check_cancel()
+                    if not self.is_valid():
+                        raise StalePluginInstanceError(f"扩展贡献 {pid}/{cid} 输出校验期间已失效。")
+                    return output
                 finally:
                     catalog._exit_in_flight(tracked)
-
-                # 返回前复核提供者是否仍处于同一有效实例代次
-                if not self.is_valid():
-                    raise StalePluginInstanceError(
-                        f"扩展贡献 {pid}/{cid} 在执行期间已停用或重载，结果已作废。"
-                    )
-                if out_val is not None:
-                    output = out_val(output)
-                return output
 
             def __repr__(self) -> str:
                 return f"ControlledContributionHandle({pid!r}, {cid!r}, owner={bound_contrib_rec.owner_plugin_id!r})"

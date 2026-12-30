@@ -14,6 +14,7 @@ from bandscope.contracts.services import (
     EVENT_KERNEL_PLUGIN_ACTIVATED,
     EVENT_KERNEL_PLUGIN_DEACTIVATED,
     EVENT_KERNEL_PLUGIN_RELOADED,
+    EVENT_WORKSPACE_PAGE_DELETED,
     EXT_AGENT_TOOLS,
     EXT_UI_SLOTS,
     EXT_VOLUME_DISPLAY_HOOKS,
@@ -27,6 +28,7 @@ PLUGIN_ID = "builtin.persistence"
 PLUGIN_VERSION = "2.0.0"
 
 SLOT_SAVE_RECIPE = "builtin.persistence:menu_save_recipe"
+SLOT_SAVE_SOURCE_RECIPE = "builtin.persistence:menu_save_source_recipe"
 SLOT_LOAD_RECIPE = "builtin.persistence:menu_load_recipe"
 SLOT_RECOMPUTE_RESTORED_EFFECT = "builtin.persistence:menu_recompute_restored_effect"
 
@@ -80,14 +82,14 @@ def _show_feedback(
         pass
 
 
-def _choose_save_path(parent: Any = None) -> str:
+def _choose_save_path(parent: Any = None, *, title: str = "保存视图配方") -> str:
     try:
         from bandscope.ui.file_dialogs import RememberingFileDialog
     except Exception:
         return ""
     path, _selected = RememberingFileDialog.getSaveFileName(
         parent,
-        "保存视图配方",
+        title,
         "",
         "BandScope 视图复现文件 (*.bsview.json);;JSON 文件 (*.json)",
     )
@@ -370,11 +372,51 @@ class PersistencePlugin(BandScopePlugin):
     def service(self) -> Optional[PersistenceService]:
         return self._service
 
+    def _source_recipe_action(self, ctx: PluginContext):
+        """Only an explicit page-tree action can select all pages of one source."""
+        from PyQt5.QtWidgets import QAction
+
+        service = self._service
+        workspace = ctx.get_service(CORE_WORKSPACE, required=False)
+        if service is None or workspace is None:
+            return None
+        sid = workspace.active_source_id()
+        source = next((s for s in workspace.list_sources() if s.source_id == sid), None)
+        if not sid or source is None:
+            return None
+        page_ids = tuple(p.page_id for p in workspace.list_pages(sid))
+        if not page_ids:
+            return None
+        scope = (sid, source.data_generation, page_ids)
+        label = source.display_name or "当前数据源"
+        title = f"保存「{label}」全部 {len(page_ids)} 页的配方"
+        action = QAction(title.replace("&", "&&") + "…")
+        action.setObjectName(SLOT_SAVE_SOURCE_RECIPE)
+        action.setToolTip("包含该数据源的后台页面、已打开视图、空槽和放大状态。载入时追加到现有工作区。")
+
+        def save(_checked=False):
+            path = _choose_save_path(title=title)
+            if not path:
+                return
+            receipt = service._save_document(path, source_scope=scope)
+            _show_feedback(ctx, receipt.ok, receipt.message, receipt.placeholder_page_ids)
+
+        action.triggered.connect(save)
+        return action
+
     def activate(self, ctx: PluginContext) -> None:
         self._ctx = ctx
         service = PersistenceService(ctx)
         self._service = service
         ctx.register_service(CORE_PERSISTENCE, service, version=SERVICE_CONTRACT_VERSION)
+        ctx.contribute(
+            EXT_UI_SLOTS,
+            SlotContribution(
+                item_id=SLOT_SAVE_SOURCE_RECIPE,
+                slot_id="page_tree.context_menu",
+                action_factory=self._source_recipe_action,
+            ),
+        )
         # 1.x：视图右键菜单不常驻保存/载入配方；仅在 3D 复现冻结效果页显示重算入口。
         ctx.contribute(
             EXT_UI_SLOTS,
@@ -392,16 +434,21 @@ class PersistencePlugin(BandScopePlugin):
             AgentToolContribution(
                 tool_id="builtin.persistence:save_recipe",
                 title="保存视图配方",
-                description_plain="把当前工作区的页面、来源与视口保存为 Schema 8 视图配方文件；缺插件页面无损写回原始载荷。",
+                description_plain="保存指定单页及其祖先、来源和相关视口的 Schema 8 配方。其他同级页面不包含在内。"
+                                  "整组保存请在页面树右键选择保存该数据源全部页面的配方。",
                 command_id=COMMAND_SAVE_RECIPE,
                 parameters_schema={
                     "type": "object",
-                    "properties": {"target_path": {"type": "string", "description": "配方文件路径"}},
-                    "required": ["target_path"],
+                    "properties": {
+                        "target_path": {"type": "string", "minLength": 1,
+                                        "description": "配方文件名，如 demo.bsview.json。对话中只填文件名。"},
+                        "page_id": {"type": "string", "minLength": 1, "description": "获准保存的目标页面 ID"},
+                    },
+                    "required": ["target_path", "page_id"],
                     "additionalProperties": False,
                 },
-                op_class=AuthorizationClass.PROJECT_EDIT,
-                examples=("把当前视图配方保存到 recipes/demo.bsview.json",),
+                op_class=AuthorizationClass.EXPORT,
+                examples=("把选中页面的配方保存到 demo.bsview.json",),
             ),
         )
         ctx.contribute(
@@ -425,6 +472,7 @@ class PersistencePlugin(BandScopePlugin):
         ctx.subscribe(EVENT_KERNEL_PLUGIN_ACTIVATED, self._on_kernel_event)
         ctx.subscribe(EVENT_KERNEL_PLUGIN_RELOADED, self._on_kernel_event)
         ctx.subscribe(EVENT_KERNEL_PLUGIN_DEACTIVATED, self._on_plugin_deactivated)
+        ctx.subscribe(EVENT_WORKSPACE_PAGE_DELETED, service.on_page_deleted)
         ctx.subscribe("builtin.canvas.context_menu_requested", self._on_context_menu_requested)
         ctx.subscribe("builtin.canvas.context_menu_closed", self._on_context_menu_closed)
         # 自身激活/热重载时扫描工作区已有页面，重建缺失插件占位页型与视图挂载。
@@ -554,6 +602,7 @@ __all__ = [
     "SLOT_LOAD_RECIPE",
     "SLOT_RECOMPUTE_RESTORED_EFFECT",
     "SLOT_SAVE_RECIPE",
+    "SLOT_SAVE_SOURCE_RECIPE",
     "load_recipe_menu_action",
     "recompute_restored_effect_menu_action",
     "save_recipe_menu_action",

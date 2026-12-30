@@ -79,7 +79,7 @@ def convert_pdf_to_ai(pdf_path, ai_path, timeout=180):
     target = str(Path(ai_path).resolve())
     if Path(target).exists():
         raise IllustratorError("Illustrator 转换需要使用新的临时输出路径。")
-    with tempfile.TemporaryDirectory(prefix="bandscope-ai-") as directory:
+    with tempfile.TemporaryDirectory(prefix=".bandscope-ai-", dir=Path(target).parent) as directory:
         script = Path(directory) / "convert.ps1"
         script.write_text(_conversion_script(), encoding="ascii", newline="\n")
         command = [

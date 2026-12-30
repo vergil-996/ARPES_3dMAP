@@ -8,7 +8,10 @@ import logging
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
+from bandscope.builtin.shell.plugin_manager import DefaultPluginAdminBackend
 from bandscope.builtin.updates import catalog, net, trust
 from bandscope.builtin.updates.catalog import FetchedCatalog, parse_catalog, store_cached_catalog
 from bandscope.builtin.updates.service import (
@@ -17,11 +20,15 @@ from bandscope.builtin.updates.service import (
     CODE_UNTRUSTED_URL,
     UpdateService,
 )
+from bandscope.builtin.updates.sources import SOURCE_MATELAB
+from bandscope.kernel.caller import caller_scope
+from bandscope.kernel.storage_paths import StoragePaths
 from tests.builtin.test_updates_support import (
     GITHUB_ASSET_BASE,
     TEST_KEY_ID,
     FakeCatalogClient,
     FakeOpener,
+    FakeResponse,
     make_asset,
     make_catalog_payload,
     make_entry,
@@ -224,6 +231,161 @@ class OfficialPackageDownloadTests(unittest.TestCase):
         self.assertIn(data_dir, package_path.parents)
         self.assertEqual(package_path.parent.parent, data_dir / "downloads")
         self.assertTrue(Path(result["signature_path"]).is_file())
+
+    def test_shell_success_discards_only_its_own_download_after_kernel_install(self):
+        entry, mapping = self._signed_entry()
+        storage = StoragePaths(self.root / "data", self.root / "cache")
+        services = {"kernel.storage_paths": storage}
+        self.ctx.get_service = lambda key, required=False: services.get(key)
+        service = self._service(FakeOpener(mapping))
+        services["core.updates"] = service
+        seen = []
+
+        def install(path):
+            file = Path(path)
+            self.assertEqual(file.parent.parent, storage.cache / "downloads")
+            self.assertTrue(file.exists())
+            self.assertTrue(trust.sidecar_path(file).exists())
+            seen.append(file)
+            return {"ok": len(seen) > 1, "message": "install"}
+
+        def publish(topic, payload):
+            self.assertEqual(topic, "shell.official_package_installed")
+            service._package_installed(payload)
+
+        self.ctx.publish = publish
+        services["kernel.plugin_admin"] = SimpleNamespace(install_package=install)
+        backend = DefaultPluginAdminBackend(SimpleNamespace(_ctx=self.ctx))
+        self.assertFalse(backend.install_catalog_entry(entry).ok)
+        self.assertTrue(backend.install_catalog_entry(entry).ok)
+        self.assertTrue(seen[0].is_file())
+        self.assertTrue(trust.sidecar_path(seen[0]).is_file())
+        self.assertFalse(seen[1].parent.exists())
+
+    def test_public_catalog_api_cannot_request_an_external_path(self):
+        service = self._service()
+        target = self.root / "custom"
+        with caller_scope("other.plugin"), patch.object(service, "create_catalog_client") as factory:
+            result = service.fetch_official_catalog(destination_dir=target)
+            self.assertEqual(result["code"], "not_authorized")
+            factory.assert_not_called()
+            self.assertFalse(target.exists())
+            self.assertEqual(service.fetch_official_catalog(refresh=False)["code"], "catalog_unavailable")
+
+    def test_locked_plugin_retries_only_after_install_and_preserves_explicit_output(self):
+        entry, mapping = self._signed_entry()
+        service = self._service(FakeOpener(mapping))
+        self.addCleanup(service.shutdown)
+        managed = service.download_official_package(entry)
+        pending = service.download_official_package(entry)
+        explicit = service.download_official_package(entry, target_dir=str(self.root / "custom"))
+        path = Path(managed["path"])
+        with patch.object(Path, "unlink", side_effect=PermissionError("busy")), \
+                patch("threading.Timer") as timer:
+            service._package_installed({"download_id": managed["download_id"]})
+            timer.return_value.start.assert_called_once()
+            self.assertTrue(path.is_file())
+            timer.call_args.args[1](*timer.call_args.args[2])
+            self.assertTrue(path.is_file())
+        service._retry_packages()
+        self.assertFalse(path.parent.exists())
+        self.assertTrue(Path(pending["path"]).is_file())
+        self.assertTrue(Path(explicit["path"]).is_file())
+        self.assertNotIn("pending_package_cleanup", self.store.all())
+
+    def test_resume_partial_plugin_cleanup_after_restart_and_cache_change(self):
+        entry, mapping = self._signed_entry()
+        old = StoragePaths(self.root / "data", self.root / "cache")
+        self.ctx.get_service = lambda key, required=False: old
+        service = self._service(FakeOpener(mapping))
+        managed = service.download_official_package(entry)
+        path = Path(managed["path"])
+        signature = Path(managed["signature_path"])
+        original = Path.unlink
+
+        def unlink(item):
+            if item == signature:
+                raise PermissionError("locked")
+            original(item)
+
+        with patch.object(Path, "unlink", unlink):
+            service._package_installed({"download_id": managed["download_id"]})
+        service.shutdown()
+        self.assertFalse(path.exists())
+        self.assertTrue(signature.exists())
+        current = StoragePaths(old.data, self.root / "new-cache")
+        current.previous_caches = lambda: (str(old.cache),)
+        self.ctx.get_service = lambda key, required=False: current
+        restarted = self._service()
+        self.addCleanup(restarted.shutdown)
+        with patch("bandscope.builtin.updates.service.is_frozen_build", return_value=True):
+            restarted._storage_ready({})
+            restarted._cleanup_thread.join(timeout=2)
+        self.assertFalse(path.parent.exists())
+        self.assertNotIn("pending_package_cleanup", self.store.all())
+
+    def test_plugin_retry_revalidates_marker_identity_content_and_initial_completeness(self):
+        entry, mapping = self._signed_entry()
+        service = self._service(FakeOpener(mapping))
+        self.addCleanup(service.shutdown)
+        for mode in ("marker", "identity", "content", "missing"):
+            with self.subTest(mode=mode):
+                result = service.download_official_package(entry)
+                path = Path(result["path"])
+                signature = Path(result["signature_path"])
+                if mode == "missing":
+                    signature.unlink()
+                with patch.object(Path, "unlink", side_effect=PermissionError("locked")):
+                    service._package_installed({"download_id": result["download_id"]})
+                if mode == "marker":
+                    (path.parent / "download.json").write_text("{}")
+                elif mode == "identity":
+                    path.rename(path.with_suffix(".previous"))
+                    path.write_bytes(self.package_bytes)
+                elif mode == "content":
+                    signature.write_bytes(b"replacement")
+                service._retry_packages()
+                self.assertTrue(path.is_file())
+                self.assertTrue(signature.exists() or mode == "missing")
+
+    def test_matelab_official_package_uses_named_assets_and_keeps_changed_signature(self):
+        entry, mapping = self._signed_entry()
+        named = {url.rsplit("/", 1)[-1]: data for url, data in mapping.items()}
+        requested = []
+
+        def open_asset(name, *, expected_size, expected_sha256):
+            requested.append(name)
+            self.assertEqual(expected_size, len(named[name]))
+            self.assertEqual(expected_sha256, sha256_hex(named[name]))
+            return FakeResponse(named[name], "https://eln.iphy.ac.cn:61262/test")
+
+        service = UpdateService(self.ctx, cache_dir=self.cache_dir, trusted_keys=self.keys,
+                                matelab_client_factory=lambda _: SimpleNamespace(open_asset=open_asset))
+        service.set_source(SOURCE_MATELAB)
+        result = service.download_official_package(entry)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(requested, [PACKAGE_NAME, PACKAGE_NAME + ".sig"])
+        path = Path(result["path"])
+        signature = Path(result["signature_path"])
+        signature.write_bytes(b"modified")
+        service._package_installed({"download_id": result["download_id"]})
+        self.assertTrue(path.exists())
+        self.assertEqual(signature.read_bytes(), b"modified")
+
+    def test_explicit_target_preserves_existing_signature_and_partial_on_failure(self):
+        entry, mapping = self._signed_entry()
+        service = self._service(FakeOpener(mapping))
+        folder = self.root / "outside"
+        folder.mkdir()
+        path = folder / PACKAGE_NAME
+        signature = trust.sidecar_path(path)
+        partial = folder / (PACKAGE_NAME + ".part")
+        signature.write_bytes(b"unrelated")
+        partial.write_bytes(b"preserve")
+        self.assertFalse(service.download_official_package(entry, target_dir=str(folder))["ok"])
+        self.assertFalse(path.exists())
+        self.assertEqual(signature.read_bytes(), b"unrelated")
+        self.assertEqual(partial.read_bytes(), b"preserve")
 
     def test_entry_without_assets_resolves_from_verified_catalog_cache(self):
         entry, mapping = self._signed_entry()

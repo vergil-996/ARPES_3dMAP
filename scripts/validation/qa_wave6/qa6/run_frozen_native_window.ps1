@@ -20,7 +20,8 @@ if (-not (Test-Path -LiteralPath $probeScript)) { Write-Output ("PROBE_NOT_FOUND
 if (-not (Test-Path -LiteralPath $OutDir)) { New-Item -ItemType Directory -Force -Path $OutDir | Out-Null }
 $outRoot = (Resolve-Path -LiteralPath $OutDir).Path
 $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
-$runDir = Join-Path $outRoot ("native-" + $Label + "-" + $stamp)
+if ($Label -match '[\\/:]') { throw "Label must be a name, not a path" }
+$runDir = Join-Path $outRoot ("native-" + $Label + "-" + $stamp + "-" + [guid]::NewGuid().ToString("N"))
 $data = Join-Path $runDir "data"
 $localApp = Join-Path $runDir "localappdata"
 $appData = Join-Path $runDir "appdata"
@@ -34,7 +35,9 @@ $probeOut = Join-Path $runDir "probe-stdout.txt"
 $probeErr = Join-Path $runDir "probe-stderr.txt"
 $exeOut = Join-Path $runDir "exe-stdout.txt"
 $exeErr = Join-Path $runDir "exe-stderr.txt"
-$names = @("QT_QPA_PLATFORM","HTTP_PROXY","HTTPS_PROXY","NO_PROXY","LOCALAPPDATA","APPDATA","TEMP","TMP","PYTHONIOENCODING")
+$names = @("QT_QPA_PLATFORM","HTTP_PROXY","HTTPS_PROXY","NO_PROXY","LOCALAPPDATA","APPDATA",
+           "TEMP","TMP","TMPDIR","PYTHONIOENCODING","PYTHONHOME","PYTHONPATH","MPLCONFIGDIR",
+           "CUPY_CACHE_DIR","BANDSCOPE_AGENT_CREDENTIAL_PREFIX")
 $saved = @{}
 foreach ($n in $names) { $saved[$n] = [Environment]::GetEnvironmentVariable($n, "Process") }
 $savedBands = @{}
@@ -52,6 +55,11 @@ try {
     $env:APPDATA = $appData
     $env:TEMP = $tempDir
     $env:TMP = $tempDir
+    $env:TMPDIR = $tempDir
+    $env:MPLCONFIGDIR = Join-Path $runDir "mpl"
+    $env:CUPY_CACHE_DIR = Join-Path $runDir "cupy"
+    $env:BANDSCOPE_AGENT_CREDENTIAL_PREFIX = "BandScopeTests/$([IO.Path]::GetFileName($runDir))/ModelAPI"
+    Remove-Item Env:PYTHONPATH,Env:PYTHONHOME -ErrorAction SilentlyContinue
     $env:PYTHONIOENCODING = "utf-8"
     $probeArgs = '"{0}" --exe "{1}" --marker "{2}" --out-dir "{3}" --report "{4}" --ready-file "{5}" --settle {6}' -f $probeScript, $exePath, $data, $runDir, $reportPath, $readyPath, $Settle
     $helper = Start-Process -FilePath $Python -ArgumentList $probeArgs -PassThru -WindowStyle Hidden -RedirectStandardOutput $probeOut -RedirectStandardError $probeErr
@@ -69,7 +77,7 @@ try {
         exit 3
     }
     $started = Get-Date
-    $p = Start-Process -FilePath $exePath -ArgumentList @("--data-root", $data) -PassThru -Wait -RedirectStandardOutput $exeOut -RedirectStandardError $exeErr
+    $p = Start-Process -FilePath $exePath -ArgumentList ('--data-root "{0}"' -f $data) -WorkingDirectory $runDir -PassThru -Wait -RedirectStandardOutput $exeOut -RedirectStandardError $exeErr
     $elapsed = [math]::Round(((Get-Date) - $started).TotalSeconds, 2)
     $exitCode = $p.ExitCode
     try { [void]$helper.WaitForExit(15000) } catch {}
@@ -155,6 +163,11 @@ try {
     Write-Output ("NATIVE_SCRIPT_ERROR: " + $_.Exception.Message)
     $finalExit = 2
 } finally {
+    $actualTemp = Get-Item -LiteralPath $tempDir -Force -ErrorAction SilentlyContinue
+    if ($actualTemp -and $actualTemp.FullName -eq $tempDir -and $actualTemp.Parent.FullName -eq $runDir -and
+        -not $actualTemp.LinkType -and -not (Get-Item -LiteralPath $runDir -Force).LinkType) {
+        Remove-Item -LiteralPath $actualTemp.FullName -Force -Recurse
+    }
     foreach ($n in $names) {
         if ($null -eq $saved[$n]) { Remove-Item ("Env:" + $n) -ErrorAction SilentlyContinue }
         else { Set-Item ("Env:" + $n) $saved[$n] }

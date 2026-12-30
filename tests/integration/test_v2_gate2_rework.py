@@ -295,7 +295,15 @@ class Gate2ReworkTests(unittest.TestCase):
         self.assertEqual(tuple(fields["alpha"].shape), tuple(snapshot.array.shape))
         self.assertAlmostEqual(float(fields["background_level_info"]["black_pos"]), 0.1, places=6)
         self.assertAlmostEqual(float(fields["background_level_info"]["white_pos"]), 0.9, places=6)
-        np.testing.assert_allclose(last["volume"], snapshot.array, rtol=1e-6, atol=1e-6)
+        # VolumeRenderSession rotates the native lattice. The fixed-grid
+        # snapshot used for analysis has already been resampled independently.
+        native = np.asarray(fixture["data"][..., 0], dtype=np.float32)
+        np.testing.assert_array_equal(last["volume"], native)
+        self.assertAlmostEqual(last["rotation_angle"], 15.0)
+        self.assertEqual(len(last["clip_ranges"]), 6)
+        np.testing.assert_allclose(snapshot.array, _rotate_volume(native, 15.0), rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(_rotate_volume(last["volume"], last["rotation_angle"]),
+                                   snapshot.array, rtol=1e-6, atol=1e-6)
         expected_position, expected_up = vectors_from_pose(
             120.0, 30.0, 15.0, 220.0, (0.0, 0.0, 0.0)
         )

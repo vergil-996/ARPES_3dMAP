@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import os
+from dataclasses import replace
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
@@ -11,6 +12,9 @@ import numpy as np
 from bandscope.contracts.data import AxisSpec, DataKind, DataScope, DataSnapshot
 from bandscope.contracts.errors import BandScopeError, ErrorCode
 from bandscope.contracts.persistence import ExportPayload, ExportReceipt, ExporterProvider
+from bandscope.core.data_scope import page_input_scope
+from bandscope.exporting.file_commit import publish_file
+from bandscope.exporting.publication_text import provider_language_scope, resolve_language, restored_publication
 from bandscope.contracts.services import (
     CORE_DATA,
     CORE_PERSISTENCE,
@@ -125,10 +129,12 @@ class ExportService:
         eid = str(getattr(exporter, "exporter_id", "") or "")
         return eid.startswith("builtin.")
 
-    def _find_exporter(self, format_id: str) -> Any:
+    def _find_exporter(self, format_id: str, exporter_id: str = "") -> Any:
         # 优先内置导出器，禁止外部导出器覆盖内置保留格式名。
         external_match = None
         for exporter in self._exporters():
+            if exporter_id and getattr(exporter, "exporter_id", None) != exporter_id:
+                continue
             formats = tuple(getattr(exporter, "supported_formats", ()) or ())
             if format_id not in formats:
                 continue
@@ -184,6 +190,19 @@ class ExportService:
             page_scopes = ["displayed_current", "page_raw"]
         page_kinds = {str(k).lower() for k in (semantics.get("data_kinds") or ())}
         allow_external = bool(semantics.get("allow_external_exporters", True))
+        source_kind = ""
+        if not getattr(page, "source_id", None):
+            page_scopes = [s for s in page_scopes if s in ("displayed_current", "page_raw")]
+        else:
+            workspace = self._workspace()
+            if workspace is not None:
+                sources = workspace.list_sources()
+                source = next((s for s in sources if s.source_id == page.source_id), None)
+                if source is not None and source.shape:
+                    source_kind = f"{len(source.shape)}d"
+        if getattr(provider, "uses_source_snapshot", False):
+            # 页面只包含当前帧或切片，4D 仅能显式从完整扫描序列取得。
+            page_kinds.discard("4d")
 
         entries: List[Dict[str, Any]] = []
         seen: set = set()
@@ -204,6 +223,8 @@ class ExportService:
             exporter = self._find_exporter(fmt)
             if fmt in _FIGURE_FORMATS:
                 allowed_scopes = ["displayed_current"]
+            elif fmt in ("csv", "txt"):
+                allowed_scopes = [s for s in page_scopes if s in ("displayed_current", "page_raw")]
             elif exporter is not None and getattr(exporter, "supported_scopes", None) is not None:
                 exp_scopes = self._exporter_scopes(exporter)
                 allowed_scopes = [s for s in page_scopes if s in exp_scopes]
@@ -229,10 +250,14 @@ class ExportService:
                 if req_pages and page_kind_str not in req_pages:
                     continue
                 req_kinds = self._exporter_data_kinds(exporter)
-                if req_kinds and page_kinds and not any(k in page_kinds for k in req_kinds):
-                    continue
                 exp_scopes = self._exporter_scopes(exporter)
-                intersect_scopes = [s for s in page_scopes if s in exp_scopes]
+                intersect_scopes = []
+                for sc in page_scopes:
+                    if sc not in exp_scopes:
+                        continue
+                    kinds = {source_kind} if sc in ("source_raw", "source_processed") else page_kinds
+                    if not req_kinds or not kinds or kinds.intersection(req_kinds):
+                        intersect_scopes.append(sc)
                 if not intersect_scopes:
                     continue
                 for raw_fmt in tuple(getattr(exporter, "supported_formats", ()) or ()):
@@ -282,43 +307,18 @@ class ExportService:
             )
         if data_service is None:
             raise BandScopeError(ErrorCode.INPUT_UNAVAILABLE, "数据服务不可用，无法抓取导出数据。")
-        def _with_page_denoise(snap: DataSnapshot) -> DataSnapshot:
-            pipeline = self._get_service(SERVICE_DENOISE_PIPELINE)
-            if pipeline is None or not pid:
-                return snap
-            fn = getattr(pipeline, "apply_page_transform", None)
-            if callable(fn):
-                try:
-                    out = fn(pid, snap)
-                    if isinstance(out, DataSnapshot):
-                        return out
-                except Exception:
-                    pass
-            return snap
-
-        if scope_key == "displayed_current":
-            try:
-                snap = data_service.capture_view_data(
-                    page_id=pid, scope="displayed_current", include_source_transforms=True
-                )
-            except Exception:
-                snap = self._snapshot_for_page(page, provider, data_service)
-            return _with_page_denoise(snap)
-        if scope_key == "page_raw":
-            try:
-                snap = data_service.capture_view_data(
-                    page_id=pid, scope="page_raw", include_source_transforms=True
-                )
-            except Exception:
-                snap = self._snapshot_for_page(page, provider, data_service)
-            return _with_page_denoise(snap)
-        if scope_key == "source_processed":
-            return data_service.capture_view_data(
-                page_id=pid, scope="source_raw", include_source_transforms=True
-            )
-        # source_raw: 明确关闭源级变换（原始强度数据）
+        if scope_key in ("displayed_current", "page_raw"):
+            if scope_key == "displayed_current" and getattr(provider, "uses_source_snapshot", False):
+                return self._snapshot_for_page(page, provider, data_service)
+            snap = data_service.capture_view_data(page_id=pid, scope=scope_key, include_source_transforms=True)
+            if (snap.scope != scope_key or snap.page_id != pid
+                    or (snap.source_id or "") != (page.source_id or "")):
+                raise BandScopeError(ErrorCode.INPUT_UNAVAILABLE, "数据服务没有返回请求的页面快照。")
+            return self._apply_page_denoise(page, snap)
+        if not page.source_id:
+            raise BandScopeError(ErrorCode.INPUT_UNAVAILABLE, "无源页无法导出完整数据源。")
         return data_service.capture_view_data(
-            page_id=pid, scope="source_raw", include_source_transforms=False
+            page_id=pid, scope="source_raw", include_source_transforms=scope_key == "source_processed"
         )
 
     def _missing_denoise_steps_for_scope(
@@ -410,6 +410,23 @@ class ExportService:
                 "message": f"格式 {fmt!r} 在当前页面不支持导出范围 {resolved_scope!r}（仅支持：{', '.join(allowed_scopes)}）。",
                 "allowed_scopes": allowed_scopes,
             }
+        # Self-rendered pages can have a declarative payload but no data array.
+        summarize = getattr(provider, "export_content_summary", None)
+        if callable(summarize) and entries[fmt]["is_builtin"] and resolved_scope == "displayed_current":
+            try:
+                content = dict(summarize(page))
+            except Exception as exc:
+                return {"ok": False, "code": ErrorCode.INPUT_UNAVAILABLE.value, "message": str(exc)}
+            missing, skipped = self._missing_denoise_steps_for_scope(resolved_scope, page_id=str(page_id))
+            return {
+                "ok": True, "code": ErrorCode.OK.value, "page_id": str(page_id),
+                "format_id": fmt, "scope": resolved_scope, "source_id": page.source_id,
+                "allowed_scopes": allowed_scopes, "content": content,
+                "shape": [], "axes": [], "array_axis_order": [], "applied_transforms": [],
+                "data_generation": None, "frame_index": None, "time_range": None,
+                "missing_denoise_steps": missing, "skipped_steps": skipped,
+                "requires_confirmation": bool(missing),
+            }
         data_service = self._get_service(CORE_DATA)
         try:
             snap = self._capture_snapshot_for_scope(page, provider, data_service, resolved_scope)
@@ -426,6 +443,9 @@ class ExportService:
             "page_id": str(page_id),
             "format_id": fmt,
             "scope": resolved_scope,
+            "source_id": snap.source_id,
+            "data_generation": snap.data_generation,
+            "array_axis_order": list(meta.get("array_axis_order", ())),
             "allowed_scopes": allowed_scopes,
             "shape": [int(v) for v in np.asarray(snap.array).shape],
             "axes": [
@@ -517,14 +537,15 @@ class ExportService:
             raise BandScopeError(code, failure.message)
         assert page is not None and provider is not None
         data_service = self._get_service(CORE_DATA)
-        snapshot = self._publication_snapshot_for_page(page, provider, data_service)
+        # Providers can reuse snapshots. Restored options belong only to this page.
+        snapshot = copy.copy(self._publication_snapshot_for_page(page, provider, data_service))
+        snapshot.restored_publication = restored_publication(self._ctx, page_id)
         if snapshot.view_family == "1d" and snapshot.view in ("1d", "1d_comparison"):
             from .publication_state import curve_view_for_page
 
             curve_view = curve_view_for_page(self._ctx, self._workspace(), page, snapshot)
             if curve_view is not None:
                 # 提供者可复用科学数据；当前视图仅属于本次冻结。
-                snapshot = copy.copy(snapshot)
                 snapshot.payload = {**snapshot.payload, "curve_view": curve_view}
         snapshot.source_page_id = str(getattr(page, "page_id", "") or "") or snapshot.source_page_id
         if not snapshot.source_page_title:
@@ -573,7 +594,8 @@ class ExportService:
         model = None
         compute = getattr(provider, "compute_render_model", None)
         if callable(compute):
-            model = compute(page, data_service, None)
+            with page_input_scope(page.page_id):
+                model = compute(page, data_service, None)
         if isinstance(model, Mapping) or (model is not None and not isinstance(model, DataSnapshot)
                                           and not hasattr(model, "array")
                                           and not hasattr(model, "y")):
@@ -600,7 +622,8 @@ class ExportService:
         model = None
         cancel = None
         if callable(compute):
-            model = compute(page, data_service, cancel)
+            with page_input_scope(page.page_id):
+                model = compute(page, data_service, cancel)
         return self._apply_page_denoise(page, self._snapshot_from_model(page, model, data_service))
 
     def _snapshot_from_model(self, page: Any, model: Any, data_service: Any) -> DataSnapshot:
@@ -666,7 +689,8 @@ class ExportService:
             )
         raise BandScopeError(ErrorCode.INPUT_UNAVAILABLE, "无法取得页面导出数据。")
 
-    def _write_payload(self, payload: Any, target_path: str, format_id: str, overwrite: bool) -> ExportReceipt:
+    def _write_payload(self, payload: Any, target_path: str, format_id: str, overwrite: bool,
+                       *, page_id: str = "") -> ExportReceipt:
         data = getattr(payload, "data", None)
         text = getattr(payload, "text", None)
         if isinstance(payload, Mapping):
@@ -697,7 +721,7 @@ class ExportService:
                     stream.write(payload_bytes)
                     stream.flush()
                     os.fsync(stream.fileno())
-                os.replace(temporary, absolute)
+                publish_file(temporary, absolute, overwrite=overwrite, page_id=page_id, format_id=format_id)
             except BaseException:
                 try:
                     if os.path.exists(temporary):
@@ -705,6 +729,8 @@ class ExportService:
                 except OSError:
                     pass
                 raise
+        except FileExistsError:
+            return self._fail(ErrorCode.FILE_EXISTS, "目标已存在，未覆盖。", format_id=format_id, path=target)
         except OSError as exc:
             return self._fail(ErrorCode.OUTPUT_VALIDATION_FAILED, f"写导出文件失败：{exc}", format_id=format_id, path=target)
         return ExportReceipt(
@@ -778,9 +804,12 @@ class ExportService:
         if os.path.exists(target) and not overwrite:
             return self._fail(ErrorCode.FILE_EXISTS, f"目标文件已存在：{target}", format_id=fmt, path=target)
         data_service = self._get_service(CORE_DATA)
-        # 若显式指定了导出范围或命中外部导出器，走统一范围抓取 + 导出器通道
-        if effective_scope is not None or not entry_info["is_builtin"]:
-            exporter = self._find_exporter(fmt)
+        # 结果页的专用载荷拥有坐标、单位、值名及文件维序，显式页范围也必须走此路径。
+        # 直接源视图的默认载荷可含所有帧，显式指定页范围时才改为当前帧或区间。
+        source_scope = effective_scope in ("source_raw", "source_processed")
+        source_view = effective_scope is not None and getattr(provider, "uses_source_snapshot", False)
+        if source_scope or source_view or not entry_info["is_builtin"]:
+            exporter = self._find_exporter(fmt, entry_info["exporter_id"])
             if exporter is None:
                 return self._fail(
                     ErrorCode.UNSUPPORTED_FORMAT,
@@ -791,6 +820,9 @@ class ExportService:
             chosen_scope = effective_scope or (allowed_scopes[0] if allowed_scopes else "displayed_current")
             try:
                 snapshot = self._capture_snapshot_for_scope(page, provider, data_service, chosen_scope)
+                kinds = self._exporter_data_kinds(exporter)
+                if kinds and snapshot.kind.value not in kinds:
+                    raise BandScopeError(ErrorCode.UNSUPPORTED_FORMAT, "导出器不支持所选范围的实际数据维数。")
             except BandScopeError as exc:
                 return self._fail(exc.code, exc.message, format_id=fmt, path=target)
             except Exception as exc:
@@ -813,6 +845,10 @@ class ExportService:
                     bytes_written=int(receipt.get("bytes_written", 0) or 0),
                 )
             return self._fail(ErrorCode.OUTPUT_VALIDATION_FAILED, "导出器未返回有效回执。", format_id=fmt, path=target)
+        if effective_scope == "page_raw":
+            params = dict(page.provenance.get("params") or {})
+            if params.get("e_flipped"):
+                page = replace(page, provenance=dict(page.provenance, params=dict(params, e_flipped=False)))
         try:
             from . import axis_integral
 
@@ -821,7 +857,7 @@ class ExportService:
                     page, fmt, data_service, self._workspace(), provider
                 )
                 if payload is not None:
-                    return self._write_payload(payload, target, fmt, overwrite)
+                    return self._write_payload(payload, target, fmt, overwrite, page_id=page_id)
         except BandScopeError as exc:
             return self._fail(exc.code, exc.message, format_id=fmt, path=target)
         except Exception as exc:
@@ -843,7 +879,12 @@ class ExportService:
             )
         if callable(payload_method):
             try:
-                payload = payload_method(page, fmt, data_service)
+                if publication_format:
+                    language = resolve_language(restored=restored_publication(self._ctx, page_id))
+                    with provider_language_scope(language):
+                        payload = payload_method(page, fmt, data_service)
+                else:
+                    payload = payload_method(page, fmt, data_service)
             except NotImplementedError as exc:
                 if publication_format:
                     return self._fail(
@@ -868,7 +909,7 @@ class ExportService:
                 if isinstance(payload, ExportPayload) or (
                     isinstance(payload, Mapping) and ("data" in payload or "text" in payload)
                 ):
-                    return self._write_payload(payload, target, fmt, overwrite)
+                    return self._write_payload(payload, target, fmt, overwrite, page_id=page_id)
                 if payload is not None or publication_format:
                     return self._fail(
                         ErrorCode.OUTPUT_VALIDATION_FAILED,
@@ -886,7 +927,7 @@ class ExportService:
                 path=target,
             )
         try:
-            snapshot = self._snapshot_for_page(page, provider, data_service)
+            snapshot = self._capture_snapshot_for_scope(page, provider, data_service, effective_scope)
         except BandScopeError as exc:
             return self._fail(exc.code, exc.message, format_id=fmt, path=target)
         except Exception as exc:
@@ -1251,6 +1292,10 @@ class ExportService:
         entries = self._resolve_format_entries(page, provider)
         formats = tuple(item["format_id"] for item in entries)
         data_formats = [fmt for fmt in ("mat", "npz", "txt", "csv") if fmt in formats]
+        # A self-rendered page can offer a direct image alongside its description.
+        for fmt in ("json", "png"):
+            if fmt in formats and fmt in (info.get("data_formats") or ()):
+                data_formats.append(fmt)
         for item in entries:
             if not item["is_builtin"] and item["format_id"] not in data_formats:
                 data_formats.append(item["format_id"])

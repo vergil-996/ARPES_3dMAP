@@ -28,7 +28,7 @@ from bandscope.builtin.shell.entry import ShellPlugin
 from bandscope.builtin.updates.entry import UpdatesPlugin
 from bandscope.builtin.workspace.entry import WorkspacePlugin
 from bandscope.contracts.data import AxisSpec, DatasetCandidate, PreparedDatasetResult, ReaderProbeResult
-from bandscope.contracts.errors import ErrorCode
+from bandscope.contracts.errors import BandScopeError, ErrorCode
 from bandscope.contracts.params import ParameterFieldSpec, ParameterSchema
 from bandscope.contracts.persistence import ExportReceipt
 from bandscope.contracts.plugin import BandScopePlugin
@@ -43,6 +43,7 @@ from bandscope.contracts.services import (
     EXT_DATA_READERS,
     EXT_DENOISE_METHODS,
     EXT_EXPORTERS,
+    EXT_PATH_SAMPLERS,
 )
 from bandscope.kernel import lifecycle
 
@@ -100,6 +101,13 @@ class _AllFourScopeExporter:
         arr = np.asarray(snapshot.array, dtype=np.float64)
         payload = {
             "scope": getattr(snapshot.scope, "value", str(snapshot.scope)),
+            "page_id": snapshot.page_id,
+            "source_id": snapshot.source_id,
+            "generation": snapshot.data_generation,
+            "coordinates": [axis.values.tolist() for axis in snapshot.axes],
+            "units": [axis.unit for axis in snapshot.axes],
+            "order": list(snapshot.metadata.get("array_axis_order", ())),
+            "values": arr.tolist(),
             "shape": list(arr.shape),
             "mean": float(np.mean(arr)),
             "first_e": float(snapshot.axes[2].values[0]) if len(snapshot.axes) >= 3 else 0.0,
@@ -125,9 +133,25 @@ class _ShadowBuiltinExporter:
 
 class _ExportersPlugin(BandScopePlugin):
     def activate(self, ctx) -> None:
+        self.ctx = ctx
         ctx.contribute(EXT_EXPORTERS, _TwoScopeExporter())
         ctx.contribute(EXT_EXPORTERS, _AllFourScopeExporter())
         ctx.contribute(EXT_EXPORTERS, _ShadowBuiltinExporter())
+
+
+class _SamplePlugin(BandScopePlugin):
+    def activate(self, ctx):
+        def sample(request):
+            return {
+                "k_coords": np.array([0.0, 0.25, 1.0]),
+                "energy_coords": request.coords["E"],
+                "intensity": request.volume[:, 0, :] * request.params["weight"],
+            }
+
+        ctx.extensions.register(
+            EXT_PATH_SAMPLERS, "lab_weight:sample", sample, version="1.0", accepts=">=1,<2",
+            entry="sample", display_name="Weighted path",
+        )
 
 
 class _MultiDatasetReaderPlugin(BandScopePlugin):
@@ -178,6 +202,99 @@ class Stage4DExtensibilityTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
+
+    def test_path_and_map_export_without_view_use_page_values_and_source_identity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            kernel = lifecycle.KernelRuntime(data_root=root / "data")
+            try:
+                self.assertTrue(kernel.boot().ok)
+                client = _ExportersPlugin()
+                kernel.activate_plugin_object(client, plugin_id="lab_export", version="1.0.0")
+                kernel.activate_plugin_object(_SamplePlugin(), plugin_id="lab_weight", version="1.0.0")
+                ws = client.ctx.get_service(CORE_WORKSPACE)
+                shell = client.ctx.get_service(CORE_SHELL)
+                data = client.ctx.get_service(CORE_DATA)
+                export = client.ctx.get_service(CORE_EXPORT)
+                k, energy = [0.0, 0.25, 1.0], [0.1, -0.2, -0.4, -0.8, -1.0]
+                values = np.arange(3 * 4 * 5, dtype=np.float32).reshape(3, 4, 5)
+
+                def load(name, array):
+                    path = root / name
+                    np.savez(path, data=array, kx=[1., 0.3, -1.], ky=np.linspace(-1., 1., 4), E=energy,
+                             kx_unit=["Å⁻¹"], ky_unit=["Å⁻¹"], E_unit=["eV"])
+                    result = shell.execute_command("builtin.data.load_source", path=str(path), auto_open=False)
+                    self.assertTrue(result.ok and result.result.ok, result)
+                    return result.result.source_id
+
+                sid = load("first.npz", values)
+                home = ws.create_page("builtin:home", source_id=sid, open_view=False)
+                path_page = ws.create_page(
+                    "builtin:path_slice", source_id=sid, parent_page_id=home.page_id,
+                    params={"path_nodes": [{"x": 0.5, "y": -1.0}, {"x": -0.5, "y": 1.0}],
+                            "sampler_id": "lab_weight:sample", "sampler_params": {"weight": 2.0},
+                            "thickness": 0.2}, open_view=False, activate=False,
+                )
+                self.assertTrue(path_page.ok, path_page)
+                # 同形、不同值，并带与来源不同的物理单位。
+                map_xy = values[:, 0, :] + 500.0
+                image = ws.create_page(
+                    "builtin:generic_map2d", source_id=sid, parent_page_id=home.page_id,
+                    params={"map": {"x": k, "y": energy, "data": map_xy.tolist(), "xlabel": "k",
+                                    "ylabel": "E", "x_unit": "nm⁻¹", "y_unit": "meV",
+                                    "value_label": "Width", "value_unit": "meV"}},
+                    open_view=False, activate=False,
+                )
+                self.assertTrue(image.ok, image)
+                second = load("second.npz", values + 100.0)
+                for page, expected in ((image, map_xy), (path_page, values[:, 0, :] * 2.0)):
+                    for scope in (None, "displayed_current", "page_raw"):
+                        with self.subTest(page=page.page_id, scope=scope):
+                            snap = data.capture_view_data(page_id=page.page_id, scope=scope or "displayed_current")
+                            np.testing.assert_allclose(snap.array, expected.T)
+                            self.assertEqual(snap.source_id, sid)
+                            self.assertEqual(snap.metadata["array_axis_order"], (1, 0))
+                            self.assertEqual([a.unit for a in snap.axes],
+                                             ["nm⁻¹", "meV"] if page is image else [snap.metadata["path_k_unit"], "eV"])
+                            out = root / f"{page.page_id}-{scope}.json"
+                            written = export.export_page(page.page_id, "labjson_all", str(out), scope=scope)
+                            self.assertTrue(written.ok, written)
+                            saved = json.loads(out.read_text(encoding="utf8"))
+                            self.assertEqual(saved["page_id"], page.page_id)
+                            self.assertEqual(saved["source_id"], sid)
+                            self.assertEqual(saved["generation"], snap.data_generation)
+                            self.assertEqual(saved["order"], [1, 0])
+                            self.assertEqual(saved["scope"], scope or "displayed_current")
+                            self.assertEqual(saved["units"], [axis.unit for axis in snap.axes])
+                            np.testing.assert_allclose(saved["coordinates"][0], k)
+                            np.testing.assert_allclose(saved["coordinates"][1], energy)
+                            np.testing.assert_allclose(saved["values"], expected.T)
+                            target = out.with_suffix(".npz")
+                            written = export.export_page(page.page_id, "npz", str(target), scope=scope)
+                            self.assertTrue(written.ok, written)
+                            with np.load(target, allow_pickle=False) as archive:
+                                np.testing.assert_allclose(archive["intensity"], expected)
+                                np.testing.assert_allclose(archive["k"], k)
+                                np.testing.assert_allclose(archive["E"], energy)
+                                if page is path_page:
+                                    self.assertEqual(archive["page_id"].item(), page.page_id)
+                                    self.assertEqual(archive["source_id"].item(), sid)
+                                    self.assertEqual(archive["E_unit"].item(), "eV")
+                                    self.assertEqual(archive["path_k_unit"].item(), snap.axes[0].unit)
+                    whole = root / f"{page.page_id}.json"
+                    self.assertTrue(export.export_page(page.page_id, "labjson_all", str(whole), scope="source_raw").ok)
+                    np.testing.assert_array_equal(json.loads(whole.read_text())["values"], values)
+                self.assertEqual(ws.active_source_id(), second)
+                self.assertTrue(ws.update_page_params(path_page.page_id, {"sampler_id": "missing:sampler"}).ok)
+                with self.assertRaises(BandScopeError):
+                    data.capture_view_data(page_id=path_page.page_id, scope="page_raw")
+                for fmt in ("npz", "labjson_all"):
+                    missing = root / f"unresolved.{fmt}"
+                    result = export.export_page(path_page.page_id, fmt, str(missing), scope="page_raw")
+                    self.assertFalse(result.ok, result)
+                    self.assertFalse(missing.exists())
+            finally:
+                kernel.shutdown()
 
     def test_stage4d_export_four_scopes_persistence_updates_and_agent(self):
         with tempfile.TemporaryDirectory() as tmp:

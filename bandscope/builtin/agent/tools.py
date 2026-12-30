@@ -72,6 +72,13 @@ def _free(value: Any, key: str, depth: int = 0) -> None:
 
 def _validate(value: Any, rule: Mapping[str, Any], key: str) -> None:
     kind = rule.get("type")
+    # Plugin schemas may declare a nullable scalar. Keep numeric bounds and
+    # enum checks on the non-null branch, including the bool/int distinction.
+    if isinstance(kind, list):
+        if (len(kind) != 2 or "null" not in kind
+                or not any(k in ("number", "integer", "string", "boolean") for k in kind)):
+            raise invalid(key, "可空标量声明", "invalid_type")
+        kind = "null" if value is None else next(k for k in kind if k != "null")
     if kind == "object":
         if not isinstance(value, dict):
             raise invalid(key, "JSON 对象")
@@ -93,12 +100,19 @@ def _validate(value: Any, rule: Mapping[str, Any], key: str) -> None:
             raise invalid(key, expected, "invalid_type")
         if not rule.get("minItems", 0) <= len(value) <= rule.get("maxItems", 10 ** 9):
             raise invalid(key, expected, "invalid_length")
-        for item in value:
-            _validate(item, rule["items"], key)
+        if "items" not in rule or rule["items"] == {}:
+            _free(value, key)
+        elif isinstance(rule["items"], Mapping):
+            for item in value:
+                _validate(item, rule["items"], key)
+        else:
+            raise invalid(key, "数组元素声明", "invalid_type")
         if rule.get("uniqueItems") and len(set(map(repr, value))) != len(value):
             raise invalid(key, expected, "duplicate_items")
         return
-    if kind == "boolean":
+    if kind == "null":
+        valid = value is None
+    elif kind == "boolean":
         valid = type(value) is bool
     elif kind in ("integer", "number"):
         valid = type(value) is int or (kind == "number" and type(value) is float and math.isfinite(value))
@@ -129,6 +143,7 @@ class Tool:
     scopes: tuple = ()
     interaction: bool = False
     op_class: Optional[AuthorizationClass] = None
+    builtin_name: str = ""
 
     def schema(self) -> Dict[str, Any]:
         return {"type": "object", "properties": self.properties,
@@ -136,13 +151,16 @@ class Tool:
 
     def validate(self, args: Any) -> None:
         _validate(args, self.schema(), "arguments")
-        if "project_id" in self.properties and "path" in args:
+        if self.builtin_name in {"read_project_file", "write_project_file", "edit_project_file",
+                                 "delete_project_file", "diff_project", "search_project_files"} and "path" in args:
             _check_relative_path(args.get("path"))
-        if "query" in self.properties and "project_id" in self.properties and "query" in args:
+        if self.builtin_name == "search_project_files" and "query" in args:
             query = args.get("query")
             if isinstance(query, str) and ("\n" in query or "\r" in query):
                 raise invalid("query", "1–256 个字符的非空白单行文本", "invalid_value")
-        if "start_line" in self.properties and "end_line" in self.properties:
+        if self.builtin_name == "edit_project_file" and ("edits" in args) == ("append_lines" in args):
+            raise invalid("edits", "edits 与 append_lines 必须且只能提供一个", "invalid_combination")
+        if self.builtin_name == "read_project_file":
             has_start = "start_line" in args
             has_end = "end_line" in args
             if has_start != has_end:
@@ -155,21 +173,45 @@ class Tool:
                     raise invalid("end_line", "须满足 1 ≤ start_line ≤ end_line", "invalid_value")
                 if end_line - start_line + 1 > 200:
                     raise invalid("end_line", "单次最多请求 200 行", "invalid_value")
-        if "questions" in self.properties and "questions" in args:
+        if self.builtin_name == "ask_user" and "questions" in args:
             _check_questions(args.get("questions"))
-        if "criteria" in self.properties and "status" in self.properties:
+        if self.builtin_name == "update_goal":
             _check_criteria(args.get("criteria"))
-        if "goal" in self.properties and "steps" in self.properties and "steps" in args:
+        if self.builtin_name == "present_plan" and "steps" in args:
             _check_plan_steps(args.get("steps"))
-        if "inputs" in self.properties and "outputs" in self.properties:
+        if self.builtin_name == "run_oneshot_code":
             _check_oneshot(args)
-        if "image_id" in self.properties:
+        if self.builtin_name in ("observe_plot", "measure") and "image_id" in self.properties:
             if "image_id" in args and "region" not in args:
                 raise invalid("region", "复看原图时提供 region")
             if "image_id" not in args and args.keys() & {"region", "panel", "zoom"}:
                 raise invalid("image_id", "标点、指定面板或放大时必须引用原图")
-        if "operation" in self.properties and "operation" in args:
+        if self.builtin_name == "measure" and "operation" in args:
             op = args.get("operation")
+            if op != "scan_peaks" and args.keys() & {"difference", "drift"}:
+                raise invalid("operation", "difference 和 drift 仅用于 scan_peaks")
+            if op != "scan_quantile" and (args.keys() & {"quantile", "frame_range"}
+                                          or any("background" in r for r in args.get("regions", []))):
+                raise invalid("operation", "quantile、frame_range、区域背景仅用于 scan_quantile")
+            if op == "scan_quantile":
+                if "quantile" not in args:
+                    raise invalid("quantile", "提供 0 到 1 的分位数", "missing_field")
+                if args.get("axis", "E") != "E" or set(args.get("ranges", {})) - {"E"}:
+                    raise invalid("ranges", "按 E 轴求分位数，X/Y 信号和背景范围分别写入 regions")
+                if not args.get("regions") or any(
+                    not {"X", "Y"} <= r["ranges"].keys() or not r.get("background")
+                    for r in args["regions"]
+                ):
+                    raise invalid("regions", "每区必须有 id、含 X/Y 的 ranges 和含 X/Y 的等面积 background")
+            if op in ("scan_peaks", "scan_quantile"):
+                if "difference" in args and "drift" in args:
+                    raise invalid("drift", "区域间差值 difference 与各区域峰位漂移 drift 请分别测量")
+                if not args.get("regions"):
+                    raise invalid("regions", '逐帧取峰至少一个区域，全范围传 [{"id":"all","ranges":{}}]', "missing_field")
+                if args.keys() & {"image_id", "boxes", "roi_axes", "border"}:
+                    raise invalid("regions", "原源逐帧分析请使用 regions 和 ranges")
+            elif "regions" in args:
+                raise invalid("operation", "regions 仅用于 scan_peaks 或 scan_quantile")
             if args.keys() & {"layers", "extrema", "grouped", "min_distance"} and op != "peaks":
                 raise invalid("operation", "layers、grouped、min_distance 和 extrema 只用于 peaks")
             if "axis" in args and op in ("stats", "scan"):
@@ -332,13 +374,44 @@ POINTING = {
                "description": "归一化点 [u,v] 或矩形 [左,上,右,下]，范围 0–1",
                "minItems": 2, "maxItems": 4},
 }
+SCAN_PEAK_HELP = (
+    'scan_peaks 在未变换四维原源上按必填 regions（全范围 [{"id":"all","ranges":{}}]）逐帧求平均谱的唯一最强峰，'
+    "默认沿 E，missing 全缺测、flat 平谱、tied 并列均保留空值。"
+    "峰位漂移用 drift，按真实时间排序，重复时间先平均有效峰位，再减去 baseline_before 之前的基准，"
+    "statistic 选 median 或 mean，time_unit 和 unit 可分别换算延迟及能量单位。"
+    "peak_indices 保留零起算的原始峰位索引，定标不可用时 drift.unit 可指定 index，勿按旧定标反推。"
+    "可选 difference 按 left 减 right，baseline_before 取此前有效帧均值归零，unit 可指定 eV 或 meV。"
+    "scan_quantile 按原始扫描帧计算扣背景后的能量分位数。每区填 id、ranges（X/Y 信号框）和 background"
+    "（X/Y 等采样面积背景框）。区间含两端，背景不能与信号共享采样点。已有选区先读取边界。"
+    "同图比较的区域一次列全。各能层积分相减后负值截零，按 E 升序求归一化累计强度"
+    "首次达到 quantile 的能量，零总量或缺测留空。答复、图表和后续工程沿用 measured.quantity_name。"
+    "0.5 对应中位能量 E50，区别于按峰高取值的半高位置。用 scan_curve 登记各区随扫描轴的曲线。"
+)
+AXIS_RANGES = {"type": "object", "properties": {key: INTERVAL for key in ("X", "Y", "E")},
+               "additionalProperties": False}
 MEASUREMENT = {
     **VERSIONED, **POINTING,
-    "operation": {"type": "string", "enum": ["stats", "profile", "peaks", "map", "scan"]},
-    "axis": {"type": "string", "enum": ["X", "Y", "E"], "description": "仅 profile/map/peaks 使用；stats/scan 请省略"},
+    "operation": {"type": "string", "enum": ["stats", "profile", "peaks", "map", "scan", "scan_peaks", "scan_quantile"]},
+    "axis": {"type": "string", "enum": ["X", "Y", "E"], "description": "profile/map/peaks/scan_peaks 使用"},
     "units": {"type": "string", "enum": ["index", "physical"]},
-    "ranges": {"type": "object", "properties": {key: INTERVAL for key in ("X", "Y", "E")},
-               "additionalProperties": False},
+    "ranges": AXIS_RANGES,
+    "regions": {"type": "array", "minItems": 1, "maxItems": 16,
+                "items": {"type": "object", "properties": {"id": TEXT, "ranges": AXIS_RANGES,
+                          "background": {"type": "object", "properties": {"X": INTERVAL, "Y": INTERVAL},
+                                         "required": ["X", "Y"], "additionalProperties": False}},
+                          "required": ["id", "ranges"], "additionalProperties": False}},
+    "quantile": {"type": "number", "minimum": 0, "maximum": 1, "description": "scan_quantile 的归一化累计阈值"},
+    "frame_range": {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 2, "maxItems": 2,
+                    "description": "scan_quantile 原始帧索引闭区间，从 0 开始，省略取全部帧"},
+    "difference": {"type": "object", "properties": {"left": TEXT, "right": TEXT, "unit": TEXT,
+                                                     "baseline_before": {"type": "number"}},
+                   "required": ["left", "right"], "additionalProperties": False},
+    "drift": {"type": "object", "properties": {
+        "baseline_before": {"type": "number", "description": "严格早于此延迟，单位为输出 time_unit（默认原单位）"},
+        "statistic": {"type": "string", "enum": ["median", "mean"]},
+        "time_unit": {"type": "string", "enum": ["fs", "ps"]},
+        "unit": {"type": "string", "enum": ["eV", "meV", "index"]}},
+        "required": ["baseline_before", "statistic"], "additionalProperties": False},
     "roi_axes": {"type": "array", "items": {"type": "string", "enum": ["X", "Y", "E"]},
                  "minItems": 2, "maxItems": 2, "uniqueItems": True,
                  "description": "盒框与背景对照的有序两轴，默认 [X,Y]"},
@@ -356,9 +429,9 @@ RESULT_REF = {**VERSIONED, "result_id": TEXT}
 REVIEW_SPEC = {
     "type": "object",
     "properties": {
-        "signal_id": TEXT,
+        "signal_id": {**TEXT, "description": "候选区域 measure(operation='stats') 成功回执中的 result_id，不能填选区编号。"},
         "control": {"type": "string", "enum": ["border", "region", "layer"]},
-        "control_id": TEXT,
+        "control_id": {**TEXT, "description": "region 或 layer 填对照区域 stats 的 result_id。border 不填。"},
         "expected": {"type": "string", "enum": ["higher", "lower"]},
     },
     "required": ("signal_id", "control", "expected"),
@@ -401,7 +474,7 @@ ASK_OPTION = {
         "reason": {"type": "string", "minLength": 1, "maxLength": 400},
         "recommended": {"type": "boolean"},
     },
-    "required": ("id", "label", "reason", "recommended"),
+    "required": ("id", "label", "reason"),
 }
 ASK_QUESTION = {
     "type": "object",
@@ -414,7 +487,7 @@ ASK_QUESTION = {
         "allow_text": {"type": "boolean"},
         "unit": {"type": "string", "minLength": 1, "maxLength": 32},
     },
-    "required": ("id", "prompt", "context", "selection", "options", "allow_text"),
+    "required": ("id", "prompt", "context", "selection", "options"),
 }
 PLAN_STEP = {
     "type": "object",
@@ -468,15 +541,16 @@ PROJECT_SCHEMA = {
 
 _TOOL_DICT: Dict[str, Tool] = {
     "get_workspace": Tool(
-        "列出已授权的数据源、页面树、视图网格与当前焦点。只读。",
+        "只读列出本会话可见的数据源、页面树、视图网格与当前焦点。空列表只反映本会话的可见范围。",
         {}, (), op_class=AuthorizationClass.READ,
     ),
     "describe_page": Tool(
-        "读取目标页面的类型、标题、参数版本、绑定视图、数据快照轴与形状。只读。",
+        "按 page_id 只读核对目标页的类型、标题、参数版本、绑定视图、数据快照轴与形状。已登记的页面无需先打开视图。",
         TARGET, (), op_class=AuthorizationClass.READ,
     ),
     "observe_plot": Tool(
-        "只读观察已授权数据并生成带参考网格的 PNG（不改页面与选区）。3D 页可选 xy/xz/yz 切面与层号，或 plane='ortho' 一次查看俯视+侧视三向切面；"
+        "只读观察已授权页面并生成 PNG（不改页面与选区）。builtin:generic_scene3d 仅支持整图预览，传 page_id 和可选 revision。"
+        "体数据页可选 xy/xz/yz 切面与层号，或 plane='ortho' 一次查看俯视+侧视三向切面；"
         "传 show_selections=true / include_draft_selections=true 可叠加当前全部正式与临时选区框。"
         "2D/1D 页省略 plane/indices。复看原图或圈选时传同一目标与 revision，并给出 image_id、panel（1 起）、"
         "region=[u,v] 或 [左,上,右,下]（0–1 归一化，u 在顶部向右、v 在右侧向下）；可选 zoom=true。",
@@ -497,19 +571,23 @@ _TOOL_DICT: Dict[str, Tool] = {
         "在页面快照上做只读临时测量（不登记页面、不改页面状态）。operation：stats（求和/均值/计数，可选 border 背景对照）、"
         "profile（沿 axis 求和并报告峰值与半高位置）、peaks（投影找极值，可给 layers/extrema）、map（沿 axis 投影二维图）、"
         "scan（逐帧求空间积分，保留扫描轴，需要 4D 扫描数据）。ranges 以绝对索引或物理单位包含两端；boxes 为 roi_axes 顺序的"
-        "并集盒框（按索引，grouped=true 时逐框逐层返回峰位及轴坐标范围）[A下限,A上限,B下限,B上限]；也可用 observe_plot 返回的 image_id+panel+region 定位。",
+        "并集盒框（按索引，grouped=true 时逐框逐层返回峰位及轴坐标范围）[A下限,A上限,B下限,B上限]；也可用 observe_plot 返回的 image_id+panel+region 定位。"
+        + SCAN_PEAK_HELP,
         MEASUREMENT, ("operation",), op_class=AuthorizationClass.READ,
     ),
     "preview": Tool(
-        "查看临时测量结果及证据摘要；image=true 时只生成一次预览 PNG；提供 review 时执行只读候选-对照均值方向复核（不登记页面）。",
+        "查看临时测量结果及证据摘要，image=true 时生成预览 PNG。仅在需要核对候选与对照均值方向时提供 review。"
+        "signal_id 和 control_id 分别来自同页候选和对照的 stats 测量回执，不能用框号、峰号或页面 ID 代替。",
         {**RESULT_REF, "image": {"type": "boolean"}, "review": REVIEW_SPEC}, ("result_id",),
         op_class=AuthorizationClass.READ,
     ),
     "commit_result": Tool(
         "把临时测量结果登记为结果页：scan 曲线提交为 slice_dos，X/Y/E 法向二维投影提交为 slice_yz/slice_xz/slice_xy。"
-        "必须给出判据 criterion；可选附带 review_id，复核与分歧信息作为参考元数据随结果保存。不改变当前焦点视图。",
+        "profile 也可提交为 slice_dos。scan_peaks 和 scan_quantile 用整组 result_id 一次提交为 scan_curve，"
+        "同一张图包含本次全部区域，保存实际扫描坐标、单位、断点和条件。"
+        "必须给出判据 criterion，可选附带 review_id，复核与分歧信息随结果保存。按返回的 result_page_id 核对新页，不改变当前焦点视图。",
         {**RESULT_REF, "request_id": REQUEST,
-         "artifact": {"type": "string", "enum": ["slice_xy", "slice_xz", "slice_yz", "slice_dos"]},
+          "artifact": {"type": "string", "enum": ["slice_xy", "slice_xz", "slice_yz", "slice_dos", "scan_curve"]},
          "criterion": TEXT,
          "review_id": TEXT},
         ("result_id", "request_id", "artifact", "criterion"),
@@ -542,8 +620,9 @@ _TOOL_DICT: Dict[str, Tool] = {
         ("request_id",), op_class=AuthorizationClass.SENSITIVE,
     ),
     "manage_view": Tool(
-        "管理视图网格与页面：new 把目标页（默认当前页）打开到新视图；new_blank 新增 Level 1 空白视图槽（不进页面树，满 6 格返回 view_limit）；"
-        "duplicate 复制目标页参数与显示状态并打开独立视图（也可用 open_view/activate 控制）；open 打开页面到新视图；"
+        "视图网格按需扩容。new/open 在新视图打开目标页，new_blank 新增 Level 1 空白视图槽（不进页面树）。"
+        "duplicate 复制目标页参数与显示状态，默认请求打开，可用 open_view/activate 控制。"
+        "复制时 fail_on_view_limit=true 要求先检查视图资源，否则即使返回 view_limit 也须核对 page_registered。"
         "activate_page / activate_view 切换焦点；bind 把页面绑定到空视图槽；switch_source 切换数据源；close 关闭视口但不删页面；"
         "swap 交换两个视图；zoom/unzoom 缩放或还原；rename 重命名页面；delete_page 删除页面（级联子页，主页受保护）；refresh 请求画布重绘。",
         {**TARGET, "action": {"type": "string", "enum": VIEW_ACTIONS},
@@ -555,7 +634,21 @@ _TOOL_DICT: Dict[str, Tool] = {
     ),
     "create_result": Tool(
         "按已注册页型创建页面（经 ext.page_types 动态解析，支持任意已注册结果页、自定义交互页与无数据源页）。"
-        "register 后默认只登记不抢焦点；open_view/activate 显式请求打开并聚焦。",
+        '自由绘制可旋转的三维场景用 builtin:generic_scene3d，无需加载数据。先查 inspect_plugin_contracts(topic="generic_scene3d") 获取图元、网格、重复阵列与相机格式。建议省略 camera 自动取景。'
+        '最小示例 {"page_kind":"builtin:generic_scene3d","params":{"scene":{"objects":[{"type":"box","size":[2,1,1],"color":"#4899DF"}]}},"open_view":true,"activate":true,"request_id":"scene-1"}。'
+        "从单页派生时 source_id 取原来源、parent_page_id 取原页面 ID。默认只登记。"
+        "三维源页沿指定轴积分用 builtin:axis_integral。params 示例 {\"axis_index\":2,\"low\":0,\"up\":0} "
+        "取第一个能量层的 XY 图。axis_index 为 0/1/2（X/Y/E），low、up 是从 0 开始且包含两端的绝对索引。"
+        '单曲线 builtin:generic_curve 的 params 示例 {"base_curve":{"label":"A","xlabel":"E (eV)",'
+        '"x_axis_key":"E","x_data":[0,1,2],"y_data":[2,null,4]}}。'
+        '同页多条 scan 或 profile 实测合图用 builtin:generic_curves，parent_page_id 传原页，params 传 '
+        '{"curves":{"series":[{"result_id":"测量编号","label":"A"},{"result_id":"另一编号","label":"B"}]}}。'
+        '宿主按有效引用取数，失效时仅重测 expired_result_ids。引用不能混填手工坐标。'
+        '独立数据的曲线组 builtin:generic_curves 的 params 示例 {"curves":{"xlabel":"t","ylabel":"I","series":'
+        '[{"label":"A","x_data":[0,1],"y_data":[3,2]},{"label":"B","x_data":[0,1],"y_data":[1,4]}]}}。'
+        "用实际坐标和测量值替换示例。每条曲线横纵坐标等长，x 严格单调且有限，缺测的 y 在原位置填 null。"
+        "组内最多 12 条，每条至少两点，横坐标不同时在 curves 中设 x_match_policy 为 per_curve。"
+        "open_view 请求打开，activate 请求聚焦。分别核对 page_registered、view_opened、focused，已登记时复用 page_id。",
         {**TARGET, "page_kind": TEXT, "parent_page_id": TEXT,
          "params": {"type": "object", "free": True}, "title": {"type": "string", "maxLength": 300},
          "open_view": {"type": "boolean"}, "activate": {"type": "boolean"},
@@ -581,15 +674,16 @@ _TOOL_DICT: Dict[str, Tool] = {
         {}, (), op_class=AuthorizationClass.READ,
     ),
     "list_plugin_actions": Tool(
-        "列出当前插件经 agent.tools 贡献的动作及参数说明。内置工具可用 describe_plugin_action 单独查询。",
-        {}, (), op_class=AuthorizationClass.READ,
+        "列出可用插件动作，默认含完整参数。summary=true 仅列摘要，按 ID 用 describe_plugin_action 展开。"
+        "已知动作 ID 和参数时可直接 run_plugin_action，无需重复查询。",
+        {"summary": {"type": "boolean"}}, (), op_class=AuthorizationClass.READ,
     ),
     "describe_plugin_action": Tool(
-        "查看动态工具目录里单个工具的参数、单位约束、适用页型、授权类别与示例。只读。",
+        "只读查看动作参数、单位约束、适用页型、授权类别与示例。动作 ID 是 run_plugin_action 的 tool_id 参数。",
         {"tool_id": TEXT}, ("tool_id",), op_class=AuthorizationClass.READ,
     ),
     "run_plugin_action": Tool(
-        "调用扩展点贡献（agent.tools）的工具，按工具声明授权。要在图上框选，先查 "
+        "调用插件动作，按工具声明授权。动作标识只填入 tool_id，参数对象放在 params。要在图上框选，先查 "
         "builtin.crop_selection:add_selection 的参数。多个选区用一次 batch_bounds 提交，传入 view_id、"
         "page_id 和 revision，再用 builtin.crop_selection:list_selections 核对编号与范围。"
         "measure 的 boxes 只用于测量。重复请求必须沿用原 request_id 和参数。",
@@ -597,8 +691,7 @@ _TOOL_DICT: Dict[str, Tool] = {
         ("tool_id", "request_id"), op_class=AuthorizationClass.SENSITIVE,
     ),
     "inspect_plugin_contracts": Tool(
-        "实时读取 bandscope/contracts/、槽位/锚点表与范例，查询 2.0 契约签名、槽位锚点、扩展点、"
-        "2D/3D 交互工具与叠加层原语、页型/导出器/Agent 工具贡献方式。只读，不复制文档。",
+        "只读查询实时插件契约、槽位、扩展点与范例。优先传类名或类名.方法名查定义，模块名查全文，留空查索引。",
         {"topic": {"type": "string", "minLength": 0, "maxLength": 120}}, (), op_class=AuthorizationClass.READ,
     ),
     "test_plugin_interaction": Tool(
@@ -609,7 +702,7 @@ _TOOL_DICT: Dict[str, Tool] = {
         ("project_id",), op_class=AuthorizationClass.READ,
     ),
     "query_plugin_api": Tool(
-        "离线查询实时插件契约参考（与 inspect_plugin_contracts 同源，动态读取 contracts/ 与槽位锚点表）。",
+        "与 inspect_plugin_contracts 同源。按类名或类名.方法名查实时定义，模块名查全文，留空查索引。",
         {"query": {"type": "string", "minLength": 0, "maxLength": 200},
          "section": {"type": "string", "minLength": 0, "maxLength": 200}},
         (), op_class=AuthorizationClass.READ,
@@ -651,7 +744,9 @@ _TOOL_DICT: Dict[str, Tool] = {
         op_class=AuthorizationClass.READ,
     ),
     "edit_project_file": Tool(
-        "对当前绑定工程内的已有 UTF-8 文本文件做同文件多处精确字面替换（1–8 项，每项 old_text/new_text 各不超过 8,192 字符）。"
+        "编辑当前绑定工程的已有 UTF-8 文本文件。追加行用 append_lines（每项是一行，不带换行符），"
+        "保留原文、编码和换行风格，已有相同尾行时拒绝重复追加。与 edits 二选一。"
+        "局部替换用 edits（1–8 项，每项 old_text/new_text 各不超过 8,192 字符）。"
         "全部旧文本须在同一原文上唯一命中且互不重叠，否则整组不写。优先用于大文件局部修复；"
         "注意模型单次工具参数 JSON 总长（含外壳与转义）仍受 65,536 字符限制。必须提供整文件 file_digest 作为 baseline。",
         {
@@ -660,8 +755,11 @@ _TOOL_DICT: Dict[str, Tool] = {
             "baseline": FILE_SHA256,
             "request_id": REQUEST,
             "edits": {"type": "array", "items": EDIT_ITEM, "minItems": 1, "maxItems": 8},
+            "append_lines": {"type": "array", "minItems": 1, "maxItems": 8, "items": {
+                "type": "string", "minLength": 1, "maxLength": 8192, "pattern": r"[^\r\n\x00]+",
+            }},
         },
-        ("project_id", "path", "baseline", "request_id", "edits"),
+        ("project_id", "path", "baseline", "request_id"),
         op_class=AuthorizationClass.PROJECT_EDIT,
     ),
     "write_project_file": Tool(
@@ -714,7 +812,9 @@ _TOOL_DICT: Dict[str, Tool] = {
     ),
     "run_oneshot_code": Tool(
         "在已验证的受限进程（AppContainer + Job Object，仅 Windows）里运行一次性临时数值代码 compute(inputs, params)，"
-        "读取只读输入并返回声明输出与轴信息；隔离不可用时如实返回 isolation_unavailable，绝不回退普通 Python。",
+        "输入按所列轴顺序排列，无效值为 NaN。ranges 按轴坐标，frames 按完整四维快照的原索引取帧，"
+        "不能与 T 范围合用。参考帧请另传一个带 frames 的输入，不支持 reference。result_id 限本会话临时曲线或图。"
+        "隔离不可用时返回 isolation_unavailable，绝不回退普通 Python。",
         {"request_id": REQUEST,
          "inputs": {"type": "array", "items": ONESHOT_INPUT, "minItems": 1, "maxItems": 8},
          "code": {"type": "string", "minLength": 1, "maxLength": 65536},
@@ -732,7 +832,8 @@ _TOOL_DICT: Dict[str, Tool] = {
     ),
     "ask_user": Tool(
         "当不同选择会明显改变科学结果、范围、产品行为或不可逆操作时向用户提问 1–3 个问题；"
-        "模型不能替用户选择。",
+        "每个选项需 id、label、reason。没有推荐项时省略 recommended，最多推荐一项。"
+        "没有合理选项时传 options=[] 和 allow_text=true。模型不能替用户选择。",
         {"questions": {"type": "array", "items": ASK_QUESTION, "minItems": 1, "maxItems": 3}},
         ("questions",), interaction=True, op_class=AuthorizationClass.CHOICE,
     ),
@@ -797,14 +898,14 @@ _TOOL_DICT: Dict[str, Tool] = {
     ),
 }
 
-TOOLS: Dict[str, Tool] = _TOOL_DICT
+TOOLS: Dict[str, Tool] = {name: replace(tool, builtin_name=name) for name, tool in _TOOL_DICT.items()}
 LIBRARY_TOOLS = frozenset({"save_draft", "validate_draft", "test_algorithm", "run_volume_action"})
 INTERACTION_TOOLS = _INTERACTION_TOOLS
 ANALYSIS_TOOLS = ("get_workspace", "describe_page", "observe_plot", "measure", "preview",
                   "commit_result", "inspect_controls", "operate_control", "run_selection_edc",
                   "list_page_types", "manage_view", "create_result",
                   "export_1d", "export_map", "list_plugin_actions", "describe_plugin_action",
-                  "run_plugin_action", "inspect_plugin_contracts", "run_oneshot_code")
+                  "run_plugin_action", "inspect_plugin_contracts")
 PLUGIN_ACTION_TOOLS = ("list_plugin_actions", "describe_plugin_action", "run_plugin_action")
 AUTHORING_TOOLS = ("query_plugin_api", "inspect_plugin_contracts", "list_projects", "find_project",
                    "search_project_files", "read_project_file", "write_project_file", "edit_project_file",
@@ -831,17 +932,16 @@ def _tighten_measure_no_vision(tool: Tool) -> Tool:
         "profile（沿 axis 求和并报告峰值与半高位置）、peaks（投影找极值，可给 layers/extrema）、map（沿 axis 投影二维图）、"
         "scan（逐帧求空间积分，保留扫描轴，需要 4D 扫描数据）。ranges 以绝对索引或物理单位包含两端；boxes 为 roi_axes 顺序的"
         "并集盒框（按索引，grouped=true 时逐框逐层返回峰位及轴坐标范围）[A下限,A上限,B下限,B上限]。当前模型未启用视觉，不支持按图定位。"
+        + SCAN_PEAK_HELP
     )
-    return Tool(desc, props, tool.required, interaction=tool.interaction,
-                op_class=tool.op_class, version=tool.version)
+    return replace(tool, description=desc, properties=props)
 
 
 def _tighten_preview_no_vision(tool: Tool) -> Tool:
     """Return a shallow copy of ``preview`` without ``image`` flag (never mutates TOOLS)."""
     props = {k: v for k, v in tool.properties.items() if k != "image"}
     desc = "查看临时测量结果及证据摘要；提供 review 时执行只读候选-对照均值方向复核（不登记页面）。当前模型未启用视觉，不支持生成或发送预览图。"
-    return Tool(desc, props, tool.required, interaction=tool.interaction,
-                op_class=tool.op_class, version=tool.version)
+    return replace(tool, description=desc, properties=props)
 
 
 def toolset(work_mode: str, builtin: Optional[str] = None, *, oneshot: bool = False,
@@ -879,8 +979,11 @@ def toolset(work_mode: str, builtin: Optional[str] = None, *, oneshot: bool = Fa
             chosen["measure"] = _tighten_measure_no_vision(chosen["measure"])
         if "preview" in chosen:
             chosen["preview"] = _tighten_preview_no_vision(chosen["preview"])
-    if builtin == "plan" and "export_1d" in chosen:
-        pass
+    if builtin == "plan" and "run_selection_edc" in chosen:
+        preview = chosen["run_selection_edc"]
+        chosen["run_selection_edc"] = replace(
+            preview, description="预览页面选区积分 EDC，计划阶段禁止登记结果页。",
+            properties={**preview.properties, "register": {"type": "boolean", "enum": [False]}})
     return chosen
 
 

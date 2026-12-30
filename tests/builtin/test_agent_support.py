@@ -311,7 +311,7 @@ def probe_entry_source(
 
 PROBE_NUMERIC_JSON = {
     "schema": 1,
-    "entry": "tests/selftest.py",
+    "entry": "numeric_selftest.py",
     "function": "run",
     "timeout": 10,
     "tests": [
@@ -417,7 +417,7 @@ def write_probe_project(
     if include_selftest:
         files.update({
             "tests/selftest.json": json.dumps(PROBE_NUMERIC_JSON, ensure_ascii=False, indent=2),
-            "tests/selftest.py": PROBE_NUMERIC_PY,
+            "numeric_selftest.py": PROBE_NUMERIC_PY,
             "tests/ui_selftest.py": PROBE_UI_SELFTEST_PY,
         })
     last = create

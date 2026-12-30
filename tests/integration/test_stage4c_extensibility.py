@@ -21,6 +21,8 @@ from bandscope.builtin.crop_selection.entry import CropSelectionPlugin
 from bandscope.builtin.crop_selection.service import CROP_SELECTION_SERVICE
 from bandscope.builtin.data.entry import DataComputePlugin
 from bandscope.builtin.display_controls.entry import DisplayControlsPlugin
+from bandscope.builtin.export.entry import ExportPlugin
+from bandscope.builtin.persistence.entry import PersistencePlugin
 from bandscope.builtin.shell.entry import ShellPlugin
 from bandscope.builtin.slicing.entry import SlicingPlugin
 from bandscope.builtin.spectral_analysis.entry import SpectralAnalysisPlugin
@@ -79,6 +81,7 @@ class _CustomSpectralAnalysisPlugin(BandScopePlugin):
     """第三方曲线能谱分析：要求 3D 数据与能量轴 E，可按参数缩放并支持重算。"""
 
     def activate(self, ctx) -> None:
+        self.ctx = ctx
         schema = ParameterSchema(
             fields=(
                 ParameterFieldSpec(
@@ -105,6 +108,7 @@ class _CustomSpectralAnalysisPlugin(BandScopePlugin):
                 "x_label": "E",
                 "x_unit": e_axis.unit,
                 "y_label": "Scaled Intensity",
+                "y_unit": "counts",
             }
 
         ctx.extensions.register(
@@ -123,6 +127,30 @@ class _CustomSpectralAnalysisPlugin(BandScopePlugin):
                 "schema": schema,
             },
         )
+
+
+class _DownstreamAnalysisPlugin(BandScopePlugin):
+    def activate(self, ctx):
+        self.ctx = ctx
+        self.received = []
+
+        def consume(req):
+            self.received.append(req.snapshot)
+            return {"x": req.snapshot.axes[0].values, "y": req.snapshot.array * 2}
+
+        def make_map(req):
+            return {"result_kind": "map2d", "x": [3, 1, 0], "y": [-2, 0],
+                    "x_label": "k", "x_unit": "1/A", "y_label": "E", "y_unit": "eV",
+                    "value_label": "Slope", "value_unit": "counts/eV",
+                    "data": req.params.get("data", [[7, 8], [9, 10], [11, 12]])}
+
+        for name, kind, func, out in (("double", "1d", consume, "curve"),
+                                      ("map", "3d", make_map, "map2d")):
+            ctx.extensions.register(
+                EXT_SPECTRAL_ANALYSES, "lab_next:" + name, func, entry=name,
+                version="1.0", accepts=">=1,<2", display_name=name,
+                metadata={"required_data_kinds": [kind], "result_kind": out},
+            )
 
 
 class _CustomCalibrationSolverPlugin(BandScopePlugin):
@@ -173,8 +201,117 @@ class Stage4CExtensibilityTests(unittest.TestCase):
         ky_nonuni = np.array([-2.0, -1.2, -0.3, 0.1, 0.9, 2.5])  # 非均匀轴
         energy = np.linspace(-2.0, 0.0, 7)
         delay = np.array([0.0, 100.0])
-        np.savez(path, data=vol, kx=kx_rev, ky=ky_nonuni, energy=energy, delay=delay)
+        np.savez(path, data=vol, kx=kx_rev, ky=ky_nonuni, energy=energy, E_unit=["eV"], delay=delay)
         return path
+
+    def test_external_analysis_results_validation_and_restored_parent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            kernel = lifecycle.KernelRuntime(data_root=root / "data")
+            kernel._register_kernel_services()
+            spec = SpectralAnalysisPlugin()
+            consumer = _DownstreamAnalysisPlugin()
+            try:
+                for ident, plugin in (
+                    ("builtin.shell", ShellPlugin()), ("builtin.data", DataComputePlugin()),
+                    ("builtin.canvas", CanvasPlugin()), ("builtin.workspace", WorkspacePlugin()),
+                    ("builtin.display_controls", DisplayControlsPlugin()),
+                    ("builtin.spectral_analysis", spec), ("builtin.export", ExportPlugin()),
+                    ("builtin.persistence", PersistencePlugin()), ("lab_spec", _CustomSpectralAnalysisPlugin()),
+                    ("lab_next", consumer),
+                ):
+                    kernel.activate_plugin_object(plugin, plugin_id=ident, version="2.0.0")
+                ws = consumer.ctx.get_service(CORE_WORKSPACE)
+                curves = consumer.ctx.get_service("builtin.spectral_analysis.curve_pages")
+                export = consumer.ctx.get_service("core.export")
+                persist = consumer.ctx.get_service("core.persistence")
+                path = self._save_4d_npz(root / "sample.npz")
+                loaded = kernel.services.lookup(CORE_DATA).load_source(str(path), activate=True, auto_open=False)
+                # 删除源根页会关闭整份源，测试应删除原分析父页而保留同源的新父页。
+                source_root = ws.create_page("builtin:home", source_id=loaded.source_id,
+                                             open_view=False, activate=False)
+                self.assertTrue(source_root.ok, source_root)
+                home = ws.create_page("builtin:home", source_id=loaded.source_id,
+                                      parent_page_id=source_root.page_id,
+                                      params={"frame_index": 0}, open_view=False, activate=False)
+                self.assertTrue(home.ok, home)
+
+                def run(name, parent=home.page_id, **params):
+                    return spec.runtime.run_external_analysis(name, parent, params=params,
+                                                              open_view=False, activate=False)
+
+                def values(pid):
+                    read = curves.read_curve_axes(page_id=pid)
+                    self.assertTrue(read["ok"], read)
+                    return read["curves"][0]["y_data"]
+
+                start = run("lab_spec:mean_edc", scale=3)
+                self.assertTrue(start["ok"], start)
+                pid = start["page_id"]
+                with self.subTest("curve"):
+                    np.testing.assert_array_equal(values(pid), [6] * 7)
+                    self.assertEqual(curves.read_curve_axes(page_id=pid)["x_unit"], "eV")
+                with self.subTest("export"):
+                    target = root / "curve.npz"
+                    written = export.export_page(pid, "npz", str(target))
+                    self.assertTrue(written.ok, written)
+                    with np.load(target, allow_pickle=False) as payload:
+                        np.testing.assert_array_equal(payload["intensity"], [6] * 7)
+                        self.assertEqual(payload["x_unit"].item(), "eV")
+                        self.assertEqual(payload["y_unit"].item(), "counts")
+                        self.assertEqual(payload["page_id"].item(), pid)
+                        self.assertEqual(payload["source_id"].item(), loaded.source_id)
+                with self.subTest("second analysis"):
+                    twice = run("lab_next:double", pid)
+                    self.assertTrue(twice["ok"], twice)
+                    np.testing.assert_array_equal(consumer.received[0].array, [6] * 7)
+                    self.assertEqual(consumer.received[0].axes[0].unit, "eV")
+                    self.assertEqual(consumer.received[0].axes[1].unit, "counts")
+                    np.testing.assert_array_equal(values(twice["page_id"]), [12] * 7)
+                with self.subTest("map"):
+                    image = run("lab_next:map")
+                    self.assertTrue(image["ok"], image)
+                    image_id = image["page_id"]
+                    record = ws.get_page(image_id).provenance["params"]["map"]
+                    self.assertEqual(record["value_label"], "Slope")
+                    self.assertEqual(record["value_unit"], "counts/eV")
+                    self.assertEqual(record["xlabel"], "k")
+                    target = root / "image.npz"
+                    self.assertTrue(export.export_page(image_id, "npz", str(target)).ok)
+                    with np.load(target, allow_pickle=False) as payload:
+                        np.testing.assert_array_equal(payload["intensity"], [[7, 8], [9, 10], [11, 12]])
+                        self.assertEqual(payload["value_label"].item(), "Slope")
+                        self.assertEqual(payload["page_id"].item(), image_id)
+                        self.assertEqual(payload["source_id"].item(), loaded.source_id)
+                    failed = spec.runtime.recompute_external_analysis(image_id, params_override={"data": [[1]]})
+                    self.assertFalse(failed["ok"])
+                    self.assertEqual(ws.get_page(image_id).provenance["params"]["map"], record)
+                with self.subTest("validation"):
+                    before = ws.get_page(pid).provenance["params"]
+                    self.assertEqual(run("lab_spec:mean_edc", scale=200)["code"], "invalid_params")
+                    bad = spec.runtime.recompute_external_analysis(pid, params_override={"scale": 200})
+                    self.assertEqual(bad["code"], "invalid_params")
+                    self.assertEqual(ws.get_page(pid).provenance["params"], before)
+                with self.subTest("restore"):
+                    recipe = str(root / "analysis.bsview.json")
+                    saved = persist.save_recipe(recipe, page_id=pid)
+                    self.assertTrue(saved.ok, saved)
+                    before = {p.page_id for p in ws.list_pages()}
+                    restored = persist.load_recipe(recipe)
+                    self.assertTrue(restored.ok, restored)
+                    new_curve, = [p for p in ws.list_pages()
+                                  if p.page_id not in before and p.page_kind == "builtin:generic_curve"]
+                    self.assertNotEqual(new_curve.parent_page_id, home.page_id)
+                    record = new_curve.provenance["params"]["external_analysis"]
+                    self.assertEqual(record["source_page_id"], new_curve.parent_page_id)
+                    self.assertTrue(ws.delete_page(home.page_id).ok)
+                    self.assertIsNone(ws.get_page(home.page_id))
+                    self.assertIsNotNone(ws.get_page(new_curve.parent_page_id))
+                    updated = spec.runtime.recompute_external_analysis(new_curve.page_id, params_override={"scale": 4})
+                    self.assertTrue(updated["ok"], updated)
+                    np.testing.assert_array_equal(values(new_curve.page_id), [8] * 7)
+            finally:
+                kernel.shutdown()
 
     def test_stage4c_slicing_spectral_and_calibration(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -277,13 +414,13 @@ class Stage4CExtensibilityTests(unittest.TestCase):
                 curve_pid = run_res["page_id"]
                 curve_page = workspace.get_page(curve_pid)
                 self.assertEqual(curve_page.page_kind, "builtin:generic_curve")
-                y_init = np.asarray(curve_page.provenance["params"]["base_curve"]["y"], dtype=float)
+                y_init = np.asarray(curve_page.provenance["params"]["base_curve"]["y_data"], dtype=float)
                 np.testing.assert_allclose(y_init, 6.0, atol=1e-5)  # 帧0=2.0 * scale 3.0
 
                 # 原地重算为 scale=5.0 -> y 应更新为 10.0
                 recomp = spec_p.runtime.recompute_external_analysis(curve_pid, params_override={"scale": 5.0})
                 self.assertTrue(recomp["ok"], recomp)
-                y_recomp = np.asarray(workspace.get_page(curve_pid).provenance["params"]["base_curve"]["y"], dtype=float)
+                y_recomp = np.asarray(workspace.get_page(curve_pid).provenance["params"]["base_curve"]["y_data"], dtype=float)
                 np.testing.assert_allclose(y_recomp, 10.0, atol=1e-5)
 
                 # 在 1D 曲线页上发现分析 -> 不兼容且给出明确原因

@@ -84,14 +84,18 @@ class SelectionBoxController(QObject):
 
     selection_changed = pyqtSignal()
     entries_changed = pyqtSignal()
+    # 两个显示信号可能同时发出，重绘和同步控制器也会触发。正式变更单独通知一次。
+    committed = pyqtSignal(str, str)
 
-    def __init__(self, parent=None, page_selections=None):
+    def __init__(self, parent=None, page_selections=None, *, prepare_edit=None):
         super().__init__(parent)
         self.popup = SelectionBoxPopup(parent)
         self.cursor = QCursor(Qt.CrossCursor)
         self.enabled = False
         self.page_id = None
         self.selection = None
+        self.preview_id = None
+        self._prepare_edit = prepare_edit
         #: 页级选区记录；不给就自己建一份（独立使用、单元测试都是这种）。
         self.page_selections = (
             page_selections if page_selections is not None else PageSelections()
@@ -109,6 +113,8 @@ class SelectionBoxController(QObject):
 
     @property
     def active_selection_id(self):
+        if self.preview_id is not None:
+            return self.preview_id
         return self.page_selections.active_id(self.page_id)
 
     def entries_for_page(self, page_id=None):
@@ -160,6 +166,7 @@ class SelectionBoxController(QObject):
             self._syncing = False
 
     def _set_active_entry(self, selection_id, *, notify=True):
+        self.preview_id = None
         if self.page_id is not None:
             self.page_selections.set_active(self.page_id, selection_id)
         entry = self.entry(selection_id)
@@ -214,6 +221,7 @@ class SelectionBoxController(QObject):
             return None
         selection_id = self.page_selections.add(self.page_id, selection)
         self._set_active_entry(selection_id, notify=False)
+        self.committed.emit(self.page_id, "add")
         self.selection_changed.emit()
         self.entries_changed.emit()
         return selection_id
@@ -221,15 +229,21 @@ class SelectionBoxController(QObject):
     def activate_selection(self, selection_id, *, notify=True):
         if self.entry(selection_id) is None:
             return False
-        self._set_active_entry(selection_id, notify=notify)
+        changed = self.active_selection_id != selection_id
+        self._set_active_entry(selection_id, notify=False)
+        if notify:
+            if changed:
+                self.committed.emit(self.page_id, "activate")
+            self.selection_changed.emit()
         return True
 
     def update_selection(self, selection_id, selection, *, notify=True):
         if not self.page_selections.replace_selection(self.page_id, selection_id, selection):
             return False
         if selection_id == self.active_selection_id:
-            self._set_active_entry(selection_id, notify=notify)
-        elif notify:
+            self._set_active_entry(selection_id, notify=False)
+        if notify:
+            self.committed.emit(self.page_id, "update")
             self.selection_changed.emit()
         return True
 
@@ -239,6 +253,7 @@ class SelectionBoxController(QObject):
             return False
         if was_active:
             self._set_active_entry(self.page_selections.active_id(self.page_id), notify=False)
+        self.committed.emit(self.page_id, "remove")
         self.selection_changed.emit()
         self.entries_changed.emit()
         return True
@@ -257,6 +272,7 @@ class SelectionBoxController(QObject):
                 self.popup.set_entry(self.entry(selection_id))
             finally:
                 self._syncing = False
+        self.committed.emit(self.page_id, "rename")
         self.entries_changed.emit()
         return True
 
@@ -267,6 +283,7 @@ class SelectionBoxController(QObject):
 
     def set_selection(self, selection, *, notify=True):
         selection_id = self.active_selection_id
+        changed = self.selection != selection
         if selection is not None and self.page_id is not None:
             if selection_id is None:
                 selection_id = self.page_selections.add(self.page_id, selection)
@@ -276,7 +293,11 @@ class SelectionBoxController(QObject):
                 self.page_selections.replace_selection(self.page_id, selection_id, selection)
         elif selection is None:
             selection_id = None
-        self._set_active_entry(selection_id, notify=notify)
+        self._set_active_entry(selection_id, notify=False)
+        if notify:
+            if changed and self.page_id is not None:
+                self.committed.emit(self.page_id, "update")
+            self.selection_changed.emit()
 
     def commit_edits(self):
         if self._syncing or self.selection is None:
@@ -287,6 +308,10 @@ class SelectionBoxController(QObject):
             self.popup.set_error(str(exc))
             return False
         changed = selection != self.selection
+        if changed and self._prepare_edit is not None:
+            selection = self._prepare_edit(self.page_id, selection)
+            if selection is None:
+                return False
         self.set_selection(selection, notify=changed)
         return True
 
@@ -307,6 +332,7 @@ class SelectionBoxController(QObject):
 
     def _refresh_after_geometry_change(self, changed_pages):
         if self.page_id is not None and self.page_id in changed_pages:
+            self.preview_id = None
             active_id = self.page_selections.active_id(self.page_id)
             entry = self.page_selections.entry(self.page_id, active_id)
             self.selection = entry.selection if entry is not None else None
@@ -323,8 +349,12 @@ class SelectionBoxController(QObject):
                 continue
             entries = list(state.get("entries") or ())
             changed = False
-            id_map = {}
             desired = {int(selection_id) for selection_id, _name, _selection in entries}
+            if any(self.page_selections.entry(page_id, sid) is None for sid in desired):
+                # 清空后按原编号恢复，不能把有空洞的 Z2、Z3 重新排成 Z1、Z2。
+                self.page_selections.restore_entries(page_id, entries, state.get("active_id"))
+                changed_pages.append(page_id)
+                continue
             for entry in list(self.page_selections.entries_for_page(page_id)):
                 sid = int(entry.selection_id)
                 if sid not in desired:
@@ -340,14 +370,7 @@ class SelectionBoxController(QObject):
                     if existing.name != str(name):
                         self.page_selections.rename(page_id, sid, str(name))
                         changed = True
-                else:
-                    new_id = self.page_selections.add(page_id, selection, name=str(name))
-                    if new_id is not None:
-                        id_map[sid] = int(new_id)
-                        changed = True
             target_active = state.get("active_id")
-            if target_active is not None:
-                target_active = id_map.get(int(target_active), int(target_active))
             current_active = self.page_selections.active_id(page_id)
             if current_active != target_active:
                 if target_active is None or self.page_selections.entry(page_id, target_active) is not None:
@@ -396,6 +419,7 @@ class SelectionBoxController(QObject):
         self.popup.hide()
         self.enabled = False
         self.page_id = None
+        self.preview_id = None
         self.selection = None
         self._context = None
         self._e_flip = False
@@ -413,4 +437,5 @@ class SelectionBoxController(QObject):
     def dispose(self):
         """插件停用：收起控制器并销毁浮窗（页级条目随插件实例释放）。"""
         self.deactivate()
+        self._prepare_edit = None
         self.popup.dispose()

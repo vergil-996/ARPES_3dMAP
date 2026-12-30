@@ -233,7 +233,9 @@ class PathSamplerCatalog:
     ) -> PathSliceRequest:
         norm_nodes: List[Tuple[float, float, str]] = []
         for idx, node in enumerate(nodes or ()):
-            if hasattr(node, "kx") and hasattr(node, "ky"):
+            if isinstance(node, PathNode):
+                norm_nodes.append((node.x, node.y, node.label))
+            elif hasattr(node, "kx") and hasattr(node, "ky"):
                 norm_nodes.append((float(node.kx), float(node.ky), str(getattr(node, "label", "") or f"P{idx+1}")))
             elif isinstance(node, Mapping):
                 norm_nodes.append(

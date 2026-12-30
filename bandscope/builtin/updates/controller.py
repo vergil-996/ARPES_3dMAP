@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import os
 import sys
-from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional
 
 from PyQt5.QtCore import QCoreApplication, QObject, Qt, QThread, QTimer, QUrl, pyqtSignal
@@ -129,10 +128,7 @@ class _InstallerDownloadThread(QThread):
             path = str(result.get("path") or "")
             digest = str(result.get("sha256") or "")
             if self.isInterruptionRequested():
-                try:
-                    Path(path).unlink(missing_ok=True)
-                except OSError:
-                    pass
+                # 流式传输已经完成。此时完整文件可能位于用户指定目录，不能按路径删除。
                 self.failed.emit("下载已取消。")
                 return
             verification = self._service.verify_installer(path, digest)

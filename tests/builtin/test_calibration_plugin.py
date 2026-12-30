@@ -164,7 +164,8 @@ class CalibrationPluginTests(unittest.TestCase):
         }
         # 新架构：切片定标入口位于画布悬浮工具栏，在 XY/XZ/YZ 轴切片、路径切片结果页，
         # 以及横轴可为 E 的 1D 曲线页（内置单曲线 1D 与自定义多曲线页）显示。
-        self.assertEqual(set(slots), {"builtin.calibration:slice_calibration"})
+        self.assertEqual(set(slots), {"builtin.calibration:slice_calibration", "builtin.calibration:solver"})
+        self.assertEqual(slots["builtin.calibration:solver"].slot_id, "canvas.context_menu")
         slot_item = slots["builtin.calibration:slice_calibration"]
         self.assertEqual(slot_item.slot_id, "canvas.floating_toolbar")
         self.assertEqual(slot_item.when.view_kinds, ("2d", "1d", "custom"))
@@ -196,10 +197,20 @@ class CalibrationPluginTests(unittest.TestCase):
                 "builtin.calibration:energy_calibration",
                 "builtin.calibration:energy_zero",
                 "builtin.calibration:export_calibrated",
+                "builtin.calibration:list_calibration_solvers",
+                "builtin.calibration:preview_calibration",
+                "builtin.calibration:request_calibration_commit",
+                "builtin.calibration:cancel_calibration",
             },
         )
+        commands = {"builtin.calibration:" + name for name in (
+            "list_calibration_solvers", "preview_calibration", "request_calibration_commit", "cancel_calibration",
+        )}
         for tool in tools.values():
-            self.assertTrue(callable(tool.handler))
+            if tool.tool_id in commands:
+                self.assertEqual(tool.command_id, tool.tool_id)
+            else:
+                self.assertTrue(callable(tool.handler))
 
     # ------------------------------------------------------------------ 快照适配
     def test_snapshot_adapter_matches_legacy_analyzer_core_coordinates(self):

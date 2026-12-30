@@ -33,6 +33,47 @@ def invalid(field, expected, reason="invalid_value", action="按字段约束修�
                     next_action=action, executed=False)
 
 
+def snapshot_in_axis_order(snapshot):
+    """返回依照快照坐标排列的数值和有效掩膜视图，扫描维保持在末尾。
+
+    二维方阵无法从长度判断方向。必须使用提供者的布局声明，不能猜测转置。
+    一维曲线的第二个 AxisSpec 描述强度，不占数组维。
+    """
+    data = np.asarray(snapshot.array)
+    n = data.ndim
+    if n not in (1, 2, 3, 4) or getattr(snapshot.kind, "value", snapshot.kind) != f"{n}d":
+        raise ValueError("快照类型与数组维数不一致。")
+    axes = tuple(snapshot.axes)
+    if n == 1:
+        axes = axes[:1]
+    elif n == 4 and len(axes) == 3 and snapshot.scan is not None:
+        axes += (snapshot.scan,)
+    if len(axes) != n:
+        raise ValueError("快照缺少与数组各维对应的坐标。")
+    layout = (snapshot.metadata or {}).get("array_axis_order")
+    if layout is None:
+        if n == 2:
+            raise ValueError("二维快照缺少 array_axis_order，无法确定行列对应的坐标。")
+        layout = tuple(range(n))
+    if (not isinstance(layout, (list, tuple)) or len(layout) != n
+            or any(type(i) is not int for i in layout)
+            or sorted(layout) != list(range(n)) or (n == 4 and layout[-1] != 3)):
+        raise ValueError("快照维序声明无效。")
+    order = tuple(layout.index(i) for i in range(n))
+    values = data.transpose(order)
+    for axis, length in zip(axes, values.shape):
+        coords = np.asarray(axis.values)
+        if coords.shape != (length,) or not np.isfinite(coords).all():
+            raise ValueError("快照坐标长度或数值无效。")
+    mask = snapshot.mask
+    if mask is not None:
+        mask = np.asarray(mask, dtype=bool)
+        if mask.shape != data.shape:
+            raise ValueError("快照有效掩膜与数值数组形状不一致。")
+        mask = mask.transpose(order)
+    return values, mask
+
+
 @dataclass(frozen=True)
 class Snapshot:
     raw: object

@@ -13,6 +13,8 @@ from __future__ import annotations
 import copy
 import logging
 import time
+import weakref
+from contextlib import ExitStack
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -29,8 +31,10 @@ from bandscope.builtin.canvas.axis_title_controller import (
     AxisTitleState,
     ThreeAxisTitlesDialog,
     axis_title_key,
+    volume_axis_defaults,
 )
 from bandscope.builtin.canvas.context_menu import ordered_menu_contributions
+from bandscope.builtin.canvas.geometry3d import sample_display_profile
 from bandscope.builtin.canvas.topics import (
     CANVAS_CAMERA_CHANGED_TOPIC,
     CANVAS_CONTEXT_MENU_CLOSED_TOPIC,
@@ -64,7 +68,7 @@ from bandscope.contracts.canvas import (
     RayProfile3D,
     RaySegment3D,
 )
-from bandscope.contracts.data import DataKind, DataScope, DataSnapshot
+from bandscope.contracts.data import DataKind, DataSnapshot
 from bandscope.contracts.errors import ContractError, CoreServiceFatalError, ErrorCode, TaskCancelledError
 from bandscope.contracts.plugin import Disposable
 from bandscope.contracts.services import (
@@ -78,6 +82,7 @@ from bandscope.contracts.services import (
     EXT_VOLUME_DISPLAY_HOOKS,
 )
 from bandscope.contracts.services import EVENT_SHELL_THEME_CHANGED  # noqa: F401
+from bandscope.core.data_scope import page_input_scope
 from bandscope.core.display_style import resolved_render_quality
 from bandscope.core.drawing_ratio import world_spacing
 from bandscope.core.slice_locator_scene import SliceLocatorScene
@@ -95,7 +100,6 @@ _LOGGER = logging.getLogger("bandscope.canvas.service")
 
 # 事件主题常量定义在 `bandscope.builtin.canvas.topics`，这里重导出保持既有导入路径。
 THREE_D_AXIS_KEYS = ("X", "Y", "E")
-_DEFAULT_THREE_D_AXIS_TITLES = ("Kx", "Ky", "E (eV)")
 
 _OWNER_CONTEXT: ContextVar[Optional[str]] = ContextVar("bandscope_canvas_owner", default=None)
 
@@ -179,6 +183,7 @@ class _AttachedView:
     surface_kind: str = ""
     tool_cursor_applied: bool = False
     tool_cursor_saved: Any = None
+    curve_zoom_revision: int = 0
 
 
 @dataclass
@@ -448,6 +453,10 @@ class CanvasService:
         try:
             xlim = [float(value) for value in (limits.get("xlim") or ())]
             ylim = [float(value) for value in (limits.get("ylim") or ())]
+            if attached.surface_kind == "1d":
+                if len(xlim) not in (0, 2) or len(ylim) not in (0, 2) or not (xlim or ylim):
+                    return False
+                return surface.restore_curve_limits(xlim or ax.get_xlim(), ylim or ax.get_ylim())
             if len(xlim) == 2:
                 ax.set_xlim(xlim[0], xlim[1])
             if len(ylim) == 2:
@@ -580,15 +589,27 @@ class CanvasService:
         if not callable(setter):
             return
         view_id = str(attached.view_id)
+        view_ref = weakref.ref(attached)
+        service_ref = weakref.ref(self)
+
+        def changed(snapshot: Mapping[str, Any]) -> None:
+            # 热换后 view_id 可以复用。旧实例迟到的回调不能操作新页或保活旧视图。
+            service, view = service_ref(), view_ref()
+            if service is None or view is None or service._attached(view_id) is not view:
+                return
+            service._notify_curve_zoom(view, snapshot)
+
         try:
-            setter(
-                lambda snapshot, vid=view_id: self._publish_topic(
-                    CANVAS_CURVE_ZOOM_CHANGED_TOPIC,
-                    {"view_id": vid, "snapshot": snapshot},
-                )
-            )
+            setter(changed)
         except Exception:
             self._logger.debug("曲线缩放监听安装失败（view_id=%s）", view_id, exc_info=True)
+
+    def _notify_curve_zoom(self, attached: _AttachedView, snapshot: Any) -> None:
+        attached.curve_zoom_revision += 1
+        self._publish_topic(
+            CANVAS_CURVE_ZOOM_CHANGED_TOPIC,
+            {"view_id": attached.view_id, "snapshot": dict(snapshot) if isinstance(snapshot, Mapping) else {}},
+        )
 
     def curve_zoom_snapshot(self, view_id: Any) -> Optional[Dict[str, Any]]:
         """指定视图的曲线缩放快照；该视图不具备该能力时返回 None。"""
@@ -601,31 +622,45 @@ class CanvasService:
         except Exception:
             self._logger.debug("读取曲线缩放快照失败（view_id=%s）", view_id, exc_info=True)
             return None
-        return dict(snapshot) if isinstance(snapshot, Mapping) else None
+        if not isinstance(snapshot, Mapping):
+            return None
+        # 仅内部面板消费探测结果。控制器自报的 available 不能替代写入或复位方法。
+        available = bool(snapshot.get("available"))
+        return {
+            **snapshot,
+            "can_set_ratio": available and callable(getattr(host, "set_curve_zoom_ratio", None)),
+            "can_reset": available and callable(getattr(host, "reset_curve_zoom", None)),
+        }
+
+    def _apply_curve_zoom(self, view_id: Any, method: str, *args: Any) -> bool:
+        attached = self._attached(view_id)
+        host = self._curve_zoom_host(attached)
+        action = getattr(host, method, None)
+        if not callable(action):
+            return False
+        snapshot = self.curve_zoom_snapshot(view_id)
+        if not snapshot or not snapshot.get("available") or self._attached(view_id) is not attached:
+            return False
+        revision = attached.curve_zoom_revision
+        try:
+            accepted = bool(action(*args))
+        except Exception:
+            self._logger.exception("曲线缩放操作失败（view_id=%s, method=%s）", view_id, method)
+            accepted = False
+        if self._attached(view_id) is not attached:
+            return False
+        if revision == attached.curve_zoom_revision:
+            # 无通知的控制器也支持写后回读，拒绝时把输入恢复到真实值。
+            self._notify_curve_zoom(attached, self.curve_zoom_snapshot(view_id))
+        return accepted
 
     def set_curve_zoom_ratio(self, view_id: Any, ratio_x: Any, ratio_y: Any) -> bool:
         """写入指定视图的横 / 纵轴放大倍率；视图不具备该能力时返回 False。"""
-        host = self._curve_zoom_host(self._attached(view_id))
-        setter = getattr(host, "set_curve_zoom_ratio", None) if host is not None else None
-        if not callable(setter):
-            return False
-        try:
-            return bool(setter(ratio_x, ratio_y))
-        except Exception:
-            self._logger.exception("写入曲线缩放倍率失败（view_id=%s）", view_id)
-            return False
+        return self._apply_curve_zoom(view_id, "set_curve_zoom_ratio", ratio_x, ratio_y)
 
     def reset_curve_zoom(self, view_id: Any) -> bool:
         """指定视图回到放大前的视图；视图不具备该能力时返回 False。"""
-        host = self._curve_zoom_host(self._attached(view_id))
-        resetter = getattr(host, "reset_curve_zoom", None) if host is not None else None
-        if not callable(resetter):
-            return False
-        try:
-            return bool(resetter())
-        except Exception:
-            self._logger.exception("曲线视图复位失败（view_id=%s）", view_id)
-            return False
+        return self._apply_curve_zoom(view_id, "reset_curve_zoom")
 
     def set_render_quality_config(self, quality_config: Any) -> Optional[Dict[str, Any]]:
         """更新 3D 渲染质量并让现有 3D 视图 / 定位器按新配置重绘。"""
@@ -654,17 +689,13 @@ class CanvasService:
         return self.render_quality_config()
 
     # ---- 轴标题（2D 控制器 + 3D 会话状态） ------------------------------
-    @staticmethod
-    def _three_d_axis_defaults() -> Dict[str, str]:
-        try:
-            from bandscope.rendering.render_core import VisualEngine
-
-            titles = tuple(str(value) for value in VisualEngine.DEFAULT_3D_AXIS_TITLES)
-            if len(titles) == len(THREE_D_AXIS_KEYS):
-                return dict(zip(THREE_D_AXIS_KEYS, titles))
-        except Exception:
-            pass
-        return dict(zip(THREE_D_AXIS_KEYS, _DEFAULT_THREE_D_AXIS_TITLES))
+    def _three_d_axis_defaults(self, view_id: Any = None, page_id: Any = None) -> Dict[str, str]:
+        attached = self._attached(view_id or self._context_menu_view_id)
+        if page_id is not None and getattr(getattr(attached, "page", None), "page_id", None) != page_id:
+            attached = next((view for view in self._views.values()
+                             if getattr(view.page, "page_id", None) == page_id), None)
+        getter = getattr(getattr(attached, "surface", None), "volume_axis_titles", None)
+        return getter() if callable(getter) else volume_axis_defaults()
 
     def _data_service(self) -> Any:
         try:
@@ -714,6 +745,7 @@ class CanvasService:
                 listed = ()
             coords = self._axes_role_coords(listed)
             if coords:
+                result["core_axes"] = listed
                 listed_full_shape = tuple(
                     int(coords[role].size) for role in THREE_D_AXIS_KEYS
                 )
@@ -761,7 +793,7 @@ class CanvasService:
         return axis_title_key(str(page_id), "3d", THREE_D_AXIS_KEYS)
 
     def three_d_axis_titles(self, view_id: Any = None, page_id: Any = None) -> Dict[str, str]:
-        defaults = self._three_d_axis_defaults()
+        defaults = self._three_d_axis_defaults(view_id, page_id)
         key = self._three_d_axis_key(view_id, page_id)
         if key is None:
             return defaults
@@ -835,7 +867,7 @@ class CanvasService:
         key = self._three_d_axis_key(page_id=page_id)
         if key is None:
             return False
-        defaults = self._three_d_axis_defaults()
+        defaults = self._three_d_axis_defaults(view_id, page_id)
         current = self._axis_title_state.resolve(key, defaults)
         attached = self._attached(str(view_id or self._context_menu_view_id or ""))
         parent = None
@@ -1236,6 +1268,7 @@ class CanvasService:
                         xy,
                         ray=ray,
                         data_to_world=data_to_world,
+                        plane_boundary=getattr(geometry, "plane_boundary", None),
                         world_to_display=getattr(geometry, "map_world_to_display", None),
                         data_to_display=data_to_display,
                         handle_radius_px=getattr(attached.surface, "handle_hit_radius_px", None),
@@ -2122,7 +2155,8 @@ class CanvasService:
 
     def _cleanup_refresh_context(self, view_id: str, request: RefreshRequest, ctx: _RefreshContext) -> None:
         key = (str(view_id), int(getattr(request, "generation", -1)))
-        self._refresh_contexts.pop(key, None)
+        if self._refresh_contexts.get(key) is ctx:
+            self._refresh_contexts.pop(key)
 
     def _drop_refresh_contexts_for_view(self, view_id: str) -> None:
         for key in [item for item in self._refresh_contexts if item[0] == str(view_id)]:
@@ -2407,9 +2441,12 @@ class CanvasService:
     def _dispatch_refresh_request(self, view_id: str, request: Any) -> None:
         view_id = str(view_id)
         generation = int(getattr(request, "generation", -1))
-        ctx = self._refresh_contexts.pop((view_id, generation), None)
-        if ctx is None:
+        key = (view_id, generation)
+        ctx = self._refresh_contexts.get(key)
+        # 同一槽位重挂后新协调器的 generation 会从头计数。旧信号不能取走新请求。
+        if ctx is None or ctx.request is not request:
             return
+        self._refresh_contexts.pop(key)
         pending = self._pending_previews.get(view_id)
         if pending is not None and pending[0] is request:
             self._pending_previews.pop(view_id, None)
@@ -2479,6 +2516,10 @@ class CanvasService:
     def _present_volume_preview(self, request, result):
         ctx = result.metadata.get("context")
         if isinstance(ctx, _RefreshContext) and ctx.request is request:
+            valid, reason = self._refresh_request_state(ctx.view_id, ctx)
+            if not valid:
+                self._bump_refresh_count("dropped_closed" if reason == "closed" else "dropped_stale")
+                return
             # 重走同一派发入口，复用视图代次检查和致命错误处理。
             ctx.prepared_model = result.value
             self._refresh_contexts[(ctx.view_id, request.generation)] = ctx
@@ -2502,6 +2543,25 @@ class CanvasService:
         return bool(self._render_builtin_model(attached, refresh_ctx=ctx))
 
     def attach_view(self, view_id: str, page: Any, parent_widget: Any) -> Any:
+        """内置面须完成首帧，自绘页须提供有效控件。失败时不留下半挂载或刷新资源。"""
+        try:
+            with ExitStack() as rollback:
+                controller = self._attach_view(view_id, page, parent_widget, rollback)
+                rollback.pop_all()
+                return controller
+        except (ContractError, CoreServiceFatalError):
+            raise
+        except Exception as exc:
+            raise ContractError(
+                ErrorCode.SURFACE_UNAVAILABLE, f"无法挂载视图 {view_id}：{exc}",
+                details={"view_id": str(view_id), "page_id": getattr(page, "page_id", None)},
+            ) from exc
+
+    def _rollback_mount(self, attached: _AttachedView) -> None:
+        if self._views.get(attached.view_id) is attached:
+            self.detach_view(attached.view_id, reason="render_failed")
+
+    def _attach_view(self, view_id: str, page: Any, parent_widget: Any, rollback: ExitStack) -> Any:
         if self._closed:
             raise ContractError(ErrorCode.SURFACE_UNAVAILABLE, "画布服务已停用")
         view_id = str(view_id or "")
@@ -2527,6 +2587,8 @@ class CanvasService:
         page_id = str(getattr(page, "page_id", "") or "")
         surface: Any = None
         companion: Any = None
+        host = ViewFrameHost(parent, radius=SURFACE_CORNER_RADIUS)
+        rollback.callback(host.deleteLater)
 
         if surface_kind == "custom_widget":
             provider_ctx = self._contribution_context(provider)
@@ -2536,31 +2598,21 @@ class CanvasService:
                     "无法获取页型贡献方上下文，已跳过视图控制器创建。",
                     details={"view_id": view_id, "page_kind": str(page_kind)},
                 )
-            host = ViewFrameHost(parent, radius=SURFACE_CORNER_RADIUS)
             from bandscope.kernel.caller import caller_scope
 
-            try:
-                with caller_scope(getattr(provider_ctx, "plugin_id", None), context=provider_ctx):
-                    companion = provider.create_view_controller(
-                        view_id, page, host, provider_ctx
-                    )
-            except Exception:
-                host.deleteLater()
-                raise
-            widget = None
+            with caller_scope(getattr(provider_ctx, "plugin_id", None), context=provider_ctx):
+                companion = provider.create_view_controller(view_id, page, host, provider_ctx)
+            if callable(getattr(companion, "dispose", None)):
+                rollback.callback(companion.dispose)
             widget_getter = getattr(companion, "widget", None)
-            if callable(widget_getter):
-                widget = widget_getter()
-            if isinstance(widget, QWidget):
-                host.set_content(widget)
-            elif widget is not None:
-                self._logger.warning(
-                    "自定义页控制器 widget() 未返回 QWidget（view_id=%s, type=%s）",
-                    view_id,
-                    type(widget).__name__,
+            widget = widget_getter() if callable(widget_getter) else None
+            if not isinstance(widget, QWidget):
+                raise ContractError(
+                    ErrorCode.SURFACE_UNAVAILABLE,
+                    f"自定义页控制器 widget() 未返回 QWidget（view_id={view_id}）",
                 )
+            host.set_content(widget)
         elif surface_kind in ("1d", "2d", "3d"):
-            host = ViewFrameHost(parent, radius=SURFACE_CORNER_RADIUS)
             if surface_kind == "3d":
                 surface = BuiltinSurface3D(
                     view_id=view_id,
@@ -2594,6 +2646,7 @@ class CanvasService:
                     )
                 except Exception:
                     self._logger.debug("切片定位器宿主创建失败（view_id=%s）", view_id, exc_info=True)
+            rollback.callback(surface.dispose)
             host.set_content(
                 surface.widget(),
                 native=bool(getattr(surface, "native_backend", False)),
@@ -2601,6 +2654,8 @@ class CanvasService:
             companion = self._create_companion_controller(provider, view_id, page, host)
             companion_widget = None
             if companion is not None:
+                if callable(getattr(companion, "dispose", None)):
+                    rollback.callback(companion.dispose)
                 getter = getattr(companion, "widget", None)
                 if callable(getter):
                     try:
@@ -2658,6 +2713,9 @@ class CanvasService:
             parent_widget=parent_widget,
         )
         self._views[view_id] = attached
+        # 此后由 detach_view 成组释放控制器、图层、缓存、监听和协调器。
+        rollback.pop_all()
+        rollback.callback(self._rollback_mount, attached)
         self._install_curve_zoom_listener(attached)
         self._invalidate_view_display_cache(view_id)
         self._view_request_tokens.pop(view_id, None)
@@ -2696,14 +2754,18 @@ class CanvasService:
             self._wire_custom_page_tool_channel(view_id, companion)
         controller.on_theme_changed(self._theme_name)
         if surface is not None:
-            try:
-                self._render_builtin_model(attached)
-            except CoreServiceFatalError:
-                self.detach_view(view_id, reason="render_failed")
-                raise
+            if not self._render_builtin_model(attached):
+                error = attached.render_error
+                raise ContractError(
+                    ErrorCode.SURFACE_UNAVAILABLE,
+                    f"视图首帧绘制失败：{error or '没有有效的渲染模型'}",
+                    details={"view_id": view_id, "page_id": page_id},
+                ) from error
         else:
             self._sync_slice_locator(attached)
             self._on_overlays_changed(view_id)
+        if self._views.get(view_id) is not attached:
+            raise ContractError(ErrorCode.SURFACE_UNAVAILABLE, "挂载时视图已关闭或换页。")
         return _PageViewControllerProjection(controller)
 
     def _render_builtin_model(
@@ -2782,9 +2844,12 @@ class CanvasService:
         data_arg = proxy if proxy is not None else data_service
         try:
             prepared_model = refresh_ctx.prepared_model if refresh_ctx is not None else None
-            model = prepared_model if prepared_model is not None else compute(
-                attached.page, data_arg, _SimpleCancelToken()
-            )
+            if prepared_model is not None:
+                model = prepared_model
+            else:
+                # 旧页型在计算中按自身 page_id 取输入，应收到绑定源的帧，避免重复应用页变换。
+                with page_input_scope(attached.page.page_id):
+                    model = compute(attached.page, data_arg, _SimpleCancelToken())
         except CoreServiceFatalError as exc:
             if refresh_ctx is not None:
                 valid, reason = self._refresh_request_state(view_id, refresh_ctx)
@@ -2809,6 +2874,9 @@ class CanvasService:
                 attached.view_id,
                 getattr(attached.page, "page_kind", ""),
             )
+            return False
+        if self._views.get(view_id) is not attached:
+            self._bump_refresh_count("dropped_closed")
             return False
         if model is None:
             return False
@@ -2911,6 +2979,9 @@ class CanvasService:
                 self._logger.exception(
                     "页面渲染模型应用到渲染面失败（view_id=%s）", attached.view_id
                 )
+                return False
+            if self._views.get(view_id) is not attached:
+                self._bump_refresh_count("dropped_closed")
                 return False
             if isinstance(surface, BuiltinSurface3D):
                 self._apply_volume_multiplier(attached)
@@ -3411,26 +3482,9 @@ class CanvasService:
         if isinstance(samples, bool) or not isinstance(samples, (int, np.integer)) or int(samples) <= 0:
             raise ContractError(ErrorCode.INVALID_PARAMS, "samples 必须是正整数")
         try:
-            data_scope = DataScope(scope)
-        except ValueError:
-            raise ContractError(ErrorCode.INVALID_PARAMS, f"未知数据口径：{scope!r}") from None
-        try:
-            world, voxel, data, intensity = geometry.sample_along_ray(ray, samples=int(samples))
+            return sample_display_profile(geometry, str(view_id), ray, samples=int(samples), scope=scope)
         except ValueError as exc:
             raise ContractError(ErrorCode.INVALID_PARAMS, str(exc)) from exc
-        frame_index = getattr(geometry, "frame_index", None)
-        time_interval = getattr(geometry, "time_interval", None)
-        return RayProfile3D(
-            view_id=str(view_id),
-            sample_count=int(intensity.shape[0]),
-            world_xyz=world,
-            voxel_ijk=voxel,
-            data_xyz=data,
-            intensity=intensity,
-            scope=data_scope,
-            frame_index=frame_index,
-            time_interval=time_interval,
-        )
 
     def map_3d_world_to_data(self, view_id: str, xyz: Tuple[float, float, float]):
         geometry = self._geometry_for(view_id)
@@ -3835,6 +3889,7 @@ class CanvasService:
                     event.viewport_xy,
                     ray=event.ray,
                     data_to_world=data_to_world,
+                    plane_boundary=getattr(geometry, "plane_boundary", None),
                     world_to_display=getattr(geometry, "map_world_to_display", None),
                     data_to_display=data_to_display,
                     handle_radius_px=getattr(surface, "handle_hit_radius_px", None),
@@ -3877,6 +3932,13 @@ class CanvasService:
         if attached is None:
             return
         view_key = str(attached.view_id)
+        if attached.focused:
+            self._publish_topic(CANVAS_FOCUSED_VIEW_CHANGED_TOPIC, {"view_id": ""})
+        if self._curve_zoom_host(attached) is not None:
+            self._publish_topic(
+                CANVAS_CURVE_ZOOM_CHANGED_TOPIC,
+                {"view_id": view_key, "detached": True, "snapshot": {"available": False}},
+            )
         if str(reason or "") != "page_switched":
             # 视图真正关闭：丢弃该视图的坐标轴状态；同一视图内换页（page_switched）保留。
             self._view_axes_state.pop(view_key, None)
@@ -3943,13 +4005,21 @@ class CanvasService:
         if attached is None:
             return
         focused = bool(focused)
+        if focused:
+            workspace = self._workspace_service()
+            active_view = getattr(workspace, "active_view", None)
+            if callable(active_view):
+                active = active_view()
+                if active is None or str(active.view_id) != str(view_id):
+                    # 聚焦由工作区统筹，禁止仅改单侧焦点把工具指向非当前页。
+                    return
         previous_focused = self.focused_view_id() or ""
         if focused:
             # 同一时刻只允许一个聚焦视图，避免先挂载的旧视图滞留 focused=True 导致
             # focused_view_id() 返回过时视图。
-            for other in self._views.values():
+            for other in tuple(self._views.values()):
                 if other is not attached and bool(getattr(other, "focused", False)):
-                    other.focused = False
+                    self.set_view_focused(other.view_id, False)
         if not focused:
             # 视图失焦前把当前相机位姿写回页面参数（G3-005，不触发整页重算）。
             self._persist_view_camera(attached)

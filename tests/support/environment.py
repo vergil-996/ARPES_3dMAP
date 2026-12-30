@@ -20,6 +20,13 @@ def isolate_runtime():
         return
     _sandbox = TemporaryDirectory(prefix="bandscope-tests-")
     atexit.register(_sandbox.cleanup)
+    # Long Qt scenarios must not initiate a real background release check
+    # or show a modal network-error dialog while pumping the event loop.
+    os.environ["BANDSCOPE_SMOKE"] = "1"
+    for variable in ("LOCALAPPDATA", "APPDATA"):
+        root = Path(_sandbox.name) / variable.lower()
+        root.mkdir()
+        os.environ[variable] = str(root)
     os.environ["BANDSCOPE_EXTENSION_ROOT"] = str(Path(_sandbox.name) / "extensions")
     # Agent sessions and saved providers must never touch the user's own copies.
     os.environ["BANDSCOPE_AGENT_HOME"] = str(Path(_sandbox.name) / "agent")

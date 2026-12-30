@@ -48,6 +48,8 @@ class UpdatesPlugin(BandScopePlugin):
             installed_plugins_provider=lambda: discover_installed_plugin_views(ctx),
         )
         ctx.register_service(CORE_UPDATES, service, version=SERVICE_CONTRACT_VERSION)
+        ctx.subscribe("kernel.storage_ready", service._storage_ready)
+        ctx.subscribe("shell.official_package_installed", service._package_installed)
         ctx.contribute(
             EXT_SETTINGS_PAGES,
             SettingsPageSpec(

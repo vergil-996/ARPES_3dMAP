@@ -23,6 +23,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
+from bandscope.core import i18n
 from bandscope.contracts.errors import (
     BandScopeError,
     CoreServiceFatalError,
@@ -42,18 +43,22 @@ from bandscope.contracts.plugin import (
 )
 from bandscope.contracts.services import (
     ALL_CORE_SERVICES,
+    CORE_AGENT,
     CORE_CANVAS,
     CORE_COMPUTE,
     CORE_DATA,
     CORE_SHELL,
     CORE_UPDATES,
     CORE_WORKSPACE,
+    KERNEL_I18N_SERVICE,
     EVENT_KERNEL_EXTENSIONS_CHANGED,
     EVENT_KERNEL_PLUGIN_ACTIVATED,
     EVENT_KERNEL_PLUGIN_DEACTIVATED,
     EVENT_KERNEL_PLUGIN_RELOADED,
     EVENT_KERNEL_PLUGIN_RESUMED,
     EVENT_KERNEL_PLUGIN_SUSPENDED,
+    EXT_AGENT_TOOLS,
+    EXT_CANVAS_TOOLS,
     EXT_UI_SLOTS,
     IAgentService,
     ICanvasService,
@@ -66,6 +71,7 @@ from bandscope.contracts.services import (
     OFFICIAL_EXTENSION_POINT_OWNERS,
 )
 from bandscope.kernel import compat as compat_module
+from bandscope.kernel import action_access
 from bandscope.kernel import discovery as discovery_module
 from bandscope.kernel import manifest as manifest_module
 from bandscope.kernel import plugin_manager as plugin_manager_module
@@ -75,6 +81,8 @@ from bandscope.kernel import provider_policy as provider_policy_module
 from bandscope.kernel import recovery as recovery_module
 from bandscope.kernel import registry as registry_module
 from bandscope.kernel.caller import caller_scope, current_caller_plugin_id
+from bandscope.kernel.storage_paths import ADMIN_SERVICE, PATH_KEYS, PATH_SERVICE, StoragePaths
+from bandscope.kernel.storage_admin import StorageAdmin
 
 _LOGGER = logging.getLogger("bandscope.kernel.lifecycle")
 
@@ -105,8 +113,11 @@ class KernelSettingsStore(PluginSettingsStore):
         self._lock = threading.RLock()
         self._loaded = False
         self._values: Dict[str, Any] = {}
+        self._root_check = None
 
     def _load(self) -> None:
+        if self._root_check:
+            self._root_check()
         if self._loaded:
             return
         self._loaded = True
@@ -123,6 +134,8 @@ class KernelSettingsStore(PluginSettingsStore):
     def _persist(self) -> None:
         if self.path is None:
             return
+        if self._root_check:
+            self._root_check()
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             temporary = self.path.with_name(f".{self.path.name}.{uuid.uuid4().hex}.tmp")
@@ -253,6 +266,8 @@ def _KernelPluginContext(instance: "PluginInstance") -> PluginContext:
                     f"扩展点 {extension_point} 为受控扩展点，请通过 ctx.extensions.register() 注册，禁止经旧 contribute 注入原始对象。",
                 )
             registry = instance.kernel.extensions
+            if extension_point == EXT_AGENT_TOOLS:
+                item = instance.kernel.action_access._guard_handler(item, instance)
             disposable = registry.add(
                 extension_point,
                 item,
@@ -265,7 +280,13 @@ def _KernelPluginContext(instance: "PluginInstance") -> PluginContext:
             ensure_active("contributions")
             if instance.kernel.extensions_catalog.has_point(extension_point):
                 return ()
-            return tuple(instance.kernel.extensions.contributions(extension_point))
+            items = instance.kernel.extensions.contributions(extension_point)
+            if extension_point in (EXT_AGENT_TOOLS, EXT_CANVAS_TOOLS):
+                access = instance.kernel.action_access
+                channel = access.channel()
+                if channel != "manual" and instance.plugin_id != instance.kernel.services.owner_of(CORE_AGENT):
+                    return tuple(item for item in items if access.allows(item, channel))
+            return tuple(items)
 
         def subscribe(self, event_topic: str, handler: Callable[..., None]) -> Disposable:
             ensure_active("subscribe")
@@ -1191,27 +1212,13 @@ def _protocol_contract_methods(protocol_cls: Any) -> Tuple[str, ...]:
 #: 各核心服务的冻结契约方法白名单（默认拒绝：未列出的方法对非当前提供者不可调用）。
 CORE_SERVICE_CONTRACT_METHODS: Dict[str, Tuple[str, ...]] = {
     CORE_SHELL: SHELL_CONTRACT_METHODS,
-    CORE_WORKSPACE: tuple(sorted(set(_protocol_contract_methods(IWorkspaceService)) | {"describe_page_semantics"})),
-    CORE_DATA: tuple(
-        sorted(
-            set(_protocol_contract_methods(IDataService))
-            | {
-                "file_dialog_filters",
-                "probe_file",
-                "list_datasets",
-                "load_datasets",
-                "source_provenance",
-                "reopen_source_from_provenance",
-            }
-        )
-    ),
+    CORE_WORKSPACE: _protocol_contract_methods(IWorkspaceService),
+    CORE_DATA: _protocol_contract_methods(IDataService),
     CORE_COMPUTE: _protocol_contract_methods(IComputeService),
-    CORE_CANVAS: tuple(sorted(set(_protocol_contract_methods(ICanvasService)) | {"viewport_snapshot"})),
+    CORE_CANVAS: _protocol_contract_methods(ICanvasService),
     CORE_UPDATES: _protocol_contract_methods(IUpdateService),
     "core.persistence": _protocol_contract_methods(IPersistenceService),
-    "core.export": tuple(
-        sorted(set(_protocol_contract_methods(IExportService)) | {"describe_formats", "pre_export_summary"})
-    ),
+    "core.export": _protocol_contract_methods(IExportService),
     "core.agent": _protocol_contract_methods(IAgentService),
 }
 
@@ -1351,6 +1358,7 @@ class KernelRuntime:
         policy_level: str = "ask",
         provider_admin_allowed_plugins: Sequence[str] = ("builtin.shell",),
         plugin_admin_allowed_plugins: Sequence[str] = ("builtin.shell",),
+        storage_paths: Optional[StoragePaths] = None,
     ) -> None:
         if data_root is not None:
             self.data_root = Path(data_root)
@@ -1359,6 +1367,8 @@ class KernelRuntime:
         else:
             self.data_root = recovery_module.default_kernel_state_dir().parent
         self.state_dir = Path(state_dir) if state_dir is not None else self.data_root / "kernel"
+        self.storage_paths = storage_paths or StoragePaths(self.data_root)
+        self.storage_admin = StorageAdmin(self.storage_paths)
         self.app_version = str(app_version or compat_module.KERNEL_APP_VERSION)
         self.product_manifest_path = Path(product_manifest_path) if product_manifest_path is not None else None
         self.builtin_root = Path(builtin_root) if builtin_root is not None else None
@@ -1379,8 +1389,9 @@ class KernelRuntime:
         self.services = registry_module.ServiceRegistry()
         self.extensions = registry_module.ExtensionPointRegistry()
         self.events = registry_module.EventBus()
+        self.action_access = action_access.ActionAccess(self)
         self.extensions_catalog = registry_module.ManagedExtensionCatalog(
-            on_change=self._publish_extensions_changed
+            on_change=self._publish_extensions_changed, access=self.action_access
         )
         self.services.set_fatal_handler(self._handle_core_fatal_error)
         self.recovery = recovery_module.RecoveryManager(self.state_dir)
@@ -1437,6 +1448,20 @@ class KernelRuntime:
         return tuple(readers)
 
     def _register_kernel_services(self) -> None:
+        if not self.services.has(KERNEL_I18N_SERVICE):
+            self.services.register(KERNEL_I18N_SERVICE, i18n.LanguageService(), version="1.0",
+                                   owner_plugin_id="kernel", role="extension")
+        for service_id, impl, authorizer in (
+            (PATH_SERVICE, self.storage_paths, self._authorize_paths),
+            (ADMIN_SERVICE, self.storage_admin, self._authorize_storage),
+        ):
+            if not self.services.has(service_id):
+                self.services.register(service_id, impl, version="1.0", owner_plugin_id="kernel", role="extension")
+                self.services.set_call_authorizer(service_id, authorizer)
+        if not self.services.has(action_access.SERVICE_ID):
+            self.services.register(action_access.SERVICE_ID, self.action_access, version="1.0",
+                                   owner_plugin_id="kernel", role="extension")
+            self.services.set_call_authorizer(action_access.SERVICE_ID, self.action_access.authorize)
         if not self.services.has(KERNEL_PROVIDER_STATUS_SERVICE):
             self.services.register(
                 KERNEL_PROVIDER_STATUS_SERVICE,
@@ -1493,6 +1518,34 @@ class KernelRuntime:
             )
         self._install_core_service_authorizers()
 
+    def _authorize_paths(self, caller, name, args, kwargs):
+        pid = getattr(caller, "plugin_id", "")
+        keys = PATH_KEYS.get(pid, ())
+        # Attribute lookups are authorized once without arguments, then with the actual call.
+        key = args[0] if args else kwargs.get("key")
+        if (keys and caller.origin is PluginOrigin.BUNDLED and not caller.is_trial
+                and caller.active and caller in self._instances
+                and (caller.state == "activating" or self.active_instance(pid) is caller)):
+            if name == "path" and (key is None or key in keys):
+                return True
+            if name == "check_data":
+                return True
+            if name in ("allocate_temp", "release_temp") and "tmp" in keys:
+                return True
+            if name == "previous_caches" and pid == "builtin.updates":
+                return True
+        raise NotAuthorizedError("无权使用该存储位置。")
+
+    def _authorize_storage(self, caller, name, args, kwargs):
+        if (getattr(caller, "plugin_id", "") == "builtin.shell"
+                and caller.origin is PluginOrigin.BUNDLED and not caller.is_trial
+                and self.active_instance("builtin.shell") is caller and caller.active
+                and self.action_access.channel() == "manual"
+                and name in ("locations", "scan", "clean", "prepare", "schedule",
+                             "history", "compare", "recover", "remove_verified")):
+            return True
+        raise NotAuthorizedError("存储管理仅允许由当前内置外壳的设置页手动操作。")
+
     def _install_core_service_authorizers(self) -> None:
         for service_id in CORE_SERVICE_PROTECTED:
             if service_id == CORE_SHELL:
@@ -1515,6 +1568,12 @@ class KernelRuntime:
     ) -> Tuple[bool, Any]:
         plugin_id = str(getattr(caller, "plugin_id", "") or "")
         method = str(name)
+        if service_id == CORE_COMPUTE and method == "submit_task" and kwargs:
+            if not plugin_id or kwargs.get("owner_plugin_id") != plugin_id:
+                return False, KernelServiceDenial(
+                    ErrorCode.NOT_AUTHORIZED, "计算任务必须登记在实际调用插件名下。",
+                    service_id=service_id, method=method,
+                )
         if service_id == CORE_CANVAS and method in ("attach_view", "detach_view"):
             workspace_owner = self.services.owner_of(CORE_WORKSPACE) or ""
             if plugin_id and plugin_id == workspace_owner:
@@ -1740,6 +1799,8 @@ class KernelRuntime:
         if store is None:
             path = self.data_root / "settings" / f"{plugin_id}.json"
             store = KernelSettingsStore(plugin_id, path=path)
+            if self.storage_paths.account:
+                store._root_check = self.storage_paths.account.check_active
             self._settings[plugin_id] = store
         return store
 
@@ -1783,6 +1844,9 @@ class KernelRuntime:
         try:
             with self.extensions_catalog.batch_notifications():
                 try:
+                    self._compute_owner_hook("unseal_owner", pid)
+                    if instance.directory is not None:
+                        i18n.register_catalog(pid, instance.directory, instance.instance_token)
                     with caller_scope(pid, context=instance.context):
                         plugin.activate(instance.context)
                 except BaseException:
@@ -1802,6 +1866,7 @@ class KernelRuntime:
         instance.mark_active()
         with self._lock:
             self._active_by_id[pid] = instance
+        self.action_access.remember(instance)
         self._inject_host_hooks(instance)
         self._publish_plugin_activated(instance)
         return instance
@@ -1911,22 +1976,22 @@ class KernelRuntime:
         cancel = str(task_mode or "wait").strip().lower() == "cancel"
         self.extensions_catalog.pause_plugin(pid)
         compute = self.services.lookup(CORE_COMPUTE)
-        if compute is not None and hasattr(compute, "pause_owner"):
-            try:
-                compute.pause_owner(pid)
-            except Exception:  # noqa: BLE001
-                pass
-        ext_ok = self.extensions_catalog.wait_for_owner_exit(pid, timeout=timeout)
-        if not ext_ok:
-            return False, f"插件 {pid} 仍有受控扩展调用尚未退出，已停止切换版本。"
-        if compute is not None and hasattr(compute, "wait_for_owner_exit"):
-            try:
-                comp_ok = bool(compute.wait_for_owner_exit(pid, timeout=timeout, cancel=cancel))
-            except Exception:  # noqa: BLE001
-                comp_ok = True
-            if not comp_ok:
+        try:
+            self._compute_owner_hook("pause_owner", pid)
+            # 扩展可能正在计算线程中等待取消。先通知计算服务，再等扩展退出。
+            wait = getattr(compute, "wait_for_owner_exit", None)
+            if callable(wait) and not wait(pid, timeout=timeout, cancel=cancel):
                 return False, f"插件 {pid} 的后台计算任务尚未退出，禁止强卸载；可等待或撤回本次操作。"
+            if not self.extensions_catalog.wait_for_owner_exit(pid, timeout=timeout):
+                return False, f"插件 {pid} 仍有受控扩展调用尚未退出，已停止切换版本。"
+        except Exception as exc:
+            return False, f"无法确认插件 {pid} 的任务已退出，已停止切换版本：{exc}"
         return True, ""
+
+    def _compute_owner_hook(self, name: str, plugin_id: str) -> None:
+        callback = getattr(self.services.lookup(CORE_COMPUTE), name, None)
+        if callable(callback):
+            callback(plugin_id)
 
     def resume_drained_plugin(self, plugin_id: str) -> None:
         """恢复此前为排空而暂停的插件调用与计算任务接收。"""
@@ -1946,6 +2011,12 @@ class KernelRuntime:
 
     def _cleanup_owner(self, instance: PluginInstance) -> None:
         token = instance.instance_token
+        i18n.unregister_catalog(instance.plugin_id, token)
+        self.action_access._invalidate()
+        try:
+            self._compute_owner_hook("seal_owner", instance.plugin_id)
+        except Exception:
+            _LOGGER.exception("停止插件 %s 后台任务失败", instance.plugin_id)
         self.services.unregister_owner(token)
         self.extensions.clear_owner(token)
         self.extensions_catalog.clear_owner(token)
@@ -2003,10 +2074,18 @@ class KernelRuntime:
         self.extensions_catalog.clear()
         self.recovery.clear_boot_sentinel()
         self.services.set_call_authorizer(KERNEL_PROVIDER_ADMIN_SERVICE, None)
+        self.storage_paths.close()
+        self.services.set_call_authorizer(PATH_SERVICE, None)
+        self.services.set_call_authorizer(ADMIN_SERVICE, None)
+        self.services.set_call_authorizer(action_access.SERVICE_ID, None)
         self.services.set_call_authorizer(plugin_manager_module.KERNEL_PLUGIN_ADMIN_SERVICE, None)
         for service_id in CORE_SERVICE_PROTECTED:
             self.services.set_call_authorizer(service_id, None)
         for service_id in (
+            KERNEL_I18N_SERVICE,
+            action_access.SERVICE_ID,
+            PATH_SERVICE,
+            ADMIN_SERVICE,
             KERNEL_PROVIDER_STATUS_SERVICE,
             KERNEL_PROVIDER_ADMIN_SERVICE,
             KERNEL_EXTENSION_OWNERS_SERVICE,
@@ -2152,6 +2231,7 @@ class KernelRuntime:
         manifest: Optional[PluginManifestV2] = None,
         task_mode: str = "wait",
         drain_timeout: float = 5.0,
+        is_trial: Optional[bool] = None,
     ) -> ReloadReceipt:
         """热重载：排空运行中调用 → 导出旧状态 → 激活新实例 → restore_state；失败回退上一版。"""
         old = self.active_instance(plugin_id)
@@ -2181,6 +2261,7 @@ class KernelRuntime:
                 plugin=plugin,
                 directory=directory,
                 manifest=manifest,
+                is_trial=is_trial,
             )
         finally:
             self.resume_drained_plugin(plugin_id)
@@ -2193,6 +2274,7 @@ class KernelRuntime:
         plugin: Any = None,
         directory: Optional[str | Path] = None,
         manifest: Optional[PluginManifestV2] = None,
+        is_trial: Optional[bool] = None,
     ) -> ReloadReceipt:
         state, export_warning = self._capture_plugin_state(old)
         old_token = old.instance_token
@@ -2249,6 +2331,9 @@ class KernelRuntime:
                 rolled_back=True,
             )
 
+        trial = old.is_trial if is_trial is None else is_trial
+        if trial:
+            new_origin = PluginOrigin.TRIAL
         # 停用旧实例，封口旧回调并释放旧注册。
         old.deactivate(reason="replaced")
         try:
@@ -2257,7 +2342,7 @@ class KernelRuntime:
                 plugin_id=plugin_id,
                 version=new_manifest.version if new_manifest is not None else old.version,
                 origin=new_origin,
-                is_trial=old.is_trial,
+                is_trial=trial,
                 data_dir=old.data_dir,
                 manifest=new_manifest,
                 directory=new_directory,
@@ -2324,7 +2409,7 @@ class KernelRuntime:
         state_restored, restore_warning = self._apply_restored_state(new_instance, state)
         if new_manifest is not None and new_directory is not None:
             self._sources[plugin_id] = _PluginSource(
-                manifest=new_manifest, directory=new_directory, origin=new_origin, is_trial=old.is_trial
+                manifest=new_manifest, directory=new_directory, origin=new_origin, is_trial=trial
             )
         warnings = "；".join(item for item in (export_warning, restore_warning) if item)
         try:

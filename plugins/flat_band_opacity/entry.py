@@ -38,12 +38,13 @@ from bandscope.contracts.services import (
     EXT_VOLUME_DISPLAY_HOOKS,
 )
 from bandscope.contracts.ui import AnchorSpec, SlotContribution, VisibilityPredicate
+from bandscope.ui.plugin_text import PluginText
 from bandscope.ui import theme
 
 from .effect import EnergyAxisView, EffectState, SCHEMA_VERSION, multiplier_for, preset_unit_mismatch
 
 PLUGIN_ID = "flat_band_opacity"
-PLUGIN_VERSION = "2.0.0"
+PLUGIN_VERSION = "2.0.2"
 HOOK_ID = "flat_band_opacity.energy_opacity"
 SLOT_ID = "flat_band_opacity:card"
 PAGE_PARAM_KEY = "flat_band_opacity"
@@ -122,6 +123,7 @@ class FlatBandRuntime:
         data: Any = None,
     ) -> None:
         self.ctx = ctx
+        self.text = PluginText(ctx)
         self.plugin_id = str(getattr(ctx, "plugin_id", PLUGIN_ID))
         self.shell = shell
         self.workspace = workspace
@@ -756,7 +758,7 @@ class FlatBandRuntime:
         target = str(path or "").strip()
         if not target:
             target, _filter = QFileDialog.getSaveFileName(
-                None, "导出平带增强预设", "flat_band_preset.json", PRESET_FILTER
+                None, self.text.tr("导出平带增强预设"), "flat_band_preset.json", self.text.tr(PRESET_FILTER)
             )
         if not target:
             return None
@@ -765,16 +767,16 @@ class FlatBandRuntime:
             with open(target, "w", encoding="utf-8") as handle:
                 json.dump(payload, handle, ensure_ascii=False, indent=2)
         except OSError as exc:
-            self._notify(f"预设导出失败：{exc}", LEVEL_WARNING)
+            self._notify("预设导出失败：{error}", LEVEL_WARNING, error=str(exc))
             return None
-        self._notify(f"已导出 {len(self.state.bands)} 条平带的预设。")
+        self._notify("已导出 {count} 条平带的预设。", count=len(self.state.bands))
         return target
 
     def import_preset(self, path: Optional[str] = None) -> bool:
         source = str(path or "").strip()
         if not source:
             source, _filter = QFileDialog.getOpenFileName(
-                None, "导入平带增强预设", "", PRESET_FILTER
+                None, self.text.tr("导入平带增强预设"), "", self.text.tr(PRESET_FILTER)
             )
         if not source:
             return False
@@ -782,7 +784,7 @@ class FlatBandRuntime:
             with open(source, "r", encoding="utf-8") as handle:
                 payload = json.load(handle)
         except (OSError, ValueError, UnicodeDecodeError) as exc:
-            self._notify(f"预设读取失败：{exc}", LEVEL_WARNING)
+            self._notify("预设读取失败：{error}", LEVEL_WARNING, error=str(exc))
             return False
         if not isinstance(payload, Mapping):
             self._notify("预设文件格式不正确。", LEVEL_WARNING)
@@ -791,14 +793,14 @@ class FlatBandRuntime:
         if restored is None:
             return False
         try:
-            warned = preset_unit_mismatch(payload, self.axis)
+            warned = preset_unit_mismatch(payload, self.axis, translate=self.text.tr)
             self.state = restored
             self._persist_state(write_page=True, refresh=True)
             self.refresh_cards()
         except Exception as exc:
-            self._notify(f"预设导入失败：{exc}", LEVEL_WARNING)
+            self._notify("预设导入失败：{error}", LEVEL_WARNING, error=str(exc))
             return False
-        summary = f"已导入 {len(self.state.bands)} 条平带。"
+        summary = self.text.tr("已导入 {count} 条平带。", count=len(self.state.bands))
         self._notify(f"{summary} {warned}" if warned else summary, LEVEL_WARNING if warned else LEVEL_INFO)
         return True
 
@@ -819,15 +821,15 @@ class FlatBandRuntime:
                 raise ValueError("状态参数必须是对象。")
             return EffectState.from_state(raw)
         except Exception as exc:
-            self._notify(f"参数恢复失败，已保留当前设置：{exc}", LEVEL_WARNING)
+            self._notify("参数恢复失败，已保留当前设置：{error}", LEVEL_WARNING, error=self.text.tr(str(exc)))
             return None
 
-    def _notify(self, message: str, level: str = LEVEL_INFO) -> None:
+    def _notify(self, message: str, level: str = LEVEL_INFO, **values: Any) -> None:
         shell = self.shell
         if shell is None:
             return
         try:
-            shell.show_toast(level, message)
+            shell.show_toast(level, self.text.tr(message, **values))
         except Exception:
             pass
 
@@ -859,6 +861,7 @@ class FlatBandRuntime:
         if self._closed:
             return
         self._closed = True
+        self.text.close()
         timer = self._refresh_timer
         self._refresh_timer = None
         if timer is not None:
@@ -881,6 +884,7 @@ class FlatBandCard(QFrame):
     def __init__(self, parent: Optional[QWidget] = None, runtime: Optional[FlatBandRuntime] = None) -> None:
         super().__init__(parent)
         self.setObjectName("flat_band_card")
+        self.setProperty("i18nScope", PLUGIN_ID)
         self._runtime = runtime
         self._disposed = False
         layout = QVBoxLayout(self)
@@ -893,7 +897,7 @@ class FlatBandCard(QFrame):
         from .controls import FlatBandPanel
 
         state = runtime.state if runtime is not None else EffectState()
-        self.panel = FlatBandPanel(state, self)
+        self.panel = FlatBandPanel(state, self, text=getattr(runtime, "text", None))
         self.panel.setObjectName("flat_band_panel")
         layout.addWidget(self.panel)
         self.panel.changed.connect(self._on_changed)

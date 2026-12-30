@@ -2,12 +2,9 @@
 """独立 Blender 工程导出、回读和逐条目显示编辑对话框。"""
 from __future__ import annotations
 
-import datetime
 from pathlib import Path
-import sys
 import threading
 from typing import Mapping
-import uuid
 
 from PyQt5.QtCore import Qt, QThreadPool, QTimer, QUrl, pyqtSignal
 from PyQt5.QtGui import QDesktopServices
@@ -21,6 +18,7 @@ import bandscope.ui.theme as theme
 from bandscope.builtin.export.blender_export import (
     blender_version, detect_blender, remember_blender_path,
 )
+from bandscope.builtin.export.blender_index import blender_log_path
 from bandscope.builtin.export.blender_jobs import BlenderProjectUpdateJob
 from bandscope.builtin.export.blender_panel import (
     BlenderExportPanel, _BlenderTask, context_settings, notify_context,
@@ -82,11 +80,13 @@ class BlenderProjectEditor(QWidget):
         body = QHBoxLayout()
         controls = QVBoxLayout()
         self.entry_combo = QComboBox()
+        self.entry_combo.setProperty("i18nSkip", True)
         self.entry_combo.currentIndexChanged.connect(self._on_entry_changed)
         controls.addWidget(QLabel("工程条目（逐条目独立编辑）"))
         controls.addWidget(self.entry_combo)
         form = QFormLayout()
         self.cmap_combo = QComboBox()
+        self.cmap_combo.setProperty("i18nSkip", True)
         self.cmap_combo.addItems(COLORMAP_OPTIONS)
         form.addRow("Colormap", self.cmap_combo)
         self.level_spins = []
@@ -581,13 +581,11 @@ class BlenderProjectEditor(QWidget):
             self.status_label.setText(f"Blender 检测失败：{exc}")
             return False
         remember_blender_path(self.settings, blender)
-        log_root = Path.cwd() / ".local" / "logs"
-        if getattr(sys, "_MEIPASS", None):
-            from PyQt5.QtCore import QStandardPaths
-            log_root = Path(QStandardPaths.writableLocation(QStandardPaths.AppLocalDataLocation)) / "logs"
-        log_path = log_root / (
-            f"blender-update-{datetime.datetime.now():%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:8]}.log"
-        )
+        try:
+            log_path = blender_log_path(self._ctx, "update")
+        except (OSError, ValueError) as exc:
+            self.status_label.setText(f"日志目录不可用，未开始更新。{exc}")
+            return False
         self._cancel_event = threading.Event()
         job = BlenderProjectUpdateJob(
             self.project, updates, blender, cancel_event=self._cancel_event, log_path=log_path,
@@ -635,7 +633,7 @@ class BlenderProjectEditor(QWidget):
         self._cancel_event = None
         self._set_busy_widgets(False)
         self.progress_bar.setValue(0)
-        self.status_label.setText("已取消；旧工程保持不变。" if cancelled else f"更新失败，旧工程保持不变：{message}")
+        self.status_label.setText("已取消；旧工程保持不变。" if cancelled else f"更新失败：{message}")
         self.busyChanged.emit(False)
         if not cancelled:
             notify_context(self._ctx, "error", f"Blender 工程更新失败：{message}")

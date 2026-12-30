@@ -11,6 +11,7 @@ import difflib
 import fnmatch
 import hashlib
 import json
+import keyword
 import os
 import re
 import shutil
@@ -19,6 +20,7 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass, field
+from functools import wraps
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
@@ -29,9 +31,9 @@ from bandscope.contracts.plugin import (
     PLUGIN_ID_PATTERN,
     PluginManifestV2,
     PluginOrigin,
-    REQUIRES_APP,
     validate_plugin_id,
 )
+from bandscope.contracts.agent import ACTION_ACCESS_MIN_APP, ACTION_ACCESS_VERSION
 from bandscope.kernel import compat as compat_module
 from bandscope.kernel import manifest as manifest_module
 
@@ -58,6 +60,16 @@ def _lock_for_root(root: Path) -> threading.RLock:
             lock = threading.RLock()
             _ROOT_LOCKS[key] = lock
         return lock
+
+
+def _serialized_change(method):
+    """Keep validation, publication and the shared revision index in one transaction."""
+    @wraps(method)
+    def change(store, *args, **kwargs):
+        with _lock_for_root(store.root):
+            return method(store, *args, **kwargs)
+    return change
+
 
 IGNORED_DIR_NAMES = frozenset({
     "__pycache__",
@@ -1161,6 +1173,7 @@ class ProjectStore:
         return tuple(sorted(files))
 
     # ------------------------------------------------------------------ 创建与读写
+    @_serialized_change
     def create(self, plugin_id: str, *, name: Optional[str] = None, description: str = "") -> ProjectInfo:
         pid = str(plugin_id or "").strip()
         id_problems = validate_plugin_id(pid, origin=PluginOrigin.LOCAL_UNSIGNED)
@@ -1175,7 +1188,8 @@ class ProjectStore:
             "name": (name or pid).strip(),
             "version": "0.1.0",
             "api_version": API_VERSION,
-            "requires_app": REQUIRES_APP,
+            "requires_app": f">={ACTION_ACCESS_MIN_APP},<3.0.0",
+            "action_access": {"version": ACTION_ACCESS_VERSION, "actions": {}},
             "entry_point": "entry:Plugin",
             "description": description or "",
             "author": "User",
@@ -1185,23 +1199,70 @@ class ProjectStore:
             "permissions": [],
             "selftest": {},
         }
+        self._publish_scaffold(pid, (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
+                               payload["name"], "entry", "Plugin")
+        return self.get(pid)
+
+    @_serialized_change
+    def create_from_manifest(self, plugin_id: str, content: str) -> WriteResult:
+        """Create the first revision from the approved manifest without an interim default project."""
+        try:
+            payload = json.loads(content)
+        except (TypeError, ValueError, RecursionError) as exc:
+            raise ProjectError("manifest_invalid", "无法解析新工程清单。") from exc
+        if not isinstance(payload, dict) or payload.get("id") != plugin_id:
+            raise ProjectError("manifest_invalid", "清单 id 必须与新建工程一致。")
+        check = manifest_module.validate_manifest_payload(
+            payload, origin=PluginOrigin.LOCAL_UNSIGNED, app_version=self.app_version)
+        if not check.ok or check.manifest is None:
+            problems = list(check.problems or ()) or [check.message]
+            raise ProjectError("manifest_invalid", "插件清单未通过静态校验：" + "；".join(problems[:4]),
+                               details={"problems": problems[:8],
+                                        "next_action": "请根据 problems 修正 plugin.json 后重新写入，尚未创建工程。"})
+        manifest = check.manifest
+        module, symbol = manifest_module.split_entry_point(manifest)
+        if keyword.iskeyword(symbol):
+            raise ProjectError("manifest_invalid", "入口类名不能使用 Python 关键字。")
+        return self._publish_scaffold(plugin_id, content.encode("utf8"), manifest.name, module, symbol)
+
+    def _publish_scaffold(self, pid, content, name, module, symbol):
+        """Both callers hold the project-root lock through publication and the initial snapshot."""
+        root = self._project_dir(pid)
+        entry = validate_relative_path(module.replace(".", "/") + ".py")
         entry_source = (
             "# -*- coding: utf-8 -*-\n"
             "from bandscope.contracts.plugin import BandScopePlugin\n\n\n"
-            "class Plugin(BandScopePlugin):\n"
+            f"class {symbol}(BandScopePlugin):\n"
             "    def activate(self, ctx):\n"
             "        pass\n"
         )
-        root.mkdir(parents=True, exist_ok=True)
+        files = {"plugin.json": content, entry: entry_source.encode("utf8"),
+                 "README.md": f"# {name}\n".encode("utf8")}
+        if root.exists() or root.is_symlink():
+            raise ProjectError("exists", f"插件工程已存在：{pid}")
+        staging = self.root / f".create-{uuid.uuid4().hex}"
         try:
-            _atomic_write(root / "plugin.json", (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
-            _atomic_write(root / "entry.py", entry_source.encode("utf-8"))
-            _atomic_write(root / "README.md", f"# {payload['name']}\n".encode("utf-8"))
+            staging.mkdir(parents=True, exist_ok=False)
+            try:
+                _write_tree(staging, files)
+                if root.exists() or root.is_symlink():
+                    raise ProjectError("exists", f"创建时目标工程已出现：{pid}")
+                os.rename(staging, root)
+            finally:
+                if staging.is_dir():
+                    shutil.rmtree(staging, ignore_errors=True)
         except OSError as exc:
-            shutil.rmtree(root, ignore_errors=True)
+            if root.exists():
+                raise ProjectError("exists", f"插件工程已存在：{pid}") from exc
             raise ProjectError("invalid", f"创建工程失败：{exc}") from exc
-        self._snapshot(pid, root, summary="create", ok=True)
-        return self.get(pid)
+        try:
+            revision = self._snapshot(pid, root, summary="create", ok=True, raise_on_error=True)
+        except (OSError, ProjectError) as exc:
+            raise ProjectError("write_unknown", "工程已创建，但初始修订未能确认。请回读原工程，不要另建副本。",
+                               details={"executed": True, "partial": True, "project_id": pid,
+                                        "path": "plugin.json", "retryable": False}) from exc
+        return WriteResult(relative="plugin.json", digest=file_sha256(content),
+                           project_digest=revision.digest, revision=revision.revision, created=True)
 
     def read_file_bytes_checked(
         self,
@@ -1284,6 +1345,10 @@ class ProjectStore:
             rel, target = resolve_safe_relative_path(root, rel, allow_missing=False)
             if before_commit is not None:
                 before_commit(rel, current_file, new_digest)
+                # The callback may re-enter the store or yield to an external editor.
+                rel, target = resolve_safe_relative_path(root, rel, allow_missing=False)
+                if target.read_bytes() != old_bytes:
+                    raise ProjectError("conflict", f"确认期间文件 {rel} 已变化，请重新读取后再修改。")
             _atomic_write(target, new_bytes)
             try:
                 revision = self._snapshot(plugin_id, root, summary=summary, ok=True, raise_on_error=True)
@@ -1376,6 +1441,7 @@ class ProjectStore:
             raise ProjectError("not_found", f"找不到文件：{rel}")
         return file_sha256(target.read_bytes())
 
+    @_serialized_change
     def write_file(
         self,
         plugin_id: str,
@@ -1415,6 +1481,7 @@ class ProjectStore:
             created=created,
         )
 
+    @_serialized_change
     def delete_file(self, plugin_id: str, relative: str, *, baseline_digest: Optional[str] = None) -> WriteResult:
         root = self._project_dir(plugin_id)
         if not root.is_dir():
@@ -1468,6 +1535,7 @@ class ProjectStore:
                 continue
         return result
 
+    @_serialized_change
     def restore(self, plugin_id: str, revision: int) -> ProjectInfo:
         root = self._project_dir(plugin_id)
         if not root.is_dir():
@@ -1509,7 +1577,12 @@ class ProjectStore:
         return "".join(chunks)
 
     # ------------------------------------------------------------------ 导入与删除
-    def import_folder(self, source_dir: str | Path, *, plugin_id: Optional[str] = None) -> ImportResult:
+    def import_folder(
+        self, source_dir: str | Path, *, plugin_id: Optional[str] = None,
+        expected_digest: Optional[str] = None,
+        before_publish: Optional[Callable[[], None]] = None,
+    ) -> ImportResult:
+        """Stage and verify the copy, then recheck the caller's live grant before publication."""
         source = Path(source_dir)
         if not source.is_dir():
             raise ProjectError("not_found", f"找不到要导入的文件夹：{source}")
@@ -1517,6 +1590,8 @@ class ProjectStore:
         staging = self.root / f".import-{uuid.uuid4().hex}"
         try:
             files = _read_tree(source, enforce_limits=True, reject_symlinks=True)
+            if expected_digest is not None and files_digest(files) != expected_digest:
+                raise ProjectError("conflict", "确认后工程内容已变更，请刷新后重新选择。")
             _write_tree(staging, files)
             check = check_project_directory(staging, app_version=self.app_version, expected_plugin_id=plugin_id)
             if not check.ok or check.manifest is None:
@@ -1531,15 +1606,21 @@ class ProjectStore:
             manifest = check.manifest
             pid = plugin_id or manifest.id
             target = self.root / pid
-            if target.exists():
-                raise ProjectError("exists", f"目标工程已存在：{pid}（不覆盖、不改插件 ID）。")
-            os.replace(staging, target)
+            with _lock_for_root(self.root):
+                if target.exists():
+                    raise ProjectError("exists", f"目标工程已存在：{pid}（不覆盖、不改插件 ID）。")
+                if before_publish is not None:
+                    before_publish()
+                    if target.exists():
+                        raise ProjectError("exists", f"目标工程已存在：{pid}（不覆盖、不改插件 ID）。")
+                os.replace(staging, target)
+                self._snapshot(pid, target, summary="import", ok=True)
+                return ImportResult(plugin_id=pid, path=target, digest=compute_tree_digest(target), manifest=manifest)
         except BaseException:
             shutil.rmtree(staging, ignore_errors=True)
             raise
-        self._snapshot(pid, target, summary="import", ok=True)
-        return ImportResult(plugin_id=pid, path=target, digest=compute_tree_digest(target), manifest=manifest)
 
+    @_serialized_change
     def remove(self, plugin_id: str) -> None:
         root = self._project_dir(plugin_id)
         if not root.is_dir():
@@ -1578,7 +1659,7 @@ def build_extension_template_files(
     target_version: str = ">=1,<2",
     author: str = "Developer",
 ) -> Dict[str, str]:
-    """生成符合 2.0.6 扩展协议的最小可运行插件工程文件集合（定义点 / 去噪 / 读取器 / 导出器）。"""
+    """生成带有动作范围及双自测的最小可运行扩展工程。"""
     pid = str(plugin_id or "").strip()
     pid_err = validate_plugin_id(pid)
     if pid_err:
@@ -1587,7 +1668,7 @@ def build_extension_template_files(
     if kind not in EXTENSION_TEMPLATE_KINDS:
         raise ProjectError("invalid", f"未知的扩展模板类型：{template_kind!r}")
     display_name = str(name or pid)
-    min_requires_app = ">=2.0.6,<3.0.0"
+    min_requires_app = f">={ACTION_ACCESS_MIN_APP},<3.0.0"
 
     if kind == TEMPLATE_KIND_DEFINE_POINT:
         full_point = f"{pid}:{point_name}"
@@ -1627,12 +1708,13 @@ def build_extension_template_files(
             "    def deactivate(self) -> None:\n"
             "        self._ctx = None\n"
         )
-        ui_selftest = (
-            "def run(driver):\n"
-            f"    inst = driver.runtime.active_instance({pid!r})\n"
-            "    assert inst is not None\n"
-            f"    pts = [p.point_id for p in inst.context.extensions.list_points()]\n"
-            f"    assert {full_point!r} in pts\n"
+        example = dict(inputs={"x": [1, 2, 3]}, params={"scale": 2}, expected={"y": [2, 4, 6]})
+        numeric_body = (
+            "    handler = SimpleNamespace(invoke=lambda x: x * params['scale'])\n"
+            "    hub = SimpleNamespace(define_point=lambda *a, **k: None, resolve=lambda *a: handler)\n"
+            "    plugin = Plugin()\n"
+            "    plugin.activate(SimpleNamespace(extensions=hub))\n"
+            "    return {'y': [plugin.run_item('sample:double', x) for x in inputs['x']]}\n"
         )
     elif kind == TEMPLATE_KIND_DENOISE_METHOD:
         cid = f"{pid}:gain"
@@ -1684,12 +1766,12 @@ def build_extension_template_files(
             f"            entry='gain', display_name={display_name!r}, metadata={{'schema': schema}},\n"
             "        )\n"
         )
-        ui_selftest = (
-            "def run(driver):\n"
-            f"    inst = driver.runtime.active_instance({pid!r})\n"
-            "    assert inst is not None\n"
-            f"    items = inst.context.extensions.list({point!r}, available_only=False)\n"
-            f"    assert any(c.contribution_id == {cid!r} for c in items)\n"
+        example = dict(inputs={"x": [1, 2, 3]}, params={"gain": 2}, expected={"y": [2, 4, 6]})
+        numeric_body = (
+            "    handlers = []\n"
+            "    hub = SimpleNamespace(register=lambda p, c, fn, **kw: handlers.append(fn))\n"
+            "    Plugin().activate(SimpleNamespace(extensions=hub))\n"
+            "    return {'y': handlers[0](SimpleNamespace(array=inputs['x'], params=params))}\n"
         )
     elif kind == TEMPLATE_KIND_DATA_READER:
         cid = f"{pid}:reader"
@@ -1749,10 +1831,15 @@ def build_extension_template_files(
             f"            entry='reader', display_name={display_name!r}, metadata={{'extensions': ['.custom'], 'priority': 15}},\n"
             "        )\n"
         )
-        ui_selftest = (
-            "def run(driver):\n"
-            f"    inst = driver.runtime.active_instance({pid!r})\n"
-            "    assert inst is not None\n"
+        example = dict(inputs={}, params={"path": "sample.custom"}, expected={"shape": [4, 4, 4], "sum": 64})
+        numeric_body = (
+            "    handlers = []\n"
+            "    hub = SimpleNamespace(register=lambda p, c, fn, **kw: handlers.append(fn))\n"
+            "    Plugin().activate(SimpleNamespace(extensions=hub))\n"
+            "    read = handlers[0]\n"
+            "    assert read(dict(params, action='probe')).can_read\n"
+            "    data = read(dict(params, action='read')).array\n"
+            "    return {'shape': data.shape, 'sum': data.sum()}\n"
         )
     else:  # TEMPLATE_KIND_EXPORTER
         fmt_id = f"{pid}_fmt"
@@ -1796,35 +1883,47 @@ def build_extension_template_files(
             "    def activate(self, ctx: PluginContext) -> None:\n"
             "        ctx.contribute(EXT_EXPORTERS, _Exporter())\n"
         )
-        ui_selftest = (
-            "def run(driver):\n"
-            f"    inst = driver.runtime.active_instance({pid!r})\n"
-            "    assert inst is not None\n"
+        example = dict(inputs={"x": [[1, 2, 3], [4, 5, 6]]}, params={}, expected={"shape": [2, 3]})
+        numeric_body = (
+            "    import json\n"
+            "    from pathlib import Path\n"
+            "    from tempfile import TemporaryDirectory\n"
+            "    items = []\n"
+            "    Plugin().activate(SimpleNamespace(contribute=lambda point, item: items.append(item)))\n"
+            "    with TemporaryDirectory() as folder:\n"
+            "        path = Path(folder) / 'shape.json'\n"
+            "        result = items[0].export(None, items[0].supported_formats[0],\n"
+            "                                 SimpleNamespace(array=inputs['x']), path)\n"
+            "        assert result.ok\n"
+            "        return json.loads(path.read_text(encoding='utf-8'))\n"
         )
 
+    manifest_obj["action_access"] = {"version": ACTION_ACCESS_VERSION, "actions": {}}
     numeric_spec = {
         "schema": 1,
-        "entry": "tests/selftest.py",
+        "entry": "numeric_selftest.py",
         "function": "run",
-        "tests": [
-            {
-                "name": "identity",
-                "inputs": {"x": [1.0, 2.0, 3.0]},
-                "params": {"scale": 2.0},
-                "expected": {"y": [2.0, 4.0, 6.0]},
-            }
-        ],
+        "tests": [dict(name=kind, **example)],
     }
     numeric_py = (
-        "import numpy as np\n\n"
+        "from types import SimpleNamespace\n"
+        "from entry import Plugin\n\n"
         "def run(inputs, params):\n"
-        "    return {'y': np.asarray(inputs['x'], dtype=np.float64) * float(params.get('scale', 1.0))}\n"
+        + numeric_body
+    )
+    ui_selftest = (
+        "def run(driver):\n"
+        "    assert driver.workspace()['plugin_active']\n"
+        "    assert driver.trigger_hot_reload()['ok']\n"
+        "    assert driver.workspace()['plugin_active']\n"
+        "    assert driver.unload_plugin()['ok']\n"
+        "    assert not driver.workspace()['plugin_active']\n"
     )
     return {
         "plugin.json": json.dumps(manifest_obj, ensure_ascii=False, indent=2) + "\n",
         "entry.py": entry_py,
         "tests/selftest.json": json.dumps(numeric_spec, ensure_ascii=False, indent=2) + "\n",
-        "tests/selftest.py": numeric_py,
+        "numeric_selftest.py": numeric_py,
         "tests/ui_selftest.py": ui_selftest,
     }
 

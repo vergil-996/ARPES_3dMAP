@@ -14,7 +14,7 @@ from typing import Any, Optional, Sequence, Tuple
 import numpy as np
 
 from bandscope.builtin.canvas.geometry2d import Canvas2DMapper, Map2DTransform
-from bandscope.builtin.canvas.geometry3d import VolumeGeometry
+from bandscope.builtin.canvas.geometry3d import VolumeGeometry, sample_display_profile
 from bandscope.builtin.canvas.overlays import OverlayEngine
 from bandscope.builtin.canvas.router import InputRouter
 from bandscope.builtin.canvas.surfaces import (
@@ -33,8 +33,7 @@ from bandscope.contracts.canvas import (
     RayProfile3D,
     RaySegment3D,
 )
-from bandscope.contracts.data import DataKind, DataScope, DataSnapshot
-from bandscope.contracts.errors import ContractError, ErrorCode
+from bandscope.contracts.data import DataKind, DataSnapshot
 
 __all__ = [
     "Offscreen2DTestSurfaceProvider",
@@ -99,9 +98,12 @@ class OffscreenCanvas2DTestSurface:
         z_rotated: bool = False,
     ) -> None:
         kind = getattr(snapshot, "kind", None)
-        array = np.asarray(snapshot.array)
-        if kind is not DataKind.MAP_2D or array.ndim != 2:
+        if kind is not DataKind.MAP_2D or np.ndim(snapshot.array) != 2:
             raise ValueError("OffscreenCanvas2DTestSurface.set_map 需要 MAP_2D 快照")
+        from bandscope.rendering.drawing_geometry import display_map
+
+        snapshot = display_map(snapshot)
+        array = np.asarray(snapshot.array)
         axes = tuple(getattr(snapshot, "axes", ()) or ())
         if len(axes) < 2:
             raise ValueError("2D 快照需要 x / y 两条轴")
@@ -325,22 +327,7 @@ class OffscreenCanvas3DTestSurface:
         samples: int = 256,
         scope: str = "displayed_current",
     ) -> RayProfile3D:
-        try:
-            data_scope = DataScope(scope)
-        except ValueError:
-            raise ContractError(ErrorCode.INVALID_PARAMS, f"未知数据口径：{scope!r}") from None
-        world, voxel, data, intensity = self.geometry.sample_along_ray(ray, samples=samples)
-        return RayProfile3D(
-            view_id=self.view_id,
-            sample_count=int(intensity.shape[0]),
-            world_xyz=world,
-            voxel_ijk=voxel,
-            data_xyz=data,
-            intensity=intensity,
-            scope=data_scope,
-            frame_index=self.frame_index,
-            time_interval=self.time_interval,
-        )
+        return sample_display_profile(self.geometry, self.view_id, ray, samples=samples, scope=scope)
 
     def map_world_to_data(
         self, xyz: Tuple[float, float, float]
@@ -402,6 +389,7 @@ class OffscreenCanvas3DTestSurface:
                     event.viewport_xy,
                     ray=event.ray,
                     data_to_world=self.geometry.map_data_to_world,
+                    plane_boundary=self.geometry.plane_boundary,
                     world_to_display=self.geometry.map_world_to_display,
                     data_to_display=self.geometry.map_data_to_display,
                 )

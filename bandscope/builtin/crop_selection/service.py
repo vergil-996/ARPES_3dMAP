@@ -23,15 +23,11 @@ class CropSelectionService:
         self._manager = manager
         self._ctx = ctx
         self._lock = threading.RLock()
-        self._revisions: Dict[str, int] = {}
-        self._previews: Dict[str, Dict[str, Any]] = {}
         self._closed = False
 
     def close(self) -> None:
         with self._lock:
             self._closed = True
-            self._revisions.clear()
-            self._previews.clear()
 
     def health_check(self) -> bool:
         return not self._closed and not bool(getattr(self._manager, "_disposed", False))
@@ -40,54 +36,6 @@ class CropSelectionService:
         if not self.health_check():
             raise StalePluginInstanceError("裁剪与框选服务已停用。")
 
-    def _resolve_page_and_view(
-        self, page_id: Optional[str] = None, view_id: Optional[str] = None
-    ) -> tuple[str, str]:
-        vid = str(view_id or "").strip()
-        pid = str(page_id or "").strip()
-        if not vid and not pid:
-            vid = str(self._manager.active_view_id() or "")
-        workspace = None
-        try:
-            workspace = self._ctx.get_service(CORE_WORKSPACE, required=False)
-        except Exception:
-            workspace = None
-        if not pid and vid:
-            page = self._manager._page_for_view(vid)
-            pid = str(getattr(page, "page_id", "") or "")
-        if not vid and pid and workspace is not None:
-            try:
-                for view in workspace.list_views() or ():
-                    if str(getattr(view, "page_id", "") or "") == pid:
-                        vid = str(getattr(view, "view_id", "") or "")
-                        break
-            except Exception:
-                pass
-        if not pid and workspace is not None:
-            try:
-                active = workspace.active_page()
-                if active is not None:
-                    pid = str(getattr(active, "page_id", "") or "")
-            except Exception:
-                pass
-        return pid, vid
-
-    def _current_revision(self, page_id: str) -> int:
-        with self._lock:
-            base = int(self._revisions.get(page_id, 0))
-        if getattr(self._manager, "_controllers_ready", False):
-            try:
-                c_rev = int(self._manager._selection_controller.page_selections.creation_revision(page_id))
-            except Exception:
-                c_rev = 0
-            return max(base, c_rev)
-        return base
-
-    def _bump_revision(self, page_id: str) -> int:
-        with self._lock:
-            nxt = self._current_revision(page_id) + 1
-            self._revisions[page_id] = nxt
-            return nxt
 
     def _axis_metadata_for_page(self, page_id: str, view_id: str) -> Dict[str, Any]:
         units: Dict[str, str] = {}
@@ -208,8 +156,11 @@ class CropSelectionService:
     ) -> Dict[str, Any]:
         """返回带修订号、坐标系、单位、边界与可选布尔掩膜的只读选区快照。"""
         self._guard()
-        pid, vid = self._resolve_page_and_view(page_id, view_id)
-        listing = self._manager.command_list_selections(view_id=vid or None, page_id=pid or None)
+        listing = self._manager.command_list_selections(view_id=view_id, page_id=page_id)
+        if not listing.get("ok"):
+            return {**listing, "page_id": page_id, "view_id": view_id, "entries": [], "active_id": None,
+                    "bounds": None, "mask": None, "revision": None}
+        pid, vid = listing["page_id"], listing["view_id"]
         entries = list(listing.get("entries") or ())
         active_id = listing.get("active_id")
         active_entry = None
@@ -221,7 +172,7 @@ class CropSelectionService:
             active_entry = entries[0]
         active_bounds = self._extract_bounds_from_entry(active_entry) if active_entry is not None else None
         axis_meta = self._axis_metadata_for_page(pid, vid)
-        rev = self._current_revision(pid)
+        rev = listing["revision"]
         mask = self._compute_mask(pid, vid, active_bounds) if include_mask else None
         return {
             "ok": bool(pid),
@@ -247,9 +198,13 @@ class CropSelectionService:
     ) -> Dict[str, Any]:
         """发送选区预览事件，不改写正式选区列表，也不递增正式修订号。"""
         self._guard()
-        pid, vid = self._resolve_page_and_view(page_id, view_id)
+        listing = self._manager.command_list_selections(page_id=page_id, view_id=view_id)
+        if not listing.get("ok"):
+            return listing
+        if selection_id is not None and not any(e["selection_id"] == selection_id for e in listing["entries"]):
+            return {"ok": False, "code": ErrorCode.INVALID_PARAMS.value, "message": "选区编号不存在。"}
+        pid, vid, rev = listing["page_id"], listing["view_id"], listing["revision"]
         coords = [float(v) for v in bounds]
-        rev = self._current_revision(pid)
         payload = {
             "page_id": pid or None,
             "view_id": vid or None,
@@ -258,8 +213,6 @@ class CropSelectionService:
             "revision": rev,
             "preview": True,
         }
-        with self._lock:
-            self._previews[pid] = dict(payload)
         self._manager._publish(EVENT_SELECTION_PREVIEW_CHANGED, payload)
         return {"ok": True, **payload}
 
@@ -277,68 +230,24 @@ class CropSelectionService:
     ) -> Dict[str, Any]:
         """校验预期修订号后提交正式选区变更，成功后递增修订号并广播 committed 事件。"""
         self._guard()
-        pid, vid = self._resolve_page_and_view(page_id, view_id)
-        if not pid:
-            return {"ok": False, "code": ErrorCode.NO_SOURCE_PAGE.value, "message": "未找到目标页面。"}
-        current_rev = self._current_revision(pid)
-        if expected_revision is not None and int(expected_revision) != current_rev:
-            return {
-                "ok": False,
-                "code": ErrorCode.REVISION_CONFLICT.value,
-                "message": f"页面选区修订号冲突：预期 {expected_revision}，当前为 {current_rev}。",
-                "expected_revision": int(expected_revision),
-                "current_revision": current_rev,
-                "page_id": pid,
-            }
         action = str(op or "add").strip().lower()
-        if action == "add":
-            res = self._manager.command_add_selection(
-                view_id=vid or None,
-                page_id=pid,
-                bounds=list(bounds) if bounds is not None else None,
-                name=name,
-                full_axes=list(full_axes) if full_axes is not None else None,
-            )
-        elif action == "update":
-            res = self._manager.command_update_selection(
-                view_id=vid or None,
-                page_id=pid,
-                selection_id=selection_id,
-                bounds=list(bounds) if bounds is not None else None,
-                name=name,
-                full_axes=list(full_axes) if full_axes is not None else None,
-            )
-        elif action == "remove":
-            res = self._manager.command_remove_selection(
-                view_id=vid or None, page_id=pid, selection_id=selection_id
-            )
-        elif action == "clear":
-            res = self._manager.command_clear_selections(view_id=vid or None, page_id=pid)
-        elif action == "activate":
-            res = self._manager.command_activate_selection(
-                view_id=vid or None, page_id=pid, selection_id=selection_id
-            )
-        else:
+        commands = {
+            "add": self._manager.command_add_selection,
+            "update": self._manager.command_update_selection,
+            "rename": self._manager.command_rename_selection,
+            "remove": self._manager.command_remove_selection,
+            "clear": self._manager.command_clear_selections,
+            "activate": self._manager.command_activate_selection,
+        }
+        if action not in commands:
             return {"ok": False, "code": ErrorCode.INVALID_PARAMS.value, "message": f"不支持的操作：{op}"}
-        if not bool(res.get("ok", False)):
-            return dict(res)
-        new_rev = self._bump_revision(pid)
-        snapshot = self.get_selection_snapshot(pid, view_id=vid or None)
-        self._manager._publish(
-            EVENT_SELECTION_COMMITTED,
-            {
-                "page_id": pid,
-                "view_id": vid or None,
-                "op": action,
-                "revision": new_rev,
-                "active_id": snapshot.get("active_id"),
-                "count": len(snapshot.get("entries") or ()),
-            },
+        result = commands[action](
+            page_id=page_id, view_id=view_id, expected_revision=expected_revision, selection_id=selection_id,
+            bounds=list(bounds) if bounds is not None else None, name=name, full_axes=full_axes,
         )
-        out = dict(res)
-        out["revision"] = new_rev
-        out["snapshot"] = snapshot
-        return out
+        if result.get("ok"):
+            result["snapshot"] = self.get_selection_snapshot(result["page_id"], view_id=view_id)
+        return result
 
     def remap_selections(
         self,
@@ -347,26 +256,10 @@ class CropSelectionService:
         new_coords: Mapping[str, Any],
         *,
         clear: bool = False,
+        on_error_clear: bool = False,
     ) -> Dict[str, Any]:
         """在切换轴或定标后按物理坐标换算选区，递增修订号并广播 committed 事件。"""
         self._guard()
-        res = self._manager.remap_page_geometry(
-            list(page_ids or ()),
-            dict(old_coords or {}),
-            dict(new_coords or {}),
-            clear=bool(clear),
+        return self._manager.remap_page_geometry(
+            page_ids, old_coords, new_coords, clear=clear, on_error_clear=on_error_clear,
         )
-        if not bool(res.get("ok", False)):
-            return dict(res)
-        revisions: Dict[str, int] = {}
-        for pid in page_ids or ():
-            key = str(pid)
-            new_rev = self._bump_revision(key)
-            revisions[key] = new_rev
-            self._manager._publish(
-                EVENT_SELECTION_COMMITTED,
-                {"page_id": key, "op": "remap", "revision": new_rev},
-            )
-        out = dict(res)
-        out["revisions"] = revisions
-        return out

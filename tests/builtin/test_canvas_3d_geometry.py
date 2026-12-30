@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import unittest
+from dataclasses import replace
 
 import numpy as np
 
@@ -344,11 +345,56 @@ class Volume3DGeometryTests(unittest.TestCase):
         snapshot = make_volume_snapshot()
         surface = self.make_surface(snapshot)
         ray = surface.pick_ray((400.0, 300.0))
-        profile = surface.sample_along_ray(ray, samples=9, scope="page_raw")
-        self.assertIs(profile.scope, DataScope.PAGE_RAW)
+        profile = surface.sample_along_ray(ray, samples=9, scope="displayed_current")
+        self.assertIs(profile.scope, DataScope.DISPLAYED_CURRENT)
+        for scope in ("page_raw", "source_raw"):
+            with self.subTest(scope=scope):
+                with self.assertRaises(ContractError) as ctx:
+                    surface.sample_along_ray(ray, samples=9, scope=scope)
+                self.assertIs(ctx.exception.code, ErrorCode.INPUT_UNAVAILABLE)
         with self.assertRaises(ContractError) as ctx:
             surface.sample_along_ray(ray, samples=9, scope="bad-scope")
         self.assertIs(ctx.exception.code, ErrorCode.INVALID_PARAMS)
+
+    def test_masked_voxels_do_not_contaminate_zero_weight_neighbours(self):
+        snapshot = make_volume_snapshot()
+        valid = np.ones(snapshot.array.shape, dtype=bool)
+        valid[4, 3, 2] = False
+        axes = tuple(replace(axis, values=axis.values[::-1]) for axis in snapshot.axes)
+        surface = self.make_surface(replace(snapshot, mask=valid, axes=axes, frame_index=3))
+        ray = RaySegment3D(origin_world=(0.0, 0.0, -1.0), direction_world=(0.0, 0.0, 1.0))
+        profile = surface.sample_along_ray(ray, samples=9)
+        self.assertEqual(profile.frame_index, 3)
+        np.testing.assert_allclose(profile.data_xyz[::2, 2], axes[2].values)
+        np.testing.assert_allclose(profile.intensity[::2], [3.75, 3.875, np.nan, 4.125, 4.25])
+        self.assertTrue(np.isnan(profile.intensity[3:6]).all())
+        np.testing.assert_allclose(profile.intensity[[1, 7]], [3.8125, 4.1875])
+        self.assertEqual(snapshot.array[4, 3, 2], 4.0)
+        with self.assertRaises(ValueError):
+            surface.set_volume(replace(snapshot, mask=valid[:, :1, :]))
+        with self.assertRaises(ValueError):
+            surface.set_volume(replace(snapshot, metadata={"array_axis_order": (1, 0, 2)}))
+
+    def test_scan_uses_actual_frames_and_per_frame_mask(self):
+        base = make_volume4d_snapshot(shape=(3, 3, 3, 4))
+        values = np.broadcast_to([1., 10., 100., 1000.], base.array.shape).copy()
+        values[1, 1, 0, 1] = np.nan
+        mask = np.ones_like(values, dtype=bool)
+        mask[1, 1, 1, 2] = False
+        mask[1, 1, 2, 1:3] = False
+        scan = replace(base.scan, values=np.array([60., 25., 10., 0.]))
+        snapshot = replace(base, scan=scan, array=values, mask=mask)
+        ray = RaySegment3D(origin_world=(0.0, 0.0, -1.0), direction_world=(0.0, 0.0, 1.0))
+        surface = self.make_surface(snapshot, display_scope="time_interval_sum", time_interval=(10., 25.))
+        summed = surface.sample_along_ray(ray, samples=3)
+        self.assertEqual(summed.time_interval, (10., 25.))
+        np.testing.assert_allclose(summed.intensity, [100., 10., np.nan])
+        surface.set_volume(snapshot, display_scope="single_frame", frame_index=2)
+        np.testing.assert_allclose(surface.sample_along_ray(ray, samples=3).intensity, [100., np.nan, np.nan])
+        surface.set_volume(snapshot)
+        np.testing.assert_allclose(surface.sample_along_ray(ray, samples=3).intensity, [1101., 1011., 1001.])
+        with self.assertRaises(ValueError):
+            surface.set_volume(snapshot, frame_index=2, time_interval=(10., 25.))
 
 
 class Service3DDelegationTests(unittest.TestCase):
@@ -364,6 +410,30 @@ class Service3DDelegationTests(unittest.TestCase):
         self.canvas_instance = self.kernel.activate(CanvasPlugin(), plugin_id="builtin.canvas")
         self.canvas = self.kernel.service(CORE_CANVAS)
         self.addCleanup(self.kernel.shutdown)
+
+    def test_same_ray_tracks_display_changes_and_refuses_unavailable_scopes(self):
+        snapshot = make_volume_snapshot(shape=(9, 7, 5))
+        provider = FakePageProvider("probe:ray", surface_kind="3d", model=snapshot)
+        self.kernel.activate(ContribPlugin(page_types=[provider]), plugin_id="probe.volume")
+        page = make_page("p-ray", "probe:ray", "probe.volume")
+        self.canvas.attach_view("volume", page, None)
+        self.assertFalse(self.canvas._views["volume"].surface.native_backend)
+        ray = self.canvas.pick_3d_ray("volume", 400., 300.)
+        for offset in (0., 100.):
+            if offset:
+                provider.model = replace(snapshot, array=snapshot.array + offset)
+                self.assertEqual(self.canvas.notify_page_updated(page), 1)
+            profile = self.canvas.sample_volume_along_ray("volume", ray, samples=5)
+            self.assertIs(profile.scope, DataScope.DISPLAYED_CURRENT)
+            self.assertAlmostEqual(profile.intensity[2], 4. + offset)
+            np.testing.assert_allclose(profile.intensity, [
+                linear_field_from_voxel(*point) + offset for point in profile.voxel_ijk
+            ])
+            for scope in ("source_raw", "page_raw"):
+                with self.subTest(offset=offset, scope=scope):
+                    with self.assertRaises(ContractError) as ctx:
+                        self.canvas.sample_volume_along_ray("volume", ray, scope=scope)
+                    self.assertIs(ctx.exception.code, ErrorCode.INPUT_UNAVAILABLE)
 
     def test_service_delegates_ray_sampling_and_mapping_without_native_qvtk(self):
         snapshot = make_volume_snapshot(shape=(9, 7, 5))
@@ -431,8 +501,6 @@ class Service3DDelegationTests(unittest.TestCase):
         surface = self.canvas._views["svc-4d"].controller.surface
         self.assertEqual(surface.display_scope, "static_3d")
         # 通过页面更新换入带 frame_index 的 4D 快照 -> 单帧口径。
-        from dataclasses import replace
-
         single_snapshot = replace(snapshot, frame_index=2, time_interval=None)
         provider.model = single_snapshot
         updated_page = make_page("p4", "probe:volume4d", "probe.volume4d", title="frame 2")

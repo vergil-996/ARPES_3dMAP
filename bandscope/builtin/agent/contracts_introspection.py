@@ -16,6 +16,7 @@ PACKAGE_DIR = Path(__file__).resolve().parent
 BANDSCOPE_DIR = PACKAGE_DIR.parents[1]
 CONTRACTS_DIR = BANDSCOPE_DIR / "contracts"
 REPO_ROOT = BANDSCOPE_DIR.parent
+_MAX_VIEWS_NOTE = "（旧版兼容值，视图按需扩容，以操作回执为准）"
 
 
 def contracts_dir() -> Path:
@@ -104,12 +105,16 @@ def parse_contract_module(path: Path) -> Dict[str, Any]:
     }
     for node in tree.body:
         if isinstance(node, ast.ClassDef):
+            doc = (ast.get_docstring(node, clean=True) or "").strip()
             cls: Dict[str, Any] = {
                 "name": node.name,
                 "bases": [_annotation(base) for base in node.bases],
-                "doc": (ast.get_docstring(node, clean=True) or "").strip().split("\n")[0][:300],
+                "doc": doc.split("\n", 1)[0][:300],
+                "full_doc": doc,
                 "fields": [],
                 "methods": [],
+                "field_names": [],
+                "enum_members": [],
             }
             for child in node.body:
                 if isinstance(child, ast.AnnAssign) and isinstance(child.target, ast.Name):
@@ -122,6 +127,10 @@ def parse_contract_module(path: Path) -> Dict[str, Any]:
                         except Exception:
                             default_text = ""
                     cls["fields"].append(child.target.id + ": " + _annotation(child.annotation) + default_text)
+                    cls["field_names"].append(child.target.id)
+                elif isinstance(child, ast.Assign) and "Enum" in cls["bases"]:
+                    cls["field_names"].extend(t.id for t in child.targets if isinstance(t, ast.Name))
+                    cls["enum_members"].append(ast.unparse(child))
                 elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     cls["methods"].append(_signature(child))
             info["classes"].append(cls)
@@ -138,6 +147,8 @@ def parse_contract_module(path: Path) -> Dict[str, Any]:
                         value = None
                     if isinstance(value, (tuple, list)) and value and all(isinstance(item, str) for item in value[:20]):
                         summary = " = " + json.dumps(list(value[:40]), ensure_ascii=False)
+                    elif isinstance(value, (str, int, float, bool)):
+                        summary = " = " + repr(value)
                     info["constants"].append((name, summary))
         elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
             info["constants"].append((node.target.id, ""))
@@ -284,7 +295,6 @@ def _example_code(tables: Mapping[str, Any]) -> str:
         if item == "anchor:card.denoise":
             card_anchor = item
     ext = tables.get("contrib_extension_points", {})
-    views = tables.get("max_views", 6)
     ui_ep = ext.get("ui_slots")
     page_ep = ext.get("page_types")
     tool_ep = ext.get("canvas_tools")
@@ -391,8 +401,9 @@ def _example_code(tables: Mapping[str, Any]) -> str:
         "        ctx.contribute('" + str(tool_ep) + "', ToolProvider(tool))",
         "        # 叠加层归属由调用方上下文决定（不传 owner_plugin_id）：",
         "        # canvas.acquire_overlay_layer(view_id, 'my_interactive_plugin:layer', z_order=50)",
-        "        # 空白视图（Level 1）：workspace.open_empty_view() 不进页面树，满 " + str(views) + " 格返回 view_limit",
-        "        # 复制视图：workspace.duplicate_page() 独立页面状态，共享只读输入",
+        "        # 视图网格按需扩容，workspace.open_empty_view() 新增空白视图（Level 1），不进页面树",
+        "        # workspace.duplicate_page() 复制独立页面状态，共享只读输入",
+        "        # 分别检查回执的 page_registered、view_opened 和 focused，已登记的页面可凭 page_id 复用",
         "        # 页面状态写回：workspace.update_page_params(page_id, params, recompute=True)",
         "        ctx.contribute(",
         "            '" + str(ui_ep) + "',",
@@ -431,19 +442,22 @@ def _selftest_example() -> str:
     lines = [
         "# tests/ui_selftest.py —— 由内核 selftest_runner 在 QT_QPA_PLATFORM=offscreen 子进程里执行",
         "def run(driver):",
-        "    source_id = driver.load_synthetic_data('2d')",
-        "    assert source_id",
-        "    widgets = driver.find_slot_widgets('sidebar.right.cards', anchor_id='anchor:card.denoise')",
-        "    assert driver.click_widget('my_interactive_plugin_run') is True",
-        "    action = driver.dispatch_2d_pointer('view-1', 'press', data_xy=(0.1, 0.2))",
-        "    assert action in ('consume', 'pass_through')",
-        "    driver.dispatch_2d_pointer('view-1', 'move', data_xy=(0.3, 0.4))",
-        "    driver.dispatch_2d_pointer('view-1', 'release', data_xy=(0.3, 0.4))",
-        "    driver.dispatch_3d_pointer('view-2', 'press', viewport_xy=(0.5, 0.5))",
-        "    state = driver.trigger_hot_reload()",
-        "    assert state.get('ok') is True",
-        "    result = driver.unload_plugin()",
-        "    assert result.get('ok') is True",
+        "    from PyQt5.QtWidgets import QApplication",
+        "    app = QApplication.instance() or QApplication([])",
+        "    # 离屏自测不会自动展示主窗口或挂载全部槽位，先实例化本插件贡献的控件。",
+        "    active = driver.runtime.active_instance(driver.plugin_id)",
+        "    slots = driver.runtime.extensions.contributions('ui.slot')",
+        "    slot = next(s for s in slots if s.item_id == driver.plugin_id + ':button')",
+        "    button = slot.widget_factory(None, active.context)",
+        "    try:",
+        "        button.show()",
+        "        app.processEvents()",
+        "        assert button.isVisible() and button.isEnabled()",
+        "        assert driver.click_widget('my_interactive_plugin_run')",
+        "        # 业务检查还要断言实际输出或已登记页面，不能只断言点击成功。",
+        "    finally:",
+        "        button.close()",
+        "        button.deleteLater()",
     ]
     return "\n".join(lines)
 
@@ -472,6 +486,41 @@ def _render_module(module: Mapping[str, Any], *, detail: bool = True) -> str:
         for item in module.get("functions", []):
             lines.append("  " + item)
     return "\n".join(lines)
+
+
+def _render_symbols(key: str, modules: Sequence[Mapping[str, Any]]) -> str:
+    """Prefer declarations to incidental references in annotations and prose."""
+    terms = {
+        token.strip("`").removesuffix("()").removeprefix("bandscope.contracts.").removeprefix("contracts.")
+        for token in key.replace(",", " ").replace("，", " ").split()
+    }
+    parts = []
+    for module in modules:
+        name = module["name"]
+        local = {term.removeprefix(name + ".") for term in terms}
+        classes = []
+        for cls in module["classes"]:
+            owner = cls["name"].lower()
+            if owner in local or any(owner + "." + field.lower() in local for field in cls["field_names"]):
+                # The complete docstring may specify mutually exclusive fields.
+                classes.append({**cls, "doc": cls["full_doc"], "fields": cls["fields"] + cls["enum_members"]})
+                continue
+            methods = []
+            for signature in cls["methods"]:
+                method = signature.partition("(")[0].removeprefix("def ").lower()
+                if local == {method} or owner + "." + method in local:
+                    methods.append(signature)
+            if methods:
+                classes.append({"name": cls["name"], "methods": methods})
+        functions = [fn for fn in module["functions"]
+                     if fn.partition("(")[0].removeprefix("def ").lower() in local]
+        constants = [symbol + value + (_MAX_VIEWS_NOTE if symbol == "MAX_VIEWS" else "")
+                     for symbol, value in module["constants"] if symbol.lower() in local and value]
+        if classes or functions or constants:
+            block = _render_module({"name": name, "classes": classes, "functions": functions,
+                                    "doc": "bandscope.contracts." + name})
+            parts.append("\n".join([block, *constants]))
+    return "\n\n".join(parts)
 
 
 def _render_slots(tables: Mapping[str, Any]) -> List[str]:
@@ -545,8 +594,135 @@ def live_catalog_snapshot(ctx: Any = None, *, page_id: Optional[str] = None) -> 
 
 _AVAILABLE_TOPICS_LINE = (
     "slots / anchors / services / plugin / params / data / compute / canvas / persistence / "
-    "extensions / agent / authorization / errors / examples / all"
+    "selection / add_selection / generic_curves / generic_scene3d / selftest / selftest_data / extensions / agent / authorization / "
+    "errors / examples / all"
 )
+
+
+def _scene3d_guide() -> str:
+    return """# 自由绘制交互式 3D 场景
+在分析模式调用 create_result。独立作图可以完全没有数据源，不填 source_id、page_id、parent_page_id。
+一个完整示例
+{"page_kind":"builtin:generic_scene3d","title":"阵列与曲面","request_id":"array-1","open_view":true,"activate":true,
+ "params":{"scene":{"background":"#E8F2FC","objects":[
+   {"type":"cylinder","center":[-2,0,1],"height":2,"radius":0.55,"color":"#426A9F","repeat":{"count":3,"offset":[2,0,0]}},
+   {"type":"mesh","vertices":[[-3,-1,0],[3,-1,0],[3,1,0],[-3,1,0]],"faces":[[0,1,2],[0,2,3]],"color":"#ABBAC4"}]}}}
+
+scene 仅 objects 必填。坐标 [x,y,z]，Z 向上。统一尺寸与位置，所有数字必须有限。图元的 type 与字段如下
+- box 长方体用 size [长,宽,高]，sphere 球体用 radius。
+- cylinder 圆柱、cone 圆锥用 radius、height，可选 direction [x,y,z]，默认指向 +Z。以上基本体的 center 默认原点，圆锥 center 位于轴线中点。
+- points 点云、polyline 折线用 points [[x,y,z],...]，width 为像素。闭合线重复首点。
+- arrow 箭头用 start、end，width 是场景单位下的箭杆直径。
+- mesh 三角网格用 vertices [[x,y,z],...] 和 faces [[i,j,k],...]，顶点编号从 0 开始。参数曲面先离散成网格。
+- label 文字用 position 与 text。
+图元可选 name、color（#RRGGBB）、opacity（0–1）、specular（0–1）、rotation（绕自身中心依次绕 X、Y、Z 旋转的角度）、
+repeat（如 {"count":5,"offset":[1,0,0]}，沿世界坐标等距排列，数量包含原件）。
+建议省略 camera，让宿主自动取景。指定视角可用 "camera":{"position":[6,-10,7],"target":[0,0,1],"up":[0,0,1]}。
+up 须与视线不平行。camera.fit 默认 true，会按需后退以容纳全景。只有局部特写才设置 fit 为 false。
+scene 可选 background、lights（最多 8 个，每项含 position、target、color、intensity）。未指定时自动布光。
+实心模型可设 "ambient_occlusion":true 增强接触阴影（默认关闭）。自动取景会包含所有几何体，地板远大于主体会使主体在画面中显得很小。
+每个 JSON 数组最多 256 项，含重复在内最多 1024 件、64 个标签。只传 JSON，不传脚本、表达式或路径。
+创建后按 page_id 用 describe_page 核对 scene_summary。已登记但未显示时沿用该页，用 manage_view 的 open 打开。
+有视觉工具时用 observe_plot 预览整图，不传层号、区域或选区。可导出 PNG 和 JSON。
+已打开的场景可用相机动作切换视角。预览和导出会重新渲染，未打开或无法读取交互相机时使用已存设定，不包含窗口控件，不能用作科学测量快照。"""
+
+
+def _selftest_data_guide() -> str:
+    return """# 只在 tests/ui_selftest.py 的离屏合成宿主中使用
+driver.load_synthetic_data 只给测试绘图面提供快照，返回值不能用作工作区 source_id。
+需要载入工作区并操作选区时，在 run(driver) 内构造含实际测试值的合成样品。不可读本机实验文件。
+仅在此测试脚本使用 driver.runtime，插件业务入口仍使用公开 PluginContext。
+
+    import tempfile
+    from pathlib import Path
+    import numpy as np
+    ws = driver.runtime.services.lookup("core.workspace")
+    shell = driver.runtime.services.lookup("core.shell")
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "synthetic.npz"
+        shape = (8, 4, 5, 3)
+        np.savez(path, sample=np.arange(np.prod(shape), dtype=float).reshape(shape),
+                 kx=np.arange(8), ky=np.arange(4), E=np.arange(5), time=np.arange(3),
+                 axis_mapping_version=1, axis_order=["X","Y","E","T"],
+                 kx_unit=["Å⁻¹"], ky_unit=["Å⁻¹"], E_unit=["eV"], time_unit=["fs"])
+        receipt = shell.execute_command("builtin.data.load_source", path=str(path), auto_open=False)
+        assert receipt.ok and receipt.result.ok and receipt.result.source_id
+        page = ws.create_page("builtin:home", source_id=receipt.result.source_id, open_view=True, activate=True)
+        assert page.ok and page.page_id
+        # 在此作用域内用 add_selection 主题中的公开方法设置测试选区，点击按钮并核验实际结果。
+"""
+
+
+def _selection_guide() -> str:
+    return """# 按页读取选区与数值（BandScope 2.3.0）
+清单 consumes_services 中列出 core.workspace、core.data 和 builtin.crop_selection.service。
+各项可用 {"service_id":"builtin.crop_selection.service","version":">=2.0,<3.0","optional":false} 的形式。
+只用公开 PluginContext。界面按钮点击时重新取得目标页。助手动作要核对传入的已授权目标，
+不要在动作执行时改用另一个焦点页或其它来源。示例中 pid、sid 是已确认的页面和来源。
+
+    ws = ctx.get_service("core.workspace")
+    data = ctx.get_service("core.data")
+    crop = ctx.get_service("builtin.crop_selection.service")
+    page = ws.get_page(pid)
+    if page is None or page.source_id != sid:
+        raise ValueError("原页面或来源已变化")
+    boxes = crop.get_selection_snapshot(page_id=pid)
+    if not boxes.get("ok") or boxes["page_id"] != pid:
+        raise ValueError("无法读取该页选区")
+    for item in boxes["entries"]:
+        box = item.get("selection")
+        if box is None:
+            continue
+        bounds = dict(zip(box["axes"], zip(box["bounds"][::2], box["bounds"][1::2])))
+        # item 还含 selection_id、instance_uid、label、name。每一对边界属于相应轴。
+
+boxes["revision"] 为整组选区修订，active_id 表示当前活动选区。顶层 bounds 和可选 include_mask=True
+只描述活动选区。不能把这一项当作所有选区。遇旋转、裁剪、轴单位或坐标系不匹配须先转换或明确拒绝。
+在后台计算前固定目标、选区和数据快照，交付结果前重新核对选区修订和数据代次。
+离屏自测需要创建选区时可查 add_selection。读取选区无需新建或修改任何选区。
+
+    snap = data.capture_view_data(page_id=pid, scope="source_raw", include_source_transforms=False)
+    if snap.page_id != pid or snap.source_id != sid:
+        raise ValueError("数据快照与指定目标不符")
+
+仅在明确需要完整已授权原始数据时用 source_raw。三维体按 X、Y、E 排列，四维扫描还含末轴 T。
+snap.axes 是空间与能量轴，逐轴核对 role、values 和 unit。第四轴坐标读 snap.scan.values，
+单位读 snap.scan.unit。snap.array 只读，保留 snap.mask 中无效点，核对 snap.data_generation。
+snap.is_full_frame_sequence 是布尔属性。对上面未变换的 source_raw 快照，
+角色名取 snap.metadata["axes_roles"]，维序下标取 snap.metadata["array_axis_order"]。
+例如四维扫描的角色为 ["X", "Y", "E", "T"]，下标为 (0, 1, 2, 3)，T 单独见 snap.scan。
+读取派生页面数据用 scope="page_raw"，当前显示帧用 "displayed_current"。
+切勿把当前三维帧当四维扫描，或用整源冒充派生页。
+""" + _curve_group_guide()
+
+
+def _curve_group_guide() -> str:
+    return """ws 为 core.workspace 服务，pid 与 sid 分别为已核对的目标页面和数据源。
+曲线组可用 ws.create_page("builtin:generic_curves", source_id=sid, parent_page_id=pid,
+params={"curves":{"xlabel":xlabel,"ylabel":ylabel,"series":series}}, open_view=True, activate=False)。
+series 的每项含 label、x_data、y_data，横纵坐标等长。缺测纵坐标保留 None。
+例如 series = [{"label":"A", "x_data":[0,1,2], "y_data":[3,None,4]}]。
+检查回执的 ok 与 page_id 再报告。"""
+
+
+def _selection_update_guide() -> str:
+    return """在离屏自测的合成页面或用户明确要求修改选区的页面上，先核对目标及当前选区修订。
+读取已有选区只需 get_selection_snapshot，不调用以下更改。pid 是目标页，bounds 使用页面坐标，
+二维传 [xmin,xmax,ymin,ymax]，三维传 [xmin,xmax,ymin,ymax,emin,emax]。
+
+    crop = ctx.get_service("builtin.crop_selection.service")
+    before = crop.get_selection_snapshot(page_id=pid)
+    if not before.get("ok") or before["page_id"] != pid:
+        raise ValueError("请重新确认页面")
+    result = crop.commit_selection_update(page_id=pid, expected_revision=before["revision"],
+                                          op="add", bounds=bounds)
+    if not result.get("ok"):
+        raise ValueError("选区未提交，请核对修订和边界")
+    updated = result["snapshot"]
+
+批量新增可用 core.shell 服务的 execute_command("builtin.crop_selection:add_selection",
+page_id=pid, expected_revision=before["revision"], batch_bounds=boxes)，传 1 至 16 组边界。
+调用前声明所用服务。检查回执 ok 及 result["ok"]。每次提交后重读修订，不要沿用旧值。"""
 
 _CONTROLLED_POINT_PROTOCOLS: Mapping[str, Tuple[str, ...]] = {
     "ext.denoise_methods": (
@@ -627,7 +803,8 @@ def _render_template_snippet(template_kind: str) -> List[str]:
     except Exception:
         return []
     lines: List[str] = ["", "## 官方最小可运行模板（实时取自 kernel.projects.build_extension_template_files）"]
-    for rel, lang in (("plugin.json", "json"), ("entry.py", "python"), ("tests/ui_selftest.py", "python")):
+    for rel in files:
+        lang = "json" if rel.endswith(".json") else "python"
         body = files.get(rel)
         if body:
             lines.extend(["", f"### {rel}", f"~~~{lang}", body.rstrip(), "~~~"])
@@ -685,7 +862,7 @@ def inspect_plugin_contracts(topic: str = "", *, ctx: Any = None) -> str:
     if tables.get("error"):
         return str(tables["error"])
 
-    if not key:
+    if not key or key == "overview":
         lines: List[str] = [
             "BandScope 2.0 实时契约索引（每次查询直接读取 bandscope/contracts/ 与实时槽位/锚点表）",
             "",
@@ -704,7 +881,7 @@ def inspect_plugin_contracts(topic: str = "", *, ctx: Any = None) -> str:
             + " id_pattern=" + str(constants["plugin_id_pattern"])
         )
         lines.append("- core services: " + ", ".join(tables["core_services"]["all"]))
-        lines.append("- MAX_VIEWS=" + str(tables["max_views"]))
+        lines.append("- MAX_VIEWS=" + str(tables["max_views"]) + _MAX_VIEWS_NOTE)
         lines.append("")
         lines.append("### 槽位与标准锚点（实时读取 contracts/ui.py）")
         lines.extend(_render_slots(tables))
@@ -725,7 +902,7 @@ def inspect_plugin_contracts(topic: str = "", *, ctx: Any = None) -> str:
         return "\n".join(lines)
 
     aliases = {
-        "core": "services", "service": "services", "contract": "all", "overview": "",
+        "core": "services", "service": "services", "contract": "all",
         "slots": "ui", "slot": "ui", "anchor": "ui", "anchors": "ui", "ui": "ui",
         "tools": "agent", "tool": "agent", "agent_tools": "agent", "agent.tools": "agent",
         "overlay": "canvas", "overlays": "canvas", "canvas_tool": "canvas", "canvas_tools": "canvas",
@@ -735,13 +912,44 @@ def inspect_plugin_contracts(topic: str = "", *, ctx: Any = None) -> str:
         "authorization": "authorization", "auth": "authorization", "policy": "authorization",
         "matrix": "authorization", "levels": "authorization",
         "manifest": "plugin", "lifecycle": "plugin", "plugin": "plugin", "permissions": "plugin", "permission": "plugin",
-        "param": "params", "params": "params", "parameter": "params", "parameters": "params", "parameterschema": "params",
+        "param": "params", "params": "params", "parameter": "params", "parameters": "params",
         "snapshot": "data", "compute": "compute", "tasks": "compute",
         "recipe": "persistence", "export": "persistence", "persistence": "persistence",
         "extension": "extensions", "extensions": "extensions", "catalog": "extensions", "ext": "extensions",
         "all": "all",
     }
     target = aliases.get(key, key)
+    if target in ("selftest_data", "load_synthetic_data", "driver.load_synthetic_data",
+                  "selftestdriver.load_synthetic_data", "testharnessdriver.load_synthetic_data"):
+        return _selftest_data_guide()
+    if target in ("selftest", "selftest.numeric", "selftest.interaction", "ui_selftest", "numeric_selftest", "自测"):
+        return "\n".join([
+            "# 工程自测",
+            '清单 selftest 写 {"numeric":"tests/selftest.json","interaction":"tests/ui_selftest.py"}。',
+            "数值入口在工程根目录创建 numeric_selftest.py，定义 run(inputs, params)，返回与 expected 同名的数值数组字典。",
+            "用独立期望值断言业务函数，输入数组直接传数字，字符串等选项放 params。tests/selftest.json 的格式如下。",
+            '{"schema":1,"entry":"numeric_selftest.py","function":"run","tests":[{"name":"positive",'
+            '"inputs":{"x":[2,3]},"params":{},"expected":{"total":[5]}}]}',
+            "插件入口以包形式加载，同级源码用相对导入，例如 from .analysis import analyze。"
+            "数值自测入口单独加载，工程目录在搜索路径中，可用 from analysis import analyze。",
+            "driver.load_synthetic_data('2d'|'3d'|'4d_scan') 只为测试绘图面载入合成快照，"
+            "返回值不能用作工作区 source_id。需要真实测试页时先查 selftest_data，需设置选区再查 add_selection。"
+            "find_slot_widgets 只查已经实例化的控件。用本插件声明的条目 ID 替换下例的 :button。",
+            "以下 driver.runtime、driver.plugin_id 只在 BandScope 的离屏测试脚本中使用。"
+            "插件业务代码只使用 PluginContext、公开服务和标准契约。",
+            _selftest_example(),
+        ])
+    if target in ("selection", "selections", "crop_selection", "builtin.crop_selection.service",
+                  "cropselectionservice", "get_selection_snapshot", "cropselectionservice.get_selection_snapshot",
+                  "builtin.crop_selection.service.get_selection_snapshot", "选区", "框选"):
+        return _selection_guide()
+    if target in ("add_selection", "builtin.crop_selection:add_selection", "commit_selection_update",
+                  "cropselectionservice.commit_selection_update", "builtin.crop_selection.service.commit_selection_update"):
+        return _selection_update_guide()
+    if target in ("generic_curves", "builtin:generic_curves"):
+        return _curve_group_guide()
+    if target in ("generic_scene3d", "builtin:generic_scene3d", "scene3d"):
+        return _scene3d_guide()
 
     if target == "extensions":
         snap = live_catalog_snapshot(ctx)
@@ -822,6 +1030,7 @@ def inspect_plugin_contracts(topic: str = "", *, ctx: Any = None) -> str:
             inspect_plugin_contracts("extensions", ctx=ctx),
             "",
             inspect_plugin_contracts("examples", ctx=ctx),
+            _selection_guide(),
             "",
         ]
         for module in modules:
@@ -836,6 +1045,11 @@ def inspect_plugin_contracts(topic: str = "", *, ctx: Any = None) -> str:
     }
     wanted = candidate_files.get(target, (target,))
     selected = [module for module in modules if module.get("name") in wanted]
+    if selected:
+        return "\n\n".join(_render_module(module) for module in selected)
+    focused = _render_symbols(key, modules)
+    if focused:
+        return focused
     tokens = [tok for tok in key.replace(",", " ").replace("/", " ").split() if len(tok) >= 2]
     matches: List[Tuple[Mapping[str, Any], List[str]]] = []
     for module in modules:
@@ -857,11 +1071,7 @@ def inspect_plugin_contracts(topic: str = "", *, ctx: Any = None) -> str:
         if hits:
             matches.append((module, hits))
     lines = []
-    if selected:
-        for module in selected:
-            lines.append(_render_module(module))
-            lines.append("")
-    elif matches:
+    if matches:
         for module, hits in matches:
             lines.append(_render_module(module, detail=True))
             lines.append("匹配：" + ", ".join(hits[:20]))
@@ -875,4 +1085,12 @@ def inspect_plugin_contracts(topic: str = "", *, ctx: Any = None) -> str:
     return "\n".join(lines).strip()
 
 
-__all__ = ["inspect_plugin_contracts", "live_catalog_snapshot", "parse_contract_module", "contracts_dir"]
+def lookup_contracts(topic: str, *, ctx: Any = None) -> Dict[str, Any]:
+    """Shared receipt for both legacy discovery names; keep the text API for plugins."""
+    text = inspect_plugin_contracts(topic.strip(), ctx=ctx)
+    if text.startswith("未找到主题 "):
+        return {"ok": False, "error_code": "not_found", "matched": False, "text": text, "executed": False}
+    return {"ok": True, "matched": True, "text": text}
+
+
+__all__ = ["inspect_plugin_contracts", "lookup_contracts", "live_catalog_snapshot", "parse_contract_module", "contracts_dir"]

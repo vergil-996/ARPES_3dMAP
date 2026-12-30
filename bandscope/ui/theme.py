@@ -677,7 +677,12 @@ def raise_well_on_card(widget, *, adjust_layout=True):
         menu.setMaximumHeight(360)
         menu.style_data.background_color = QColor(BG_3)
         menu.style_data.border_color = QColor(BORDER_HEX)
-        menu._initStyle()
+        # 浅色菜单背景与深色悬停色同为纯白，换肤时不能根据色值反推角色。
+        set_stylesheet_if_changed(
+            menu._background,
+            f"background-color: {_qss_color('BG_3')}; border: 1px solid {_qss_color('BORDER_HEX')};"
+            " border-radius: 6px;",
+        )
         _style_combo_menu_text(menu)
         if not menu.property("neutralComboTextThemeBound"):
             menu.aboutToShow.connect(lambda: _style_combo_menu_text(menu))
@@ -692,8 +697,10 @@ def raise_well_on_card(widget, *, adjust_layout=True):
         sd.text_color = text_color
         sd.text_indicator_color_editing = text_color
         sd.text_indicator_color_error = QColor(DANGER)
-        target.title_color_ani.setCurrentValue(QColor(TEXT_2))
-        target.title_color_ani.setEndValue(QColor(TEXT_2))
+        title_color = sd.title_color_focused if target.hasFocus() else sd.title_color_idle
+        target.title_color_ani.setCurrentValue(title_color)
+        target.title_color_ani.setEndValue(title_color)
+        target.titleColor = title_color
         target._initStyleSheet()
         target.update()
         return

@@ -91,7 +91,10 @@ def run(driver):
     # 2) 右键分析动作触发：创建自定义 EDC 瀑布图页
     action_contrib = _contribution(runtime, "ui.slot", "edc_waterfall:create_action")
     action = action_contrib.action_factory(ctx)
-    assert action is not None and action.text() == "EDC瀑布图"
+    assert action is not None and action.objectName() == "edc_waterfall:create_action"
+    language = ctx.get_service("kernel.i18n", required=False)
+    expected = language.tr("EDC瀑布图", scope=PLUGIN_ID) if language is not None else "EDC瀑布图"
+    assert action.text() == expected, (action.text(), expected)
     action.trigger()
     pages = list(workspace.list_pages())
     waterfall_pages = [p for p in pages if p.page_kind == PAGE_KIND]

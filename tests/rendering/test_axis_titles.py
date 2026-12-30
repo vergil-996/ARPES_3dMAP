@@ -233,19 +233,55 @@ def _axes_session(plotter):
 
 
 class ThreeDAxisTitleTests(unittest.TestCase):
+    @staticmethod
+    def _ticks(plotter, axis):
+        labels = plotter.actor.axis_labels[axis]
+        return tuple(labels.GetValue(i) for i in range(labels.GetNumberOfValues()))
+
+    def test_volume_ticks_respect_short_axes_and_nonuniform_descending_coordinates(self):
+        plotter = _FakeBoundsPlotter()
+        coords = {"X": np.arange(25), "Y": [0., 1.], "E": [20., 0., -10.]}
+        VisualEngine.render_axes(plotter, (25, 2, 3), coords, axis_titles=("long", "", "energy"))
+        call = plotter.show_bounds_calls[-1]
+        self.assertEqual((call["n_xlabels"], call["n_ylabels"], call["n_zlabels"]), (5, 2, 3))
+        self.assertEqual(self._ticks(plotter, 0), ("0.00", "6.00", "12.00", "18.00", "24.00"))
+        self.assertEqual(self._ticks(plotter, 1), ("0", "1"))
+        self.assertEqual(self._ticks(plotter, 2), ("20", "0", "-10"))
+        self.assertEqual((call["xtitle"], call["ytitle"], call["ztitle"]), ("long", "", "energy"))
+
+    def test_small_view_and_singleton_axis_never_invent_a_second_coordinate(self):
+        plotter = _FakeBoundsPlotter()
+        coords = {"X": np.arange(9), "Y": [7.25], "E": [4., 2., 1., 0.]}
+        VisualEngine.render_axes(plotter, (9, 1, 4), coords, label_count=3)
+        self.assertEqual(self._ticks(plotter, 0), ("0", "4", "8"))
+        self.assertEqual(self._ticks(plotter, 1), ("7.25", ""))
+        self.assertEqual(self._ticks(plotter, 2), ("4", "1.5", "0"))
+        for missing in ([], None):
+            VisualEngine.render_axes(plotter, (9, 1, 4), {**coords, "E": missing})
+        self.assertEqual(len(plotter.show_bounds_calls), 1)
+        self.assertEqual(plotter.removed, 3)
+
+    def test_changing_only_the_middle_coordinate_updates_the_visible_tick(self):
+        plotter = _FakeBoundsPlotter()
+        session = _axes_session(plotter)
+        session._update_axes(True, {**COORDS, "E": (5., 1., -1.)})
+        session._update_axes(True, {**COORDS, "E": (5., 2., -1.)})
+        self.assertEqual(len(plotter.show_bounds_calls), 2)
+        self.assertEqual(self._ticks(plotter, 2), ("5", "2", "-1"))
+
     def test_render_axes_writes_the_given_titles(self):
         plotter = _FakeBoundsPlotter()
         VisualEngine.render_axes(plotter, (4, 4, 4), COORDS, axis_titles=("a", "b", "c"))
         call = plotter.show_bounds_calls[-1]
         self.assertEqual((call["xtitle"], call["ytitle"], call["ztitle"]), ("a", "b", "c"))
 
-    def test_render_axes_keeps_the_legacy_titles_by_default(self):
+    def test_render_axes_does_not_infer_units_without_axis_metadata(self):
         plotter = _FakeBoundsPlotter()
         VisualEngine.render_axes(plotter, (4, 4, 4), COORDS)
         call = plotter.show_bounds_calls[-1]
         self.assertEqual(
             (call["xtitle"], call["ytitle"], call["ztitle"]),
-            VisualEngine.DEFAULT_3D_AXIS_TITLES,
+            ("Kx", "Ky", "E"),
         )
 
     def test_renaming_an_axis_redraws_even_though_the_coordinates_are_unchanged(self):

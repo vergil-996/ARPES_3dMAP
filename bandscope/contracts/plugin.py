@@ -417,6 +417,9 @@ class PluginManifestV2:
     selftest: SelfTestDeclaration = field(default_factory=SelfTestDeclaration)
     #: 由内核按发现路径与验签结果赋值，不取自 ``plugin.json``。
     origin: Optional[PluginOrigin] = None
+    #: 0 为旧声明。版本 1 中未列出的动作仅供手动使用。
+    action_access_version: int = 0
+    action_access: Mapping[str, str] = field(default_factory=dict)
 
     @property
     def declares_core_provider(self) -> bool:

@@ -233,7 +233,7 @@ class CurvePresentationTests(unittest.TestCase):
         ax = fig.axes[0]
         legend = ax.get_legend()
         self.assertEqual(["".join(label.get_text().split()) for label in legend.get_texts()],
-                         ["基准-" + names[0], names[1]])
+                         ["Reference-" + names[0], names[1]])
         self.assertAlmostEqual(ax.bbox.width / ax.bbox.height, 1.7)
         self.assertEqual(p.to_dict(), original)
         bare = self.render(snapshot, Figure1DPresentation(figure={"legend_position": "none"}))

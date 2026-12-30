@@ -2,9 +2,15 @@
   "manifest_version": 2,
   "id": "edc_waterfall",
   "name": "EDC 瀑布图",
-  "version": "2.0.2",
+  "version": "2.0.4",
   "api_version": "2.0",
-  "requires_app": ">=2.0.0,<3.0.0",
+  "requires_app": ">=2.3.0,<3.0.0",
+  "action_access": {
+    "version": 1,
+    "actions": {
+      "edc_waterfall:create": "external"
+    }
+  },
   "entry_point": "entry:EdcWaterfallPlugin",
   "description": "从 X 积分 / Y 积分二维结果页创建 EDC 瀑布图自定义派生页：冻结创建时的来源，按 k 步长最近邻抽样、逐曲线归一化并自动命名；提供页面参数更新、配方序列化与导出，以及插件设置页。",
   "author": "BandScope",

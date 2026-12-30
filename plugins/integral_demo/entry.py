@@ -33,6 +33,7 @@ from bandscope.contracts.services import (
     EXT_UI_SLOTS,
 )
 from bandscope.contracts.ui import AnchorSpec, SlotContribution, VisibilityPredicate
+from bandscope.ui.plugin_text import PluginText
 
 from .analysis import (
     AXIS_CHOICES,
@@ -40,11 +41,12 @@ from .analysis import (
     CHUNK,
     axis_text,
     build_generic_curve_params,
+    map_arrays,
     run_integral,
 )
 
 PLUGIN_ID = "integral_demo"
-PLUGIN_VERSION = "2.0.0"
+PLUGIN_VERSION = "2.0.2"
 SLOT_ID = "integral_demo:card"
 GENERIC_CURVE_PAGE_KIND = "builtin:generic_curve"
 COMMAND_ANALYZE = "integral_demo:analyze"
@@ -167,6 +169,7 @@ class IntegralDemoRuntime:
         canvas: Any = None,
     ) -> None:
         self.ctx = ctx
+        self.text = PluginText(ctx)
         self.plugin_id = str(getattr(ctx, "plugin_id", PLUGIN_ID))
         self.shell = shell
         self.workspace = workspace
@@ -198,13 +201,14 @@ class IntegralDemoRuntime:
     def unregister_card(self, card: Any) -> None:
         self._cards.discard(card)
 
-    def _notify_cards(self, *, message: Optional[str] = None, running: Optional[bool] = None) -> None:
+    def _notify_cards(self, *, message: Optional[str] = None, running: Optional[bool] = None,
+                      **values: Any) -> None:
         for card in list(self._cards):
             try:
                 if running is not None:
                     card.set_running(bool(running))
                 if message is not None:
-                    card.set_status(str(message))
+                    card.set_status(str(message), **values)
             except RuntimeError:
                 self._cards.discard(card)
             except Exception:
@@ -327,10 +331,18 @@ class IntegralDemoRuntime:
         source_id = self._valid_source_id(page, snapshot)
         source_title = str(getattr(page, "title", "") or getattr(snapshot, "metadata", {}).get("title") or "二维结果")
         data_generation = int(getattr(snapshot, "data_generation", 0) or 0)
+        metadata = getattr(snapshot, "metadata", None) or {}
+        # 旧源切片按维序存放。宿主画布已转置的旧快照带 image_order=yx。
+        source_slice = metadata.get("slice") and metadata.get("axes_roles")
+        order = metadata.get("array_axis_order", (0, 1) if source_slice else (1, 0))
+        if metadata.get("image_order") == "yx" and isinstance(order, (tuple, list)) and tuple(order) == (0, 1):
+            order = (1, 0)
         inputs: Dict[str, Any] = {
-            "data": np.asarray(array),
-            "x_values": np.asarray(getattr(x_axis, "values", ()), dtype=np.float64).reshape(-1),
-            "y_values": np.asarray(getattr(y_axis, "values", ()), dtype=np.float64).reshape(-1),
+            "data": array,
+            "mask": getattr(snapshot, "mask", None),
+            "array_axis_order": order,
+            "x_values": getattr(x_axis, "values", ()),
+            "y_values": getattr(y_axis, "values", ()),
             "x_label": str(getattr(x_axis, "label", "") or "x"),
             "x_unit": str(getattr(x_axis, "unit", "") or ""),
             "y_label": str(getattr(y_axis, "label", "") or "y"),
@@ -341,13 +353,18 @@ class IntegralDemoRuntime:
             "page_id": page_id,
             "data_generation": data_generation,
         }
+        try:
+            map_arrays(inputs)
+        except (TypeError, ValueError) as exc:
+            self._notify_cards(message=str(exc))
+            return {"ok": False, "code": ErrorCode.INVALID_PARAMS.value, "message": str(exc)}
         params = {"axis": selected, "chunk": CHUNK}
         try:
             handle = self.compute.submit_task(
                 run_integral,
                 inputs=inputs,
                 params=params,
-                title=f"{source_title} 积分",
+                title=self.text.tr("{title} 积分", title=source_title),
                 owner_plugin_id=self.plugin_id,
                 data_generation=data_generation,
                 timeout=60.0,
@@ -355,22 +372,23 @@ class IntegralDemoRuntime:
                 on_finished=self._on_task_finished_worker,
             )
         except Exception as exc:
-            message = f"无法提交分析任务：{exc}"
-            self._notify_cards(message=message)
+            template = "无法提交分析任务：{error}"
+            message = self.text.tr(template, error=str(exc))
+            self._notify_cards(message=template, error=str(exc))
             return {"ok": False, "code": ErrorCode.INPUT_UNAVAILABLE.value, "message": message}
         task_id = str(getattr(handle, "task_id", "") or "")
         self._tasks[task_id] = {
             "source_id": source_id,
             "source_page_id": page_id,
             "data_generation": data_generation,
-            "title": f"{source_title}积分",
+            "title": self.text.tr("{title}积分", title=source_title),
             "axis": selected,
         }
         self._handle = handle
         self._current_task_id = task_id
         self._notify_cards(
-            message=f"已提交：{'沿 x 轴积分' if selected == 'x' else '沿 y 轴积分'}，"
-            f"快照 {array.shape[0]}×{array.shape[1]}。",
+            message="已提交：沿 {axis} 轴积分，快照 {rows}×{columns}。",
+            axis=selected, rows=array.shape[0], columns=array.shape[1],
             running=True,
         )
         try:
@@ -441,16 +459,19 @@ class IntegralDemoRuntime:
             return
         if state is not TaskState.SUCCEEDED:
             detail = str(getattr(handle, "error_message", "") or "")
-            self._notify_cards(message=f"分析失败：{detail or (state.value if state is not None else '未知原因')}", running=False)
+            reason = detail or (state.value if state is not None else "未知原因")
+            self._notify_cards(message="分析失败：{error}", error=self.text.tr(str(reason)), running=False)
             return
         try:
             result = handle.result(timeout=0.0)
         except BandScopeError as exc:
-            message = "数据代次已变化，结果已丢弃。" if exc.code is ErrorCode.DATA_GENERATION_STALE else f"分析失败：{exc.message}"
-            self._notify_cards(message=message, running=False)
+            if exc.code is ErrorCode.DATA_GENERATION_STALE:
+                self._notify_cards(message="数据代次已变化，结果已丢弃。", running=False)
+            else:
+                self._notify_cards(message="分析失败：{error}", error=self.text.tr(exc.message), running=False)
             return
         except Exception as exc:
-            self._notify_cards(message=f"分析失败：{exc}", running=False)
+            self._notify_cards(message="分析失败：{error}", error=self.text.tr(str(exc)), running=False)
             return
         if not isinstance(result, Mapping):
             self._notify_cards(message="分析失败：结果格式无效。", running=False)
@@ -475,13 +496,13 @@ class IntegralDemoRuntime:
                 activate=False,
             )
         except Exception as exc:
-            self._notify_cards(message=f"登记结果页失败：{exc}", running=False)
+            self._notify_cards(message="登记结果页失败：{error}", error=self.text.tr(str(exc)), running=False)
             return
         if receipt is not None and bool(getattr(receipt, "ok", False)) and bool(getattr(receipt, "page_registered", False)):
             self._notify_cards(message="分析完成：结果页已加入左侧页面树。", running=False)
         else:
             message = str(getattr(receipt, "message", "") or "登记结果页失败。")
-            self._notify_cards(message=f"分析失败：{message}", running=False)
+            self._notify_cards(message="分析失败：{error}", error=self.text.tr(message), running=False)
 
     # ------------------------------------------------------------------ 状态
     def snapshot_state(self) -> Dict[str, Any]:
@@ -496,6 +517,7 @@ class IntegralDemoRuntime:
         if self._closed:
             return
         self._closed = True
+        self.text.close()
         handle = self._handle
         self._handle = None
         self._current_task_id = ""

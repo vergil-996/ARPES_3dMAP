@@ -18,6 +18,8 @@ from PyQt5.QtWidgets import QApplication, QWidget
 from bandscope.builtin.canvas.entry import CanvasPlugin
 from bandscope.builtin.canvas.state_facade import CANVAS_STATE_SERVICE
 from bandscope.builtin.data.entry import DataComputePlugin
+from bandscope.builtin.display_controls.entry import DisplayControlsPlugin
+from bandscope.builtin.persistence.entry import PersistencePlugin
 from bandscope.builtin.shell.entry import ShellPlugin
 from bandscope.builtin.workspace.entry import WorkspacePlugin
 from bandscope.contracts.canvas import PageCapabilitySpec
@@ -43,6 +45,8 @@ class _MultiDatasetReaderPlugin(BandScopePlugin):
         self.drop_keys = set(drop_keys)
 
     def activate(self, ctx) -> None:
+        self.ctx = ctx
+
         def _handler(req: Mapping[str, Any]):
             action = str(req.get("action") or "read")
             path = Path(str(req.get("path") or ""))
@@ -69,6 +73,9 @@ class _MultiDatasetReaderPlugin(BandScopePlugin):
             if ds.get("corrupt"):
                 raise ValueError(f"数据集 {key} 损坏")
             arr = np.full(tuple(ds["shape"]), float(ds["fill"]), dtype=np.float32)
+            if "plane" in ds:
+                gain = float(req["params"]["gain"])
+                arr[:] = np.asarray(ds["plane"], dtype=np.float32)[..., None] * gain
             nx, ny, ne = arr.shape
             axes = (
                 AxisSpec("X", "kx", "Å⁻¹", np.linspace(-1.0, 1.0, nx) + float(ds.get("x_shift", 0.0)), True, True),
@@ -185,6 +192,62 @@ class Stage4AExtensibilityTests(unittest.TestCase):
         }
         path.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
         return path
+
+    def test_reader_parameters_survive_warm_and_clean_recipe_restore(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "same.labjson"
+            plane = [[1, 2], [10, 20]]
+            path.write_text(json.dumps({"datasets": {"A": {
+                "name": "A", "shape": [2, 2, 3], "fill": 0, "plane": plane,
+            }}}), encoding="utf-8")
+            recipes = {}
+            for mode in ("warm", "clean"):
+                kernel = lifecycle.KernelRuntime(data_root=root / mode)
+                kernel._register_kernel_services()
+                try:
+                    reader = _MultiDatasetReaderPlugin()
+                    for ident, plugin in (
+                        ("builtin.shell", ShellPlugin()), ("builtin.data", DataComputePlugin()),
+                        ("builtin.canvas", CanvasPlugin()), ("builtin.workspace", WorkspacePlugin()),
+                        ("builtin.display_controls", DisplayControlsPlugin()),
+                        ("builtin.persistence", PersistencePlugin()), ("lab_reader", reader),
+                    ):
+                        kernel.activate_plugin_object(plugin, plugin_id=ident, version="2.0.0")
+                    data = reader.ctx.get_service(CORE_DATA)
+                    workspace = reader.ctx.get_service(CORE_WORKSPACE)
+                    persistence = reader.ctx.get_service("core.persistence")
+                    if mode == "warm":
+                        for gain in (1, 2):
+                            batch = data.load_datasets(path, dataset_keys=["A"], reader_params={"gain": gain})
+                            self.assertTrue(batch["ok"], batch)
+                            sid, = batch["source_ids"]
+                            page = workspace.create_page("builtin:home", source_id=sid, open_view=False)
+                            self.assertTrue(page.ok, page)
+                            recipes[gain] = str(root / f"gain-{gain}.bsview.json")
+                            saved = persistence.save_recipe(recipes[gain], page_id=page.page_id)
+                            self.assertTrue(saved.ok, saved)
+                            self.assertEqual(data.source_provenance(sid)["reader_params"], {"gain": gain})
+                    else:
+                        self.assertFalse(workspace.list_sources())
+                    for gain in (2, 1):
+                        with self.subTest(mode=mode, gain=gain):
+                            before = {p.page_id for p in workspace.list_pages()}
+                            restored = persistence.load_recipe(recipes[gain])
+                            self.assertTrue(restored.ok, restored)
+                            new_page, = [p for p in workspace.list_pages() if p.page_id not in before]
+                            actual = data.capture_view_data(page_id=new_page.page_id, scope="source_raw",
+                                                            include_source_transforms=False)
+                            self.assertAlmostEqual(float(actual.array.mean()), 8.25 * gain)
+                            expected = np.repeat(np.asarray(plane)[..., None] * gain, 3, axis=2)
+                            np.testing.assert_array_equal(actual.array, expected)
+                            prov = data.source_provenance(new_page.source_id)
+                            self.assertEqual(prov["reader_params"], {"gain": gain})
+                            self.assertEqual(prov["reader_version"], "1.0")
+                            self.assertEqual(data.reopen_source_from_provenance(prov).source_id, new_page.source_id)
+                    self.assertEqual(len(workspace.list_sources()), 2)
+                finally:
+                    kernel.shutdown()
 
     def test_stage4a_shell_workspace_data_multi_dataset_and_canvas_snapshot(self):
         with tempfile.TemporaryDirectory() as tmp:

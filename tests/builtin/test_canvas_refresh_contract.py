@@ -287,7 +287,9 @@ class CanvasRefreshContractTests(_ServiceFixture):
 
         self.canvas.reset_refresh_metrics()
         coordinator = attached.refresh_coordinator
-        with patch("bandscope.processing.gpu_display.enabled", return_value=False), \
+        # The mapping workers read the backend switch directly. A previous Auto
+        # backend must not include cold CUDA compilation in this CPU timing test.
+        with patch("bandscope.processing.gpu_display._enabled", False), \
                 patch.object(render_support, "resolve_display", tracked):
             self.canvas.request_refresh("v-refresh", cause="levels_drag", quality="preview", display_only=True)
             self.assertTrue(_process_until(lambda: self.canvas.refresh_metrics()["preview_renders"] == 1))

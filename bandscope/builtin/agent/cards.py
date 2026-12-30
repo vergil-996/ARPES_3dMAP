@@ -15,6 +15,7 @@ from PyQt5.QtWidgets import (
 )
 
 from bandscope.ui import theme
+from .language import ui
 from .widgets import FlowLayout, _button, _mono, _note
 
 CARD_KINDS = ("question", "plan", "goal", "plugin", "skill_preview", "choice", "permission")
@@ -119,6 +120,8 @@ class CardFrame(QFrame):
         label = QLabel(title)
         label.setStyleSheet(theme.field_label_qss())
         body = _note(text)
+        if self.card.get("kind") in ("plan", "goal", "skill_preview"):
+            body.setProperty("i18nSkip", True)
         body.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self._layout.addWidget(label)
         self._layout.addWidget(body)
@@ -309,13 +312,17 @@ class QuestionCard(CardFrame):
             page_layout.setContentsMargins(0, 0, 0, 0)
             page_layout.setSpacing(6)
             prompt = QLabel(str(question.get("prompt") or ""))
+            generated = not (self.card.get("project_choices") or self.card.get("local_calculation"))
+            prompt.setProperty("i18nSkip", generated)
             prompt.setStyleSheet(theme.card_title_qss())
             prompt.setWordWrap(True)
             prompt.setTextFormat(Qt.PlainText)
             page_layout.addWidget(prompt)
             context = str(question.get("context") or "").strip()
             if context:
-                page_layout.addWidget(_note(context))
+                context_label = _note(context)
+                context_label.setProperty("i18nSkip", generated)
+                page_layout.addWidget(context_label)
             options = [opt for opt in (question.get("options") or []) if isinstance(opt, dict)]
             multiple = self._multiple(question)
             group = None
@@ -335,6 +342,7 @@ class QuestionCard(CardFrame):
                 line.setContentsMargins(0, 0, 0, 0)
                 line.setSpacing(6)
                 widget = QCheckBox(label) if multiple else QRadioButton(label)
+                widget.setProperty("i18nSkip", generated)
                 widget.setObjectName(f"agent_option_{qid}_{oid}")
                 reason = str(opt.get("reason") or "").strip()
                 if reason:
@@ -353,6 +361,7 @@ class QuestionCard(CardFrame):
                 box.addLayout(line)
                 if reason:
                     tip = _note(reason)
+                    tip.setProperty("i18nSkip", generated)
                     tip.setContentsMargins(22, 0, 0, 0)
                     box.addWidget(tip)
                 page_layout.addWidget(row)
@@ -584,18 +593,12 @@ class PlanCard(CardFrame):
             label = QLabel("步骤")
             label.setStyleSheet(theme.field_label_qss())
             self._layout.addWidget(label)
-            lines = []
-            for index, step in enumerate(steps, 1):
-                if isinstance(step, dict):
-                    text = str(step.get("text") or "")
-                    if step.get("milestone"):
-                        text += "（里程碑）"
-                else:
-                    text = str(step)
-                lines.append(f"{index}. {text}")
-            body = _note("\n".join(lines))
+            body = _note("")
+            self._step_text = body
+            body.setProperty("i18nSkip", True)
             body.setTextInteractionFlags(Qt.TextSelectableByMouse)
             self._layout.addWidget(body)
+            self.retranslate_ui()
         self._section("预期改动", self.card.get("changes"), bullets=True)
         self._section("验证", self.card.get("verification"), bullets=True)
         row = FlowLayout()
@@ -613,6 +616,18 @@ class PlanCard(CardFrame):
         self.goal_button = self.buttons["goal"]
         self.revise_button = self.buttons["revise"]
         self.exit_button = self.buttons["exit"]
+
+    def retranslate_ui(self):
+        steps = self.card.get("steps") or []
+        if not steps or not hasattr(self, "_step_text"):
+            return
+        lines = []
+        for index, step in enumerate(steps, 1):
+            text = str(step.get("text") or "") if isinstance(step, dict) else str(step)
+            if isinstance(step, dict) and step.get("milestone"):
+                text += ui("（里程碑）")
+            lines.append(f"{index}. {text}")
+        self._step_text.setText("\n".join(lines))
 
     def _trigger(self, key):
         if not self._button_enabled(key, str(self.card.get("status") or "draft").strip().lower()):
@@ -730,6 +745,7 @@ class GoalCard(CardFrame):
         header.addWidget(self.waiting_label)
         self._layout.addLayout(header)
         title = self._title(goal)
+        title.setProperty("i18nSkip", bool(self.card.get("goal")))
         self._layout.addWidget(title)
         summary = QVBoxLayout()
         summary.setContentsMargins(0, 0, 0, 0)
@@ -767,6 +783,7 @@ class GoalCard(CardFrame):
                 badge.setStyleSheet(self._badge_style(question_kind))
                 line.addWidget(badge)
                 text = QLabel(str(item.get("text") or ""))
+                text.setProperty("i18nSkip", True)
                 text.setWordWrap(True)
                 text.setTextFormat(Qt.PlainText)
                 line.addWidget(text, 1)
@@ -864,6 +881,20 @@ _PLUGIN_STATUS = {
     "loaded": "● 已热加载", "not_loaded": "○ 未加载", "failed": "× 加载失败",
     "missing": "× 工程已不存在",
 }
+PLUGIN_SCOPE_LABELS = {
+    "manual": "仅手动使用",
+    "internal": "内置助手也能用",
+    "external": "内置助手和已连接的外部助手也能用",
+}
+_TRIAL_WARNING = "试用会在主程序中运行插件代码，隔离自测不能保证安全。"
+_TRIAL_ACTIONS = ("load_project", "reload_project", "rollback_project")
+_TRIAL_NOT_STARTED = {
+    "confirmation_required": "未确认试用，本次未运行新代码。",
+    "selftest_required": "试用前还需完成自测。",
+    "content_changed": "确认后内容已变化，请重新检查。",
+    "not_authorized": "当前授权不允许试用。",
+    "declined": "已取消试用。",
+}
 
 
 class PluginCard(CardFrame):
@@ -881,6 +912,7 @@ class PluginCard(CardFrame):
         self.install_caption = None
         self.install_request_label = None
         self.output_busy_label = None
+        self.scope_buttons = {}
         self._model_outputting = bool((card or {}).get("model_outputting"))
         super().__init__(card, dispatch, parent)
 
@@ -911,6 +943,10 @@ class PluginCard(CardFrame):
             return raw, bool(self.card.get("can_install") or self.card.get("can_update"))
         if key == "end_trial":
             return raw, status == "loaded"
+        if key == "restore_previous" and "rollback_available" in self.card:
+            return raw, bool(self.card["rollback_available"])
+        if key == "reload" and self.card.get("project"):
+            return raw, bool(self.card.get("complete"))
         return raw, True
 
     def set_model_outputting(self, active):
@@ -933,8 +969,103 @@ class PluginCard(CardFrame):
         for key, action in self.menu_actions.items():
             _, allowed = self._enabled(key, status)
             action.setEnabled(bool(allowed))
+        for button in self.scope_buttons.values():
+            button.setEnabled(not busy)
         if self.more_button is not None:
             self.more_button.setEnabled(not busy and any(a.isEnabled() for a in self.menu_actions.values()))
+
+    def _build_scopes(self, status):
+        """Display only read-back permissions. A menu click requests a change, never grants it."""
+        self.scope_buttons = {}
+        scopes = self.card.get("action_scopes")
+        if self.card.get("scope_unavailable") or (scopes is None and status == "loaded"):
+            self._layout.addWidget(_note("使用范围 · 请刷新作品以核实当前设置"))
+            return
+        if not scopes:
+            self._layout.addWidget(_note("使用范围 · 仅手动使用"))
+            return
+        self._layout.addWidget(_note("使用范围 · 助手仍需获得授权"))
+        if any(not row.get("active") and row.get("title") == key for key, row in scopes.items()):
+            self._layout.addWidget(_note("有些功能尚未提供名称，建议先手动试用，核对功能后再调整。"))
+        for index, (key, row) in enumerate(scopes.items(), 1):
+            title = row.get("title")
+            if not title or title == key:
+                title = f"功能 {index}"
+            active = row.get("active", status == "loaded")
+            current = row.get("scope") if active else None
+            selected = row.get("selected") or current or "manual"
+            if active:
+                state = PLUGIN_SCOPE_LABELS.get(current, "使用范围待核实")
+                if row.get("legacy"):
+                    state += "（沿用旧版设置）"
+                if row.get("pending"):
+                    state += f"\n待重新试用 · {PLUGIN_SCOPE_LABELS.get(selected, '待核实')}，尚未生效"
+            else:
+                state = f"尚未运行 · 已选「{PLUGIN_SCOPE_LABELS.get(selected, '待核实')}」"
+            line = QHBoxLayout()
+            line.addWidget(_note(f"{title} · {state}"), 1)
+            if row.get("editable"):
+                button = _button("调整", lambda: None, "quiet")
+                button.setAccessibleName(f"调整「{title}」的使用范围")
+                menu = QMenu(button)
+                for scope, label in PLUGIN_SCOPE_LABELS.items():
+                    action = menu.addAction(label)
+                    action.setData(scope)
+                    action.triggered.connect(
+                        lambda _checked=False, k=key, s=scope, b=button: self._request_scope(k, s, b))
+                button.setMenu(menu)
+                button.setEnabled(not self._model_outputting)
+                self.scope_buttons[key] = button
+                line.addWidget(button)
+            self._layout.addLayout(line)
+
+    def _request_scope(self, key, scope, button):
+        if not self._model_outputting and self.scope_buttons.get(key) is button:
+            self._send("plugin_scope", self.card_id, key, scope)
+
+    def _build_guidance(self, status, version, trial_version):
+        receipt = self.card.get("last_receipt") or {}
+        failed = receipt.get("ok") is False
+        trial_failed = failed and self.card.get("last_action") in ("load_project", "reload_project")
+        blocked = _TRIAL_NOT_STARTED.get(receipt.get("error_code")) if trial_failed else ""
+        draft = self.card.get("digest")
+        running = self.card.get("trial_digest")
+        different = (draft and running and draft != running) or (
+            trial_version and version and trial_version != version)
+        if blocked:
+            self._layout.addWidget(_note(blocked))
+        elif failed and self.card.get("last_action") == "rollback_project":
+            self._layout.addWidget(_note("未能恢复上一版，请核对当前试用状态。"))
+        elif trial_failed or (status == "loaded" and different):
+            prefix = "试用失败。" if trial_failed else ""
+            if status == "loaded" and receipt.get("restored_previous"):
+                prefix += "已恢复上一个可用版本。"
+            self._layout.addWidget(_note(prefix + "本次修改尚未生效，已保留供继续修改。"))
+        risk = _text(self.card.get("risk")) or "尚未核实会读取哪些数据、是否写文件或更改页面。"
+        self._layout.addWidget(_note(f"使用影响 · {risk}\n{_TRIAL_WARNING}"))
+        self._build_scopes(status)
+        next_step = _text(self.card.get("next_step"))
+        if trial_failed and not blocked:
+            next_step = "请助手修正并重新自测，再试用修改版。"
+        elif not next_step:
+            next_step = "点「打开插件」查看效果，或告诉助手要改什么。" if status == "loaded" else (
+                "告诉助手想怎么改，或请它检查后试用。")
+        self._layout.addWidget(_note(
+            f"下一步 · {next_step}\n可在确认时取消。试用后在「···」中结束试用，有可用备份时可恢复上一版。"
+            "试用不会自动安装。"))
+
+    def _build_details(self):
+        fields = {key: self.card[key] for key in (
+            "project_id", "digest", "trial_digest", "action_scopes", "last_receipt", "selftest"
+        ) if self.card.get(key)}
+        if not fields:
+            return
+        details = _mono(json.dumps(fields, ensure_ascii=False, indent=2))
+        details.hide()
+        toggle = _button("技术详情", details.setVisible, "quiet")
+        toggle.setCheckable(True)
+        self._layout.addWidget(toggle, 0, Qt.AlignLeft)
+        self._layout.addWidget(details)
 
     def _build(self):
         status = str(self.card.get("status") or "not_loaded").strip().lower()
@@ -944,17 +1075,25 @@ class PluginCard(CardFrame):
         name = self._title(str(self.card.get("name") or "插件"))
         head.addWidget(name)
         head.addStretch(1)
-        version_label = QLabel(f"v{version}" if version else "")
+        prefix = "编辑版 " if self.card.get("project") else ""
+        version_label = QLabel(f"{prefix}v{version}" if version else "")
+        version_label.setTextFormat(Qt.PlainText)
         version_label.setStyleSheet(theme.field_label_qss())
         head.addWidget(version_label)
         self._layout.addLayout(head)
         description = str(self.card.get("description") or "").strip()
         if description:
             self._layout.addWidget(_note(description))
+        for key, label in (("source_label", "来源"), ("applicability", "适用"), ("changes", "本次修改")):
+            value = _text(self.card.get(key))
+            if value:
+                self._layout.addWidget(_note(f"{label} · {value}"))
         status_row = QHBoxLayout()
         status_row.setContentsMargins(0, 0, 0, 0)
         status_row.setSpacing(12)
         self.status_label = QLabel(_PLUGIN_STATUS.get(status, _PLUGIN_STATUS["not_loaded"]))
+        if self.card.get("project") and status != "missing":
+            self.status_label.setText({"loaded": "● 正在试用", "failed": "× 试用失败"}.get(status, "○ 未试用"))
         self.status_label.setStyleSheet(theme.field_label_qss())
         status_row.addWidget(self.status_label)
         test = self.card.get("test") if isinstance(self.card.get("test"), dict) else {}
@@ -964,12 +1103,16 @@ class PluginCard(CardFrame):
             test_text = "✓ 测试通过" + (f" · {detail}" if detail else "")
             color = theme.SUCCESS
         elif test_state == "failed":
-            test_text = "× 测试失败：" + (detail or "原因未提供")
+            test_text = "× 测试失败" + (f" · {detail}" if detail else "，可请助手检查原因")
             color = theme.DANGER
+        elif test_state == "stale":
+            test_text = "修改后需重新测试"
+            color = theme.TEXT_2
         else:
             test_text = "未测试" + (f" · {detail}" if detail else "")
             color = theme.TEXT_2
         self.test_label = QLabel(test_text)
+        self.test_label.setTextFormat(Qt.PlainText)
         self.test_label.setWordWrap(True)
         self.test_label.setStyleSheet(f"color: {color}; font-size: 12px;")
         status_row.addWidget(self.test_label, 1)
@@ -992,7 +1135,10 @@ class PluginCard(CardFrame):
         if installed:
             caption += f"（已安装 v{installed}）"
         self.install_caption = _note(caption)
+        if not caption:
+            self.install_caption.hide()
         self._layout.addWidget(self.install_caption)
+        self._build_guidance(status, version, trial_version)
         install_reason = str(self.card.get("install_reason") or "").strip()
         show_install_prompt = (
             bool(self.card.get("install_requested"))
@@ -1008,6 +1154,7 @@ class PluginCard(CardFrame):
             if selftest_warning:
                 prompt_text += f"\n⚠ {selftest_warning}"
             self.install_request_label = QLabel(prompt_text)
+            self.install_request_label.setTextFormat(Qt.PlainText)
             self.install_request_label.setObjectName("plugin_install_request_label")
             self.install_request_label.setWordWrap(True)
             color = theme.WARNING if selftest_warning and hasattr(theme, "WARNING") else theme.ACCENT
@@ -1042,11 +1189,16 @@ class PluginCard(CardFrame):
         self.export_button = _button("导出插件", lambda: self._act("export", self.export_raw),
                                      "secondary")
         self.export_button.setEnabled(export_on)
+        if self.more_menu is not None:
+            self.more_menu.deleteLater()
         self.more_menu = QMenu(self)
         self.menu_actions = {}
         for key in ("source", "diff", "open_dir", "reload", "restore_previous", "end_trial"):
             raw, allowed = self._enabled(key, status)
-            action = QAction(_PLUGIN_LABELS[key], self.more_menu)
+            label = _PLUGIN_LABELS[key]
+            if key == "reload" and self.card.get("project"):
+                label = "重新试用" if status == "loaded" else "开始试用"
+            action = QAction(label, self.more_menu)
             action.setEnabled(bool(allowed))
             action.setData(raw)
             action.triggered.connect(
@@ -1060,6 +1212,7 @@ class PluginCard(CardFrame):
         for button in (self.open_button, self.install_button, self.export_button, self.more_button):
             flow.addWidget(button)
         self._layout.addLayout(flow)
+        self._build_details()
 
     def _act(self, key, raw):
         if self._model_outputting:
@@ -1568,6 +1721,12 @@ def view_payload(entry):
         if status in ("cancelled", "declined", "superseded"):
             card.update(status="resolved", choice={"text": "已取消"})
     elif kind == "permission":
+        if card.get("tool") in ("load_project", "reload_project"):
+            card.setdefault("title", "确认试用插件")
+            if not card.get("target") or card["target"] == (card.get("args") or {}).get("project_id"):
+                card["target"] = "当前作品"
+            card.setdefault("impact", _text(card.get("message")) + "\n" + _TRIAL_WARNING +
+                            "选择「拒绝」可取消本次试用。")
         card.setdefault("target", card.get("tool"))
         card.setdefault("impact", card.get("message"))
         card.setdefault("details", card.get("args"))
@@ -1576,8 +1735,11 @@ def view_payload(entry):
     elif kind == "plugin" and "project" in card:
         project = card.get("project") or {}
         card = {**project, **card}
-        card.setdefault("name", card.get("project_id"))
+        if not card.get("name") or card["name"] == card.get("project_id"):
+            card["name"] = "我的插件"
         installed = card.get("installed_version")
+        # An editable copy is not an installed version, even after a successful trial.
+        card.setdefault("next_version", installed or "")
         complete = project.get("complete")
         changed = installed != project.get("version") or (
             card.get("installed_digest") and card["installed_digest"] != project.get("digest"))
@@ -1588,12 +1750,21 @@ def view_payload(entry):
         last = card.get("last_action")
         receipt = card.get("last_receipt") or {}
         if status in ("open", "error"):
-            was_loaded = last in ("load_project", "reload_project", "rollback_project") and receipt.get("ok")
+            was_loaded = last in _TRIAL_ACTIONS and receipt.get("ok")
             loaded = card.get("trial_loaded", was_loaded)
-            card["status"] = "loaded" if loaded else ("failed" if status == "error" else "not_loaded")
-        if last in ("test_project", "test_plugin_interaction"):
+            failed = (status == "error" and last in _TRIAL_ACTIONS
+                      and receipt.get("error_code") not in _TRIAL_NOT_STARTED)
+            card["status"] = "loaded" if loaded else ("failed" if failed else "not_loaded")
+        if card.get("status") != "loaded":
+            card["trial_version"] = ""
+        elif "trial_version" not in card:
+            card["trial_version"] = receipt.get("version") if last in _TRIAL_ACTIONS else ""
+        if "test" not in project and last in ("test_project", "test_plugin_interaction"):
             card["test"] = {"state": "passed" if receipt.get("passed") else "failed",
-                            "detail": receipt.get("message", "")}
+                            "content_sha256": receipt.get("content_sha256")}
+        tested = (card.get("test") or {}).get("content_sha256")
+        if tested and tested != project.get("digest"):
+            card["test"] = {"state": "stale"}
     return card
 
 

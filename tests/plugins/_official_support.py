@@ -14,6 +14,8 @@ os.environ.setdefault("MPLBACKEND", "Agg")
 
 import numpy as np
 
+from bandscope.app_metadata import APP_VERSION
+
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PLUGIN_IDS = ("flat_band_opacity", "integral_demo", "edc_waterfall", "voxel_swarm_intro")
@@ -147,7 +149,7 @@ def activate_plugin_dir(runtime, plugin_dir: str | os.PathLike):
     return runtime.activate_manifest(loaded.manifest, directory, origin=PluginOrigin.LOCAL_UNSIGNED)
 
 
-def build_plugin_package(plugin_id: str, out_dir: str | os.PathLike, *, app_version: str = "2.0.0"):
+def build_plugin_package(plugin_id: str, out_dir: str | os.PathLike, *, app_version: str = APP_VERSION):
     from bandscope.kernel import packaging
 
     return packaging.build_package(REPO_ROOT / "plugins" / plugin_id, Path(out_dir), app_version=app_version)

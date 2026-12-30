@@ -174,9 +174,9 @@ class _OneDimensionalPageProvider(_TimeIntervalBindableMixin):
             context.get("y_data"),
             x_role=x_axis_key or "X",
             x_label=str(context.get("xlabel") or ""),
-            x_unit="",
+            x_unit=str(context.get("x_unit") or ""),
             y_label=str(context.get("ylabel") or "Intensity (a.u.)"),
-            y_unit="",
+            y_unit=str(context.get("y_unit") or ""),
             source_id=str(getattr(page, "source_id", "") or ""),
             page_id=str(getattr(page, "page_id", "") or "") or None,
             metadata=metadata,
@@ -299,6 +299,17 @@ class GenericCurveProvider(_OneDimensionalPageProvider):
     display_name = "通用曲线结果"
     requires_source = False
     supports_time_binding = True
+
+    def deserialize_page(self, payload: Mapping[str, Any], schema_version: int) -> Dict[str, Any]:
+        params = super().deserialize_page(payload, schema_version)
+        curve = params.get("base_curve")
+        # 早期外部能谱配方按贡献字段保存，读回时转换一次，勿借用当前页面。
+        if isinstance(params.get("external_analysis"), Mapping) and isinstance(curve, dict):
+            for key, target in (("x", "x_data"), ("y", "y_data"),
+                                ("x_label", "xlabel"), ("y_label", "ylabel")):
+                if key in curve and target not in curve:
+                    curve[target] = curve.pop(key)
+        return params
 
     def _time_binding_editable(self, page: Any, params: Mapping[str, Any]) -> bool:
         return intervals.edc_recomputable(params)
@@ -667,7 +678,8 @@ class CurvesViewController:
                 linewidth=1.6,
                 marker="o" if single_point else None,
                 markersize=4.0,
-                label=str(curve.get("label") or ""),
+                label=(f"Curve {index + 1}" if index in context.get("automatic_curve_labels", ())
+                       else str(curve.get("label") or "")),
             )
             series.append((x_values, y_values))
         title = str(context.get("title") or getattr(self._page, "title", "") or "")
@@ -1141,6 +1153,8 @@ class _CurveCollectionProviderBase(_TimeIntervalBindableMixin):
         try:
             context = self.compute_context(page, None, None)
             model = exporting.build_1d_model(page, context, None)
+            if not model.exportable_data:
+                return tuple(fmt for fmt in self.export_formats if fmt in exporting.FIGURE_FORMATS)
             allow = bool(model.allow_tabular)
         except Exception:
             allow = True
@@ -1233,6 +1247,7 @@ class GenericCurvesProvider(_CurveCollectionProviderBase):
     page_kind = PAGE_KIND_GENERIC_CURVES
     display_name = "通用曲线组结果"
     requires_source = False
+    accepts_measured_series = True
     supports_time_binding = True
 
     def _time_binding_editable(self, page: Any, params: Mapping[str, Any]) -> bool:
@@ -1473,13 +1488,12 @@ class SecondDerivativeProvider:
         source_page_id = params.get("source_page_id")
         source_params = params.get("source_params")
         source_params = source_params if isinstance(source_params, Mapping) else params
+        if not source_page_id:
+            raise ValueError("二阶导来源页缺失。")
         try:
-            if source_page_id:
-                snapshot = data.capture_view_data(
-                    page_id=str(source_page_id), scope="displayed_current"
-                )
-            else:
-                snapshot = data.capture_view_data(scope="displayed_current")
+            snapshot = data.capture_view_data(
+                page_id=str(source_page_id), scope="displayed_current"
+            )
         except Exception as exc:
             raise ValueError(f"无法读取二阶导来源页面：{exc}") from exc
         source_context = contexts.context_from_snapshot(
@@ -1864,6 +1878,7 @@ class SecondDerivativeProvider:
                 "xlabel": x_label,
                 "ylabel": y_label,
                 "value_label": "Second derivative",
+                "auto_value_label": True,
                 "value_unit": "",
             }
             data_bytes = exporting.render_map_figure_bytes(figure_context, fmt)

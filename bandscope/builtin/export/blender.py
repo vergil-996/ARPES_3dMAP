@@ -7,9 +7,12 @@
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 import copy
 import json
 import os
+from pathlib import Path
+import shutil
 import tempfile
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -912,6 +915,24 @@ def _rollback_blender_commit(workspace: Any, created_pages: Sequence[str],
             pass
 
 
+@contextmanager
+def _recipe_workspace(ctx):
+    storage = _services(ctx, "kernel.storage_paths")
+    if storage is None:
+        with tempfile.TemporaryDirectory(prefix="bandscope-blender-recipe-") as directory:
+            yield Path(directory)
+        return
+    directory = Path(storage.allocate_temp("export"))
+    try:
+        yield directory
+    finally:
+        shutil.rmtree(directory, ignore_errors=True)
+        try:
+            storage.release_temp(str(directory))
+        except Exception:
+            pass  # The kernel releases any remaining leases after plugin shutdown.
+
+
 def commit_blender_recipe(
     ctx: Any,
     path: str,
@@ -1009,18 +1030,17 @@ def commit_blender_recipe(
         source_dict = dict(merged["sources"][primary])
         source_dict["path"] = item["source_path"]
         merged["sources"][primary] = source_dict
-        fd, temporary = tempfile.mkstemp(prefix=".bandscope-blender-recipe-", suffix=".bsview.json")
         try:
-            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
-                json.dump(merged, stream, ensure_ascii=False)
-                stream.flush()
-                os.fsync(stream.fileno())
-            receipt = persistence.load_recipe(temporary)
-        finally:
-            try:
-                os.unlink(temporary)
-            except OSError:
-                pass
+            with _recipe_workspace(ctx) as directory:
+                temporary = directory / "merged.bsview.json"
+                with temporary.open("x", encoding="utf-8", newline="\n") as stream:
+                    json.dump(merged, stream, ensure_ascii=False)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                receipt = persistence.load_recipe(str(temporary))
+        except Exception as exc:
+            _rollback_blender_commit(workspace, created_pages, before_active)
+            return _recipe_failure(ErrorCode.INPUT_UNAVAILABLE, f"提交 Blender 复现配置失败：{exc}")
         receipts.append(receipt)
         if not bool(getattr(receipt, "ok", False)):
             message = str(getattr(receipt, "message", "") or "提交 Blender 复现配置失败。")

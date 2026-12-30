@@ -115,9 +115,8 @@ def find_tabular_primary(export_data) -> Tuple[Optional[str], Optional[np.ndarra
     return None, None
 
 
-def write_curve(path, export_data, curve, x_key, x_arr) -> None:
-    """写单条曲线：CSV 只有表头与数据，TXT 额外写小数组元数据注释。"""
-    is_csv = str(path).lower().endswith(".csv")
+def _curve_text(is_csv, export_data, curve, x_key, x_arr) -> str:
+    """CSV 只有表头与数据，TXT 额外写小数组元数据注释。"""
     length = curve.shape[0]
     sep = "," if is_csv else "\t"
     lines = []
@@ -138,11 +137,10 @@ def write_curve(path, export_data, curve, x_key, x_arr) -> None:
         y_cell = format_cell(curve[i])
         lines.append(f"{x_cell}{sep}{y_cell}")
 
-    _write_text_atomic(path, "\n".join(lines) + "\n")
+    return "\n".join(lines) + "\n"
 
 
-def write_matrix(path, export_data, matrix, row_key, row_arr, col_key, col_arr) -> None:
-    is_csv = str(path).lower().endswith(".csv")
+def _matrix_text(is_csv, export_data, matrix, row_key, row_arr, col_key, col_arr) -> str:
     n_rows, n_cols = matrix.shape
     sep = "," if is_csv else "\t"
     lines = []
@@ -174,11 +172,12 @@ def write_matrix(path, export_data, matrix, row_key, row_arr, col_key, col_arr) 
         ]
         lines.append(sep.join(cells))
 
-    _write_text_atomic(path, "\n".join(lines) + "\n")
+    return "\n".join(lines) + "\n"
 
 
-def save_tabular_to_path(path, export_data, *, primary_x_key=None) -> None:
-    """把导出字典写成文本／表格；primary_x_key 命中时首列直接用它。"""
+def format_tabular_text(export_data, *, format_id, primary_x_key=None) -> str:
+    """直接构造文本载荷，避免写临时文件后重新读取。"""
+    is_csv = str(format_id).lower() == "csv"
     kind, primary = find_tabular_primary(export_data)
     if kind == "curve":
         x_key, x_arr = None, None
@@ -192,8 +191,7 @@ def save_tabular_to_path(path, export_data, *, primary_x_key=None) -> None:
             x_key, x_arr = match_1d_axis(
                 export_data, primary.shape[0], _CURVE_PREFER, exclude=_PRIMARY_KEYS
             )
-        write_curve(path, export_data, primary, x_key, x_arr)
-        return
+        return _curve_text(is_csv, export_data, primary, x_key, x_arr)
     if kind == "matrix":
         row_key, row_arr = match_1d_axis(
             export_data, primary.shape[0], _MATRIX_ROW_PREFER, exclude=_PRIMARY_KEYS
@@ -204,9 +202,22 @@ def save_tabular_to_path(path, export_data, *, primary_x_key=None) -> None:
             _MATRIX_COL_PREFER,
             exclude=(row_key,) + _PRIMARY_KEYS,
         )
-        write_matrix(path, export_data, primary, row_key, row_arr, col_key, col_arr)
-        return
+        return _matrix_text(is_csv, export_data, primary, row_key, row_arr, col_key, col_arr)
     raise ValueError("导出数据中不包含可写为文本/表格的一维曲线或二维矩阵。")
+
+
+def write_curve(path, export_data, curve, x_key, x_arr) -> None:
+    _write_text_atomic(path, _curve_text(str(path).lower().endswith(".csv"), export_data, curve, x_key, x_arr))
+
+
+def write_matrix(path, export_data, matrix, row_key, row_arr, col_key, col_arr) -> None:
+    text = _matrix_text(str(path).lower().endswith(".csv"), export_data, matrix, row_key, row_arr, col_key, col_arr)
+    _write_text_atomic(path, text)
+
+
+def save_tabular_to_path(path, export_data, *, primary_x_key=None) -> None:
+    fmt = "csv" if str(path).lower().endswith(".csv") else "txt"
+    _write_text_atomic(path, format_tabular_text(export_data, format_id=fmt, primary_x_key=primary_x_key))
 
 
 def save_dict_to_path(path, data_dict, *, primary_x_key=None) -> None:

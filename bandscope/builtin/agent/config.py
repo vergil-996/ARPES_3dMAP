@@ -7,7 +7,6 @@
 """
 from __future__ import annotations
 
-import hashlib
 from dataclasses import replace
 from typing import Any, Callable, Dict, List, Optional
 
@@ -20,14 +19,37 @@ from .model_capabilities import (
     ModelCapabilities,
     is_local_endpoint,
     normalize_endpoint,
+    recipient_digest,
     resolve_capabilities,
     validate_endpoint,
 )
+from .provider_catalog import ModelInfo, ProviderPreset, get_preset
 from .tools import Rejected
 
 MAX_STEPS = 500
 MAX_SESSION_TOKENS = 100_000_000
 GROUP = "agent"
+
+
+def _api(provider: Any) -> str:
+    return getattr(provider, "api", "openai-completions")
+
+
+def _preset(provider: Any) -> Optional[ProviderPreset]:
+    """Only attach catalog data to a saved, matching endpoint and protocol."""
+    preset_id = getattr(provider, "preset_id", "")
+    preset = get_preset(preset_id) if preset_id else None
+    if preset is None or preset.api != _api(provider):
+        return None
+    try:
+        return preset if normalize_endpoint(provider.endpoint) == normalize_endpoint(preset.endpoint) else None
+    except Rejected:
+        return None
+
+
+def _model_info(provider: Any, model: str) -> Optional[ModelInfo]:
+    preset = _preset(provider)
+    return preset.model_info(model) if preset is not None else None
 
 
 def _read_setting(settings: Any, key: str, default: Any) -> Any:
@@ -122,11 +144,19 @@ class AgentConfig:
 
     # ------------------------------------------------------------------ providers
     def reload(self, emit: bool = True) -> None:
+        previous = {p.id: p for p in self.providers}
         try:
             self.providers, self.active_id = self.store.list()
             self.unavailable = False
         except (OSError, ValueError):
             self.providers, self.active_id, self.unavailable = [], None, True
+        for provider in self.providers:
+            old = previous.pop(provider.id, None)
+            if old is not None and (self._connection_changed(old, provider) or old.key != provider.key):
+                self._forget_connection(provider.id)
+        for old_id in previous:
+            self._forget_connection(old_id)
+        self.refresh_preset_models(emit=False)
         self._loaded = True
         if emit:
             self._emit()
@@ -146,18 +176,31 @@ class AgentConfig:
     def _is_saved_provider(self, provider_id: str) -> bool:
         return bool(provider_id) and any(p.id == provider_id for p in self.providers)
 
+    def _by_id(self, provider_id: str) -> Any:
+        fallback = self.unsaved if getattr(self.unsaved, "id", None) == provider_id else None
+        return next((p for p in self.providers if p.id == provider_id), fallback)
+
+    def refresh_preset_models(self, *, emit: bool = True) -> None:
+        """Populate the dialog's model choices without sending any API keys."""
+        providers = list(self.providers)
+        if self.unsaved is not None and not self.providers:
+            providers.append(self.unsaved)
+        for provider in providers:
+            preset = _preset(provider)
+            if preset is not None:
+                self.models[provider.id] = list(preset.models)
+        if emit:
+            self._emit()
+
     def recipient_key(self, provider: Any = None) -> str:
-        """Non-sensitive digest identifying ``(provider_id, canonical_endpoint)``."""
+        """Non-sensitive digest identifying provider, endpoint and wire protocol."""
         target = provider if provider is not None else self.current()
         if target is None:
             return ""
         try:
-            canon = normalize_endpoint(str(getattr(target, "endpoint", "") or ""))
+            return recipient_digest(getattr(target, "id", ""), getattr(target, "endpoint", ""), _api(target))
         except Rejected:
             return ""
-        pid = str(getattr(target, "id", "") or "")
-        raw = f"{pid}\n{canon}".encode("utf-8")
-        return hashlib.sha256(raw).hexdigest()[:24]
 
     def has_model_service(self) -> bool:
         """仅检查已加载的配置。发送时才重新读取凭据，避免每次重绘都访问凭据库。"""
@@ -169,7 +212,7 @@ class AgentConfig:
             validate_endpoint(provider.endpoint)
             if not key and not is_local_endpoint(provider.endpoint):
                 return False
-            Settings(key, provider.endpoint, provider.model).url()
+            Settings(key, provider.endpoint, provider.model, api=_api(provider)).url()
         except (Rejected, ValueError):
             return False
         return True
@@ -186,18 +229,21 @@ class AgentConfig:
         pid = str(getattr(target, "id", "") or "")
         return self.capability_store.resolve(
             pid, endpoint, model_id, user_context=self.context_tokens,
+            api=_api(target), model_info=_model_info(target, model_id),
         )
 
     def capability_override(self, provider_id: str, endpoint: str, model: str) -> Optional[Dict[str, Any]]:
         try:
-            return self.capability_store.get_override(provider_id, endpoint, model)
+            return self.capability_store.get_override(provider_id, endpoint, model, api=_api(self._by_id(provider_id)))
         except Rejected:
             return None
 
     def capability_error(self, provider_id: str, endpoint: str, model: str) -> Optional[str]:
+        provider = self._by_id(provider_id)
         try:
             self.capability_store.resolve(
                 provider_id, endpoint, model, user_context=self.context_tokens,
+                api=_api(provider), model_info=_model_info(provider, model),
             )
             return None
         except CapabilityError as exc:
@@ -231,18 +277,25 @@ class AgentConfig:
         model: str,
         preset: str,
         fields: Optional[Dict[str, Any]] = None,
+        *,
+        provider: Any = None,
     ) -> ModelCapabilities:
+        if provider is None:
+            provider = self._by_id(provider_id)
         persist = self._is_saved_provider(provider_id)
         caps = self.capability_store.save_override(
             provider_id, endpoint, model, preset, fields,
             persist=persist, user_context=self.context_tokens,
+            api=_api(provider), model_info=_model_info(provider, model),
         )
         self._bump_cap(provider_id)
         self._emit()
         return caps
 
-    def reset_capability(self, provider_id: str, endpoint: str, model: str) -> bool:
-        removed = self.capability_store.reset_override(provider_id, endpoint, model)
+    def reset_capability(self, provider_id: str, endpoint: str, model: str, *, provider: Any = None) -> bool:
+        if provider is None:
+            provider = self._by_id(provider_id)
+        removed = self.capability_store.reset_override(provider_id, endpoint, model, api=_api(provider))
         if removed:
             self._bump_cap(provider_id)
             self._emit()
@@ -269,6 +322,18 @@ class AgentConfig:
             return None
         return caps.resolve_effort(self.effort)
 
+    def _fresh_provider(self, provider: Any) -> Any:
+        """Accept a rotated key but never silently switch the selected service or model."""
+        try:
+            fresh = self.store.get(provider.id)
+        except (OSError, ValueError, Rejected):
+            fresh = None
+        if (fresh is None or fresh.id != provider.id or self._connection_changed(provider, fresh)
+                or fresh.model != provider.model):
+            self.reload()
+            raise Rejected("profile_changed")
+        return fresh
+
     def settings(self) -> Settings:
         """Settings for the active provider, re-read so a rotated key takes effect."""
         provider = self.active()
@@ -277,22 +342,12 @@ class AgentConfig:
                 raise Rejected("no_provider")
             provider = self.unsaved
         elif not self.unavailable:
-            try:
-                fresh = self.store.get(provider.id)
-            except (OSError, ValueError):
-                fresh = None
-            if fresh is None:
-                self.reload()
-                raise Rejected("profile_changed")
-            provider = fresh
+            provider = self._fresh_provider(provider)
         validate_endpoint(provider.endpoint)
         key = provider.key or self.temp_keys.get(provider.id, "")
         if not key and not is_local_endpoint(provider.endpoint):
             raise Rejected("missing_key", field="key", message="请填写 API 密钥。")
-        caps = self.capability_store.resolve(
-            provider.id, provider.endpoint, provider.model,
-            user_context=self.context_tokens,
-        )
+        caps = self.capabilities(provider)
         settings = Settings(
             key,
             provider.endpoint,
@@ -301,6 +356,7 @@ class AgentConfig:
             provider_id=provider.id,
             credential_generation=self.provider_credential_generation(provider.id),
             capability_generation=self.provider_capability_generation(provider.id),
+            api=_api(provider),
         )
         settings.url()
         return settings
@@ -312,32 +368,32 @@ class AgentConfig:
         except Rejected:
             return str(endpoint or "").strip().rstrip("/")
 
+    def _connection_changed(self, before: Any, after: Any) -> bool:
+        return (self._safe_canonical(before.endpoint) != self._safe_canonical(after.endpoint)
+                or _api(before) != _api(after)
+                or getattr(before, "preset_id", "") != getattr(after, "preset_id", ""))
+
+    def _forget_connection(self, provider_id: str) -> None:
+        self.temp_keys.pop(provider_id, None)
+        self.models.pop(provider_id, None)
+        self._bump_cred(provider_id)
+
     def save(self, provider: Any, *, active: Optional[str] = None) -> None:
         validate_endpoint(provider.endpoint)
         if not getattr(provider, "key", "") and not is_local_endpoint(provider.endpoint):
             raise Rejected("missing_key", field="key", message="远程服务必须填写 API 密钥。")
         previous = next((p for p in self.providers if p.id == provider.id), None)
-        old_canon = self._safe_canonical(previous.endpoint) if previous is not None else None
-        new_canon = self._safe_canonical(provider.endpoint)
-        endpoint_changed = previous is not None and old_canon != new_canon
-        key_changed = previous is not None and previous.key != provider.key
         self.store.save(provider, active=active)
-        if endpoint_changed or key_changed or provider.id in self.temp_keys:
-            self.temp_keys.pop(provider.id, None)
         self.unsaved = None
-        if previous is None or endpoint_changed or key_changed:
-            self.models.pop(provider.id, None)
-            self._bump_cred(provider.id)
+        if previous is None or provider.id in self.temp_keys:
+            self._forget_connection(provider.id)
         elif active is not None and active != self.active_id:
             self._bump_cred(active)
         self.reload()
 
     def delete(self, provider_id: str) -> None:
         self.store.delete(provider_id)
-        self.temp_keys.pop(provider_id, None)
-        self.models.pop(provider_id, None)
         self.capability_store.delete_provider(provider_id)
-        self._bump_cred(provider_id)
         self._bump_cap(provider_id)
         self.reload()
 
@@ -358,17 +414,19 @@ class AgentConfig:
             return
         if provider is None or not str(model or "").strip() or model == provider.model:
             return
-        self._bump_cap(provider.id)
+        fresh = self._fresh_provider(provider)
         try:
-            fresh = self.store.get(provider.id)
-            if fresh is None:
-                raise OSError("Provider disappeared")
             self.store.save(replace(fresh, model=model), active=provider.id)
         except (OSError, ValueError, Rejected):
-            self.providers = [replace(p, model=model) if p.id == provider.id else p for p in self.providers]
-            self._emit()
-        else:
+            # The provider and index are separate writes. Re-read their actual state.
             self.reload()
+            raise
+        self._bump_cap(provider.id)
+        self.reload()
+        current = self.active()
+        if (current is None or current.id != provider.id or self._connection_changed(provider, current)
+                or current.model != model):
+            raise Rejected("profile_changed")
 
     def set_temp_key(self, provider_id: str, key: str) -> None:
         old = self.temp_keys.get(provider_id, "")
@@ -381,13 +439,18 @@ class AgentConfig:
         self._emit()
 
     def set_unsaved(self, provider: Any) -> None:
-        old_id = getattr(self.unsaved, "id", "") if self.unsaved is not None else ""
+        old = self.unsaved
+        old_id = getattr(old, "id", "")
         self.unsaved = provider
         if old_id:
-            self._bump_cred(old_id)
+            if provider is None or provider.id != old_id or self._connection_changed(old, provider):
+                self._forget_connection(old_id)
+            else:
+                self._bump_cred(old_id)
         new_id = getattr(provider, "id", "") if provider is not None else ""
         if new_id:
             self._bump_cred(new_id)
+        self.refresh_preset_models(emit=False)
         self._emit()
 
     def clear_temp_keys(self) -> None:

@@ -249,6 +249,29 @@ class CurveZoomControllerTests(unittest.TestCase):
         )
         self.assertFalse(thumbnail.collapsed)
 
+    def test_multiple_curves_in_a_small_grid_respect_manual_overview_choice(self):
+        thumbnail = self.controller.thumbnail
+        traces = [(self.x, self.y + i) for i in range(6)]
+        self.canvas.resize(420, 400)
+        self.assertTrue(self.controller.capture_baseline(new_page=True, series=traces))
+        self.assertTrue(thumbnail.collapsed)
+        self.assertEqual(thumbnail.width(), thumbnail.EXPAND_BUTTON_SIZE)
+        self.assertFalse(thumbnail.isHidden())
+        self.canvas.resize(840, 600)
+        thumbnail.reposition()
+        self.assertFalse(thumbnail.collapsed)
+        self.canvas.resize(420, 400)
+        thumbnail.reposition()
+        self.assertTrue(thumbnail.collapsed)
+        self._press_canvas(thumbnail.x() + 4, thumbnail.y() + 4)
+        self.assertFalse(thumbnail.collapsed)
+        self.assertTrue(self.controller.capture_baseline(new_page=False, series=traces))
+        self.assertFalse(thumbnail.collapsed)
+        self.assertTrue(self.controller.capture_baseline(new_page=True, series=traces))
+        self.assertTrue(thumbnail.collapsed)
+        self.assertTrue(self.controller.capture_baseline(new_page=True, series=[(self.x, self.y)]))
+        self.assertFalse(thumbnail.collapsed)
+
     def test_hidden_thumbnail_does_not_consume_press(self):
         """画布太小缩略图隐藏后，原按钮位置不得再吞按下事件。"""
         thumbnail = self.controller.thumbnail

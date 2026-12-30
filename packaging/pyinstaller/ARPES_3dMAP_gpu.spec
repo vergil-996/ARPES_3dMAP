@@ -22,7 +22,7 @@ import sys
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-hiddenimports = []
+hiddenimports = ['graphlib']  # imported by CuPy's compiled backend
 for _package in (
     'bandscope.builtin', 'bandscope.contracts', 'bandscope.kernel', 'bandscope.app',
     'bandscope.core', 'bandscope.processing', 'bandscope.rendering', 'bandscope.ui',
@@ -41,14 +41,16 @@ for _path in sorted(_builtin_root.rglob('*')):
     datas.append((str(_path), ('bandscope/' + _relative.parent.as_posix()).rstrip('/')))
 hiddenimports += collect_submodules('skimage')
 hiddenimports += collect_submodules('pywt')
-for package in ('siui', 'pyvista', 'pyvistaqt', 'vtk', 'matplotlib', 'cupy', 'cupyx', 'cuda',
+# CuPy imports some compiled backend modules from Cython. PyInstaller cannot
+# discover those imports by scanning the Python entry point.
+for package in ('siui', 'pyvista', 'pyvistaqt', 'vtk', 'matplotlib', 'cupy', 'cupyx', 'cupy_backends', 'cuda',
                 'cryptography'):
     package_data, package_binaries, package_hiddenimports = collect_all(package)
     datas += package_data
     binaries += package_binaries
     hiddenimports += package_hiddenimports
-# CUDA wheels expose their headers and DLLs through the ``nvidia`` namespace.
-# Keep that directory layout so cuda-pathfinder can discover it after freezing.
+# Collect under the original namespace so Analysis can merge dependencies
+# discovered by scanning extension modules with files from the NVIDIA wheels.
 datas += collect_data_files('nvidia', include_py_files=True)
 datas += [
     (str(REPO_ROOT / 'assets' / 'app.ico'), 'assets'),
@@ -83,11 +85,24 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=[],
+    # Use the same nonblocking platform lookup as the CPU build.
+    excludes=['_wmi'],
     noarchive=False,
     optimize=0,
 )
 assert_no_extension_sources(a)
+
+
+def cuda_wheel_layout(entries):
+    # cuda-pathfinder searches site.getsitepackages(). CuPy derives the CUDA
+    # root from site-packages/nvidia/cuXX. Relocate *after* dependency analysis
+    # so scanned CUDA DLLs are not copied to a second tree under _internal.
+    for destination, source, kind in entries:
+        if Path(destination).parts[0].lower() == 'nvidia':
+            destination = str(Path('Lib/site-packages') / destination)
+        yield destination, source, kind
+
+
 pyz = PYZ(a.pure)
 
 exe = EXE(
@@ -110,8 +125,8 @@ exe = EXE(
 )
 coll = COLLECT(
     exe,
-    a.binaries,
-    a.datas,
+    list(cuda_wheel_layout(a.binaries)),
+    list(cuda_wheel_layout(a.datas)),
     strip=False,
     upx=True,
     upx_exclude=[],

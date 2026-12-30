@@ -3,6 +3,9 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from pathlib import PurePosixPath
+
+from . import task_commands as commands
 
 INTENT_NONE = "none"
 INTENT_STOP = "stop"
@@ -14,12 +17,12 @@ INTENT_KINDS = (INTENT_NONE, INTENT_STOP, INTENT_PAUSE, INTENT_RESUME,
                 INTENT_CANCEL_STEP, INTENT_AMBIGUOUS)
 
 BLANK_VIEW_MESSAGE = (
-    "BandScope 2.0 支持空白视图：可以直接新增 Level 1 空白视图槽（不进页面树，最多 6 格），"
+    "BandScope 支持空白视图，网格按需扩容。可以直接新增 Level 1 空白视图槽（不进页面树），"
     "也可以复制当前页面/视图，或制作无数据来源的自定义交互页。"
 )
 BLANK_VIEW_NEXT_ACTION = (
-    "调用 manage_view action=new_blank 新增空白视图槽（满 6 格会返回 view_limit），"
-    "或用 action=duplicate 复制当前视图，或经 create_result 打开自定义交互页；不要再宣称软件没有空白视图。"
+    "用 manage_view 的 action=new_blank 新增空白视图槽，或用 action=duplicate 复制页面。"
+    "用 create_result 新建自定义交互页时默认只登记，需要打开时传 open_view=true。"
 )
 
 _BLANK_VIEW_TERMS = (
@@ -41,6 +44,7 @@ class IntentContext:
     pending_steps: tuple[str, ...] = ()
     done_steps: tuple[str, ...] = ()
     ambiguous_pending: bool = False
+    plan_steps: tuple = ()
 
 
 @dataclass
@@ -52,6 +56,7 @@ class IntentDecision:
     reason: str = ""
     steps: tuple[str, ...] = ()
     done_steps: tuple[str, ...] = ()
+    bindings: tuple = ()
 
 
 _PUNCT = re.compile(r"[\s，,。．.！!？?、；;：:～~…·—\-\"'“”‘’「」『』（）()\[\]【】<>《》]+")
@@ -67,6 +72,124 @@ _QUOTE_PATTERNS = (
     re.compile(r'"([^"]*)"'),
     re.compile(r"'([^']*)'"),
 )
+
+# Quoted replacement text is data. It must not change the operation or name an
+# unrelated work, even when it contains verbs such as “修改” or “不要改”.
+_QUOTED = re.compile(r'[「『“‘"《]([^」』”’"》\n]{1,200})[」』”’"》]')
+_PROJECT_OBJECT = re.compile(r"插件|工程|作品|小工具|readme|说明文件|源码|清单文件", re.I)
+_PROJECT_CHANGE = re.compile(
+    r"修改|改进|更新|完善|调整|修复|还原|编辑|修订|重写|新增|追加|添加|补充|补上|补写|补全|补齐|续写|"
+    r"增补|补一|加一|添一|写一|写上|加上|加个|添上|放到|附上|换成|改成|改为|"
+    r"试用|试一?下|另做|做.{0,20}版本|改下|改一|补下|加到"
+)
+_PROJECT_REFERENCE = re.compile(r"之前|上次|原来|正在用|已有|刚才|刚刚|那个|这个|现有")
+_EXISTING_WORK = re.compile(
+    r"(?:现有|已有|既有|原有|现成|已建|在用|已完成|上次做|此前做|之前做)"
+    r"(?!的?(?:数据|样品|扫描|页面|代码|模板|结果|示例|算法))"
+    r"[^，,。；！？\n]{0,60}?(?:工程|插件|作品|小工具)"
+)
+
+
+def declared_existing_work(text: str) -> bool:
+    """A creation verb can refer to continuing an existing, named work."""
+    plain = _QUOTED.sub("□", text)
+    return bool(_EXISTING_WORK.search(plain)
+                and not re.search(r"新建|另建|另做|全新|从零|(?:另|再)做一|新(?:的)?插件", plain))
+
+
+_READ_ONLY = re.compile(
+    r"(?<![非不])(?:只读(?:给我|一|[，。！,；\s]|$)|(?:只|仅)(?:给我|让我|想)?(?:看|查|读|展示|预览|说明)"
+    r"(?!取?(?:原始?|实验)?数据))"
+    r"|(?:不要|别|禁止|勿|无需|不用|不许|先不|不)(?:再|做任何|做)?(?:编辑|写入|修改|改动|改|动|更改)"
+    r"(?:文件|代码|原文|工程|插件|任何(?:文件|东西|内容)?|内容)?(?:了|啊|哦)?(?=$|[，,。；！\s])"
+)
+
+
+def read_only_project_request(text: str) -> bool:
+    """Use the last explicit direction. A limit on unrelated changes is local."""
+    plain = _QUOTED.sub(" ", str(text or ""))
+    readonly = False
+    editing_docs = False
+    for clause in _SENTENCE_SPLIT.split(plain):
+        if _READ_ONLY.search(clause):
+            if editing_docs and re.search(r"(?:改|动|改动|修改)(?:代码|源码|原文)$", clause.strip()):
+                continue
+            readonly = True
+        elif _PROJECT_CHANGE.search(clause) and not re.search(r"(?:别|不|勿|禁止).{0,8}(?:改|写|添|增|加|补)", clause):
+            readonly = False
+            editing_docs = bool(re.search(r"readme|说明|文档|用法", clause, re.I))
+    return readonly
+
+
+def existing_project_request(text: str, *, bound: bool = False) -> bool:
+    """Distinguish editing a work from invoking its feature or discussing it."""
+    plain = _QUOTED.sub(" ", text)
+    if re.search(r"^(?:请问|怎么|如何|怎样|如果|假如|举例|例如|解释|介绍)|这句话|什么意思|操作流程", plain):
+        return False
+    obj = _PROJECT_OBJECT.search(plain)
+    if not obj and not (bound and _PROJECT_REFERENCE.search(plain)):
+        if not (re.search(r"版本|现用|试用|自测", plain) and _QUOTED.search(text)):
+            return False
+    if read_only_project_request(text):
+        return bool(re.search(r"readme|说明|源码|清单|文件|文档|用法|代码", plain, re.I))
+    if declared_existing_work(text) and re.search(r"制作|开发|编写|继续做|接着做", plain):
+        return True
+    if not _PROJECT_CHANGE.search(plain):
+        return False
+    return bool(re.search(r"readme|说明|源码|清单|文件|文档|用法|代码|版本|工程|作品|修复|改进|试用", plain, re.I)
+                or _PROJECT_REFERENCE.search(plain) or _QUOTED.search(text))
+
+
+def project_name_in_request(text: str, names) -> str | None:
+    """Only resolve an unambiguous direct reference. Leave descriptions for a picker."""
+    # Limit the lookup to the target phrase, ahead of quoted text to append.
+    target = re.split(r"追加|添加|新增|补上|添上|写上|[加补添写]一|增加|改成|改为|换成", text, maxsplit=1)[0]
+    found = {name for name in names if name and name in target}
+    found = {name for name in found if not any(name != other and name in other for other in found)}
+    quoted = [m.group(1).strip() for m in _QUOTED.finditer(target)
+              if not re.fullmatch(r"readme(?:\.md)?", m.group(1), re.I)]
+    if len(quoted) == 1 and (not found or quoted[0] in found):
+        return quoted[0]
+    if len(found) == 1 and not quoted:
+        return next(iter(found))
+    if quoted or found:
+        # Multiple incompatible names cannot silently inherit an old binding.
+        return None
+    return ""
+
+
+_APPEND_DIRECTIVE = re.compile(
+    r"(?:末尾|文末|最后|结尾|尾部)(?:处|请|再|只|多|另起一行|\s)*"
+    r"(?:追加|补|添|写上|加|附上|增加|添加)(?:一行|一句|上)?\s*$"
+)
+
+
+def explicit_line_append(text: str, relative: str) -> str:
+    """Only infer literal layout for an explicit end-of-document instruction."""
+    document = PurePosixPath(relative)
+    if document.suffix.lower() not in (".md", ".markdown", ".txt", ".rst", ".adoc") or len(text or "") > 1024:
+        return ""
+    text = str(text or "")
+    plain = _QUOTED.sub("□", text)
+    if re.search(r"空行|分隔|分段|另起一段|排版|格式|换行|举例|例如|比如|示例|(?:不要|别|不在|无需|不必|禁止)[^，,。；\n]*"
+                 r"(?:末尾|文末|追加|写上|加一行)", plain):
+        return ""
+    quotes = []
+    for match in _QUOTED.finditer(text):
+        before, after = text[:match.start()], text[match.end():]
+        if _APPEND_DIRECTIVE.search(before) or (
+                re.search(r"(?:补|添|加|写|追加)上?一行\s*$", before)
+                and re.match(r"[\s，,]*(?:加到|放到|写在|放在)最?(?:末尾|文末|最后|结尾)", after)):
+            quotes.append(match)
+    if len(quotes) != 1 or not quotes[0].group(1).strip():
+        return ""
+    before = text[:quotes[0].start()]
+    target = re.escape(document.stem) + "(?:" + re.escape(document.suffix) + ")?"
+    if not re.search(r"(?<![a-zA-Z0-9_.])" + target + r"(?![a-zA-Z0-9_.])", before, re.I):
+        return ""
+    return quotes[0].group(1)
+
+
 _CANCEL_TOKEN = re.compile(
     r"算了|不做了|不弄了|别做了|别弄了|不要做|不要弄|不用做|不用继续|取消|停止|停掉|"
     r"停一下|停一停|暂停|终止|结束任务|不干了|放弃|跳过|跳掉|先不|停"
@@ -103,6 +226,8 @@ _STOP_NORMALIZED = frozenset({
     "不要再做", "不要再弄", "别再做", "别再弄", "不用再做",
     "不想做", "不想弄", "不想继续", "不想干", "不想要",
     "取消这次任务", "取消任务", "取消这个任务", "取消这次", "取消这个", "取消掉",
+    "取消当前任务", "停止当前任务", "终止当前任务", "结束当前任务",
+    "停止这次任务", "终止这次任务", "结束这次任务",
     "停止任务", "停止这个任务", "停止", "停止操作", "停掉", "停下", "停下来",
     "终止任务", "终止", "结束任务", "结束这次任务", "结束",
     "不干", "放弃这个任务", "放弃任务", "放弃",
@@ -208,7 +333,7 @@ def _normalize_whole(text):
 
 
 def is_resume_command(text):
-    return _normalize_whole(text) in _RESUME_NORMALIZED
+    return _normalize_whole(text) in _RESUME_NORMALIZED or commands.control(text)[0] == INTENT_RESUME
 
 
 def _normalize_step_text(value):
@@ -545,16 +670,21 @@ def _decision_kind(text, context):
     def _is_ambiguous(item):
         return item["norm"] in _AMBIGUOUS_SINGLES or item["raw_norm"] in _AMBIGUOUS_SINGLES
 
-    if any(_is_ambiguous(item) for item in candidates):
-        compact = _raw_compact(value)
-        if not paused and any(cue in compact for cue in _CONTINUATION_CUES):
+    if not any(_is_ambiguous(item) for item in candidates):
+        return IntentDecision()
+    effective = [item for item in forms if item["stripped"]]
+    if _is_ambiguous(whole) or (effective and all(_is_ambiguous(item) for item in effective)):
+        step = _locate_step(context)
+        ask = ("是跳过" + step + "，还是整个任务都停下？") if step else _GENERIC_STEP_ASK
+        return IntentDecision(INTENT_AMBIGUOUS, step=step, ask=ask, reason="ambiguous")
+    # 括号、空格和负号也会分词。混合句里的「算」可能带操作数，不能凭
+    # 远处的「继续」推断跳步。「算了」等放弃用语仍保留原有的续做规则。
+    if not paused and any(cue in whole["raw"] for cue in _CONTINUATION_CUES):
+        if any(_is_ambiguous(item) and item["stripped"] != "算" for item in effective):
             return _generic_skip_decision(context)
-        effective = [item for item in forms if item["stripped"]]
-        if _is_ambiguous(whole) or (effective and all(_is_ambiguous(item) for item in effective)):
-            step = _locate_step(context)
-            ask = ("是跳过" + step + "，还是整个任务都停下？") if step \
-                else "是跳过当前这一步，还是整个任务都停下？"
-            return IntentDecision(INTENT_AMBIGUOUS, step=step, ask=ask, reason="ambiguous")
+        for item, following in zip(effective, effective[1:]):
+            if item["stripped"] == "算" and following["stripped"].startswith(_CONTINUATION_CUES):
+                return _generic_skip_decision(context)
     return IntentDecision()
 
 
@@ -562,7 +692,75 @@ def classify(text, context):
     """Classify one user message. Pure: depends only on text and context."""
     if not isinstance(context, IntentContext):
         context = IntentContext(bool(getattr(context, "task_active", False)))
-    return _decision_kind(text, context)
+    value = str(text or "").strip()
+    kind, operand = commands.control(value)
+    if kind == INTENT_RESUME:
+        if context.state != "paused" and not context.ambiguous_pending:
+            return IntentDecision()
+        return IntentDecision(kind, reason="resume")
+    if kind in (INTENT_PAUSE, INTENT_STOP):
+        return IntentDecision(kind, reason="whole_" + kind)
+    if kind == INTENT_CANCEL_STEP:
+        parts = [part.strip() for part in re.split(r"\s+(?:and|und)\s+|[,;]", operand)]
+        return _bound_decision(parts, context, value)
+    # Keep punctuation in filenames, which the legacy Chinese command tokenizer treats
+    # as clause boundaries. Only bind operands of explicit, unquoted skip instructions.
+    if not _has_quote(value) and not _is_question_feedback(value) and not any(
+            marker in value for marker in _CONDITIONAL_MARKERS):
+        skip = re.fullmatch(r"(?:请)?(?:仅|只)?(?:取消|跳过|略过)\s*(.+?)[。！!]*", value)
+        if skip and skip[1] in ("这一步", "这步", "当前这一步") and len(context.pending_steps) > 1:
+            return _bound_decision([""], context, value)
+        if skip and (commands.action_for(skip[1]) or re.match(r"步骤\s*\w", skip[1])):
+            target = re.split(r"[，,；;]|(?:继续|接着|然后)", skip[1], maxsplit=1)[0]
+            return _bound_decision(_STEP_SPLIT.split(target), context, value)
+    decision = _decision_kind(text, context)
+    if decision.kind == INTENT_CANCEL_STEP:
+        return _bound_decision(decision.steps or (decision.step,), context, value, original=decision)
+    return decision
+
+
+def _bound_decision(parts, context, value, *, original=None):
+    available = tuple(step for step in context.plan_steps if isinstance(step, dict))
+    if not available:
+        available = tuple({"text": title} for title in context.pending_steps)
+    bindings, done = [], []
+    for part in parts:
+        matches = commands.resolve(part, available)
+        if len(matches) > 1:
+            return _ask_step(matches, value)
+        step = matches[0] if matches else {}
+        label = str(step.get("text") or step.get("title") or part or "").strip()
+        if not step and not label:
+            if original:
+                return original
+            return _ask_step(available, value)
+        if not step and not commands.action_for(label) and not original:
+            return _ask_step(available, value)
+        if ((original and part in original.done_steps)
+                or (not matches and commands.resolve(part, ({"text": t} for t in context.done_steps)))):
+            done.append(label)
+        record = commands.binding(label, step_id=step.get("id", ""))
+        if record["action"] == "export" and commands.action_for(part) == "export":
+            requested = commands.binding(part)
+            # "Skip export" applies even if the model renames the file. A filename
+            # or explicit step ID, in contrast, limits the cancellation to that output.
+            if not any(requested.get(k) for k in ("filename", "fmt", "page_id")):
+                record = commands.binding(label, step_id=step.get("id", ""), target={})
+        if record not in bindings:
+            bindings.append(record)
+    labels = tuple(b["label"] for b in bindings)
+    return IntentDecision(INTENT_CANCEL_STEP, step=labels[0], steps=labels, done_steps=tuple(done),
+                          step_done=len(done) == len(labels), reason="cancel_step", bindings=tuple(bindings))
+
+
+def _ask_step(steps, value):
+    from .language import reply_language
+    question = {"zh": "要跳过哪个步骤？请指定步骤编号或文件名。",
+                "en": "Which step should I skip? Specify its ID or filename.",
+                "de": "Welchen Schritt soll ich überspringen? Bitte ID oder Dateinamen angeben."}
+    labels = [str(s.get("id") or "") + " " + str(s.get("text") or "")[:80] for s in steps[:8]]
+    return IntentDecision(INTENT_AMBIGUOUS, ask=question[reply_language(value)] + " " + ", ".join(labels),
+                          reason="multiple_targets")
 
 
 def blank_view_request(text):
@@ -570,6 +768,10 @@ def blank_view_request(text):
     value = str(text or "").strip()
     if not value:
         return False
+    if re.search(r"\b(?:don['’]t|do not|no|not|nicht|kein\w*)\b", value, re.I):
+        return False
+    if re.search(r"\bleere[snr]?\s+(?:ansicht|seite|fenster)\b", value, re.I):
+        return True
     for clause in _SENTENCE_SPLIT.split(value):
         compact = _BLANK_VIEW_SPACES.sub("", clause.lower())
         if not compact:
@@ -607,8 +809,11 @@ _AFFIRMATIVES = frozenset({
 def has_consent(text):
     """Consent to copy the current page: an explicit copy/page mention, or a pure affirmative reply."""
     value = str(text or "").strip()
-    if not value:
+    if not value or _QUOTED.search(value) or is_negative_reply(value) or "?" in value or "？" in value:
         return False
+    if commands.phrase(value) in commands.AFFIRMATIVE | {
+            "copy this page", "copy the current page", "aktuelle seite kopieren", "kopiere diese seite"}:
+        return True
     compact_all = _raw_compact(value)
     if _strip_particles(compact_all) in _AFFIRMATIVES:
         return True
@@ -625,6 +830,8 @@ def has_consent(text):
 
 def looks_like_cancel_command(text):
     """Conservative idle safety net: a short, object-free cancel phrase must never start a task."""
+    if commands.control(text)[0] in (INTENT_STOP, INTENT_PAUSE):
+        return True
     compact = _raw_compact(text)
     if not compact or len(compact) > 16:
         return False
@@ -652,8 +859,11 @@ def has_affirmative(text):
     """User agrees to a proposed view switch: a pure affirmative reply or an explicit, unnegated,
     non-question switch phrase. Questions ("为什么要切换？") and refusals ("不能切换") are never consent."""
     value = str(text or "").strip()
-    if not value:
+    if not value or is_negative_reply(value) or _QUOTED.search(value) or "?" in value or "？" in value:
         return False
+    if commands.phrase(value) in commands.AFFIRMATIVE | {
+            "switch", "switch views", "switch to it", "open it", "wechseln", "ansicht wechseln", "öffnen"}:
+        return True
     compact_all = _raw_compact(value)
     if _is_question_feedback(value):
         return False
@@ -675,6 +885,8 @@ def is_negative_reply(text):
     value = str(text or "").strip()
     if not value:
         return False
+    if commands.phrase(value) in commands.NEGATIVE:
+        return True
     compact_all = _strip_particles(_strip_leading_fillers(_raw_compact(value)))
     if compact_all in _PURE_NEGATIVES:
         return True
@@ -685,25 +897,15 @@ def is_negative_reply(text):
     return False
 
 
-_GUARD_RULES = (
-    (("去噪", "降噪", "平滑", "滤波", "归一化", "背景扣除", "拟合"),
-     "operate_control", "control", frozenset({"denoise"})),
-    (("切片",), "create_result", "action", frozenset({"slice_xy", "slice_xz", "slice_yz"})),
-    (("裁剪",), "operate_control", "control", frozenset({"crop", "erase"})),
-    (("积分",), "run_selection_edc", None, None),
-    (("积分",), "create_result", "action", frozenset({"slice_dos", "energy_dos"})),
-    (("二阶导数", "二阶导"), "create_result", "action", frozenset({"second_derivative"})),
-    (("导出",), "export_1d", None, None),
-    (("导出",), "export_map", None, None),
-    (("色阶", "对比度", "亮度", "伽马"), "operate_control", "control",
-     frozenset({"black_level", "gamma", "white_level", "level_lock",
-                "colormap", "colormap_low", "colormap_high"})),
-    (("增强",), "operate_control", "control", frozenset({"enhancement"})),
-    (("旋转",), "operate_control", "control", frozenset({"rotation"})),
-    (("选区",), "operate_control", "control", frozenset({"selection", "remove_selection"})),
-    (("路径", "折线"), "operate_control", "control", frozenset({"path_slice"})),
-    (("复制页面",), "manage_view", "action", frozenset({"new"})),
-)
+_CONTROL_ACTIONS = {
+    "denoise": {"denoise"}, "crop": {"crop", "erase"}, "rotate": {"rotation"},
+    "levels": {"black_level", "gamma", "white_level", "level_lock", "colormap", "colormap_low", "colormap_high"},
+    "enhance": {"enhancement"}, "select": {"selection", "remove_selection"}, "path": {"path_slice"},
+}
+_RESULT_ACTIONS = {
+    "slice": {"slice_xy", "slice_xz", "slice_yz"}, "integrate": {"slice_dos", "energy_dos"},
+    "derivative": {"second_derivative"},
+}
 
 
 def _arg_value(args, *keys):
@@ -714,7 +916,7 @@ def _arg_value(args, *keys):
     return ""
 
 
-def cancelled_step_for_tool(cancelled_steps, name, args):
+def cancelled_step_for_tool(cancelled_steps, name, args, *, is_export=False):
     """Return the cancelled step label blocking this tool call, or '' when allowed."""
     if not cancelled_steps or not isinstance(name, str):
         return ""
@@ -722,20 +924,26 @@ def cancelled_step_for_tool(cancelled_steps, name, args):
         cancelled_steps = (cancelled_steps,)
     call = args if isinstance(args, dict) else {}
     tool_name = name.strip()
+    if tool_name == "run_plugin_action":
+        tool_name = _arg_value(call, "tool_id")
+    if is_export or tool_name in ("export_map", "export_1d", "builtin.export:export_page"):
+        action = "export"
+    elif tool_name == "run_selection_edc":
+        action = "integrate"
+    elif tool_name == "manage_view" and _arg_value(call, "action") in ("new", "duplicate"):
+        action = "duplicate"
+    elif tool_name == "operate_control":
+        control = _arg_value(call, "control_id", "control")
+        action = next((key for key, values in _CONTROL_ACTIONS.items() if control in values), "")
+    elif tool_name == "create_result":
+        result = _arg_value(call, "action")
+        action = next((key for key, values in _RESULT_ACTIONS.items() if result in values), "")
+    else:
+        return ""
+    if not action:
+        return ""
     for raw_step in cancelled_steps:
-        step = str(raw_step or "").strip()
-        if not step:
-            continue
-        text = _normalize_step_text(step)
-        for keywords, rule_tool, field, values in _GUARD_RULES:
-            if tool_name != rule_tool:
-                continue
-            if not any(_normalize_step_text(keyword) in text for keyword in keywords):
-                continue
-            if field is None:
-                return step
-            actual = _arg_value(call, "control_id", "control") if field == "control" \
-                else _arg_value(call, field)
-            if actual in (values or frozenset()):
-                return step
+        record = raw_step if isinstance(raw_step, dict) else commands.binding(str(raw_step or ""))
+        if record.get("action") == action and commands.matches_target(record, call):
+            return str(record.get("label") or action)
     return ""

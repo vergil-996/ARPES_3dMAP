@@ -1,6 +1,6 @@
 # 二维积分演示（integral_demo）2.0
 
-BandScope 官方外部插件（`manifest_version: 2`、`api_version: "2.0"`、`requires_app: ">=2.0.0,<3.0.0"`）。最小分析插件示例：二维结果快照 → 后台积分 → 一维结果页。
+BandScope 官方外部插件（`manifest_version: 2`、`api_version: "2.0"`、`requires_app: ">=2.3.0,<3.0.0"`）。最小分析插件示例：二维结果快照 → 后台积分 → 一维结果页。
 
 ## 行为
 

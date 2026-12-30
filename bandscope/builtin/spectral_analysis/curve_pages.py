@@ -568,8 +568,6 @@ class CurvePagesService:
         params: Mapping[str, Any],
         view: str,
     ) -> str:
-        if kind == PAGE_KIND_GENERIC_CURVES:
-            return "shared"
         context_policy = str(context.get("x_match_policy") or "").strip().lower()
         if context_policy in ("shared", "per_curve"):
             return context_policy
@@ -814,6 +812,7 @@ class CurvePagesService:
             "view": view,
             "x_axis_key": x_axis_key,
             "x_unit": x_unit,
+            "y_unit": str(context.get("y_unit") or ""),
             "e_flipped": bool(e_flipped),
             "recomputable": bool(page_recomputable),
             "x_match_policy": x_match_policy,
@@ -849,6 +848,7 @@ class CurvePagesService:
                 "view",
                 "x_axis_key",
                 "x_unit",
+                "y_unit",
                 "e_flipped",
                 "recomputable",
                 "x_match_policy",
@@ -983,6 +983,9 @@ class CurvePagesService:
                     )
 
             unit_value = "" if x_unit is None else str(x_unit).strip()
+            if (policy == "per_curve" and kind == PAGE_KIND_GENERIC_CURVES
+                    and len(changes) != len(slots) and unit_value != state.get("x_unit")):
+                return _write_failure("invalid_params", "逐线更新不允许改变全组单位，请同时更新全部横轴。")
             if policy == "per_curve" and kind in _CURVE_SPEC_KINDS:
                 base_slot = next(
                     (slot for slot in slots if slot.get("storage") == "base_curve"), None

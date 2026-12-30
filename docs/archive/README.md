@@ -2,6 +2,7 @@
 
 以下材料保留原始内容及附件，记载当时的计划、状态和命令。**它们不是当前执行指令，路径、版本和完成状态可能已过时。** 当前待办见 [交接索引](../handoffs/README.md)。
 
+- [BandScope Agent 十项极限压力测试与本地验收（2026-12-27）](bandscope-agent-extreme/implementation.md)
 - [裁剪交接（2026-09-24）](crop/CROP_HANDOFF_2026-09-24.md)
 - [UI 复查（2026-09-08）](ui/ui_review_2026-09-08.md)
 - [UI 设计稿](ui/ui_redesign_mockup.html)

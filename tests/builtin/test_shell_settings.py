@@ -110,13 +110,17 @@ class SettingsDialogTests(_AppMixin, unittest.TestCase):
         self.assertEqual(
             dialog.available_page_ids(),
             (
+                "builtin.shell:language",
                 "probe.general:main",
                 "builtin.shell:plugins",
+                "builtin.shell:storage",
                 "probe.plugin:settings",
                 "builtin.shell:providers",
             ),
         )
         # 默认选中第一个分类的第一页
+        self.assertEqual(dialog.current_page_id, "builtin.shell:language")
+        self.assertTrue(dialog.select_page("probe.general:main"))
         self.assertEqual(dialog.current_page_id, "probe.general:main")
         page = dialog.page_widget("probe.general:main")
         self.assertEqual(page.objectName(), "ProbeGeneralPage")
@@ -135,9 +139,9 @@ class SettingsDialogTests(_AppMixin, unittest.TestCase):
         self.assertTrue(dialog.select_page("anchor:settings.providers"))
         self.assertEqual(dialog.current_page_id, "builtin.shell:providers")
         self.assertTrue(dialog.select_page("anchor:settings.general"))
-        self.assertEqual(dialog.current_page_id, "probe.general:main")
+        self.assertEqual(dialog.current_page_id, "builtin.shell:language")
         self.assertFalse(dialog.select_page("anchor:settings.updates"))
-        self.assertEqual(dialog.current_page_id, "probe.general:main")
+        self.assertEqual(dialog.current_page_id, "builtin.shell:language")
         self.assertFalse(dialog.select_page("definitely-missing"))
 
         # 贡献被释放后刷新自动重建导航并移除页面
@@ -148,7 +152,7 @@ class SettingsDialogTests(_AppMixin, unittest.TestCase):
         self.assertNotIn("probe.plugin:settings", dialog.available_page_ids())
         self.assertEqual(
             dialog.available_page_ids(),
-            ("builtin.shell:plugins", "builtin.shell:providers"),
+            ("builtin.shell:language", "builtin.shell:plugins", "builtin.shell:storage", "builtin.shell:providers"),
         )
         dialog.close()
         self.app.processEvents()
@@ -194,7 +198,7 @@ class SettingsDialogTests(_AppMixin, unittest.TestCase):
     def test_open_settings_without_page_keeps_default(self):
         dialog = self.shell._open_settings_dialog("updates")
         self.app.processEvents()
-        self.assertEqual(dialog.current_page_id, "builtin.shell:plugins")
+        self.assertEqual(dialog.current_page_id, "builtin.shell:language")
         dialog.close()
         self.app.processEvents()
 
@@ -475,6 +479,40 @@ class PluginManagerPageTests(_AppMixin, unittest.TestCase):
         self.assertIn(self.backend.directory, page.location_label.text())
         dialog.close()
         self.app.processEvents()
+
+    def test_transfer_confirms_copy_and_installed_scope_reads_back_after_failure(self):
+        from unittest.mock import Mock, patch
+        from PyQt5.QtWidgets import QComboBox, QDialog
+        from bandscope.contracts.ui import CommandReceipt
+
+        self.backend.projects[0].update(version="1.0", digest="source-digest")
+        self.backend.handoff_project = Mock(return_value=CommandReceipt(True, "ok", "已复制"))
+        ranges = {"calc": dict(title="分析", scope="manual", declared="internal", legacy=True)}
+        self.backend.action_ranges = lambda pid: ranges if pid == "probe.plugin" else {}
+        self.backend.set_action_range = Mock(side_effect=OSError("无法写入"))
+        dialog, page = self._open_manager()
+        page.projects_table.selectRow(0)
+        page._confirm_handler = lambda *_: False
+        page.btn_handoff.click()
+        self.backend.handoff_project.assert_not_called()
+        page._confirm_handler = lambda *_: True
+        page.btn_handoff.click()
+        self.assertEqual(self.backend.handoff_project.call_args.args[0].digest, "source-digest")
+        button = page.findChild(QPushButton, "pluginActionAccess::probe.plugin")
+        self.assertIsNotNone(button)
+        with patch.object(QDialog, "exec_", return_value=0):
+            button.click()
+        editor = next(w for w in page.findChildren(QDialog) if w.windowTitle() == "助手权限")
+        self.assertTrue(any("沿用旧版设置" in w.text() for w in editor.findChildren(QLabel)))
+        combo = editor.findChild(QComboBox)
+        self.assertEqual(combo.count(), 2)
+        self.assertEqual(combo.currentData(), "manual")
+        combo.setCurrentIndex(1)
+        combo.activated.emit(1)
+        self.backend.set_action_range.assert_called_once_with("probe.plugin", "calc", "internal")
+        self.assertEqual(combo.currentData(), "manual")
+        self.assertIn("未更新", page.hint.text())
+        dialog.close()
 
     def test_catalog_tab_refresh_select_and_install(self):
         dialog, page = self._open_manager()

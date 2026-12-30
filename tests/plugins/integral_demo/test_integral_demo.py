@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -27,7 +28,7 @@ from plugins.integral_demo.analysis import (
     integrate_along,
     run_integral,
 )
-from plugins.integral_demo.entry import IntegralDemoPlugin, IntegralDemoRuntime
+from plugins.integral_demo.entry import PLUGIN_VERSION, IntegralDemoPlugin, IntegralDemoRuntime
 from plugins.integral_demo.panel import IntegralDemoCard
 from tests.support.plugin2_harness import HarnessKernel
 
@@ -135,6 +136,17 @@ class IntegrateTests(unittest.TestCase):
 
 
 class RunIntegralTests(unittest.TestCase):
+    def test_missing_samples_are_not_summed_or_reported_as_zero(self):
+        inputs, snapshot = make_inputs([[1., 2., 1000.], [4., np.nan, np.inf]])
+        valid = np.array([[True, True, False], [False, True, True]])
+        inputs["mask"] = valid
+        for axis, expected in (("x", [3., np.nan]), ("y", [1., 2., np.nan])):
+            with self.subTest(axis=axis):
+                result = run_integral(inputs, {"axis": axis, "chunk": 1}, _Token())
+                np.testing.assert_allclose(result["y_data"], expected)
+        self.assertEqual(snapshot.array[0, 2], 1000.)
+        self.assertTrue(valid[1, 1])
+
     def test_curve_uses_the_other_axis_and_keeps_units(self):
         inputs, snapshot = make_inputs()
         result = run_integral(inputs, {"axis": AXIS_X}, _Token())
@@ -367,6 +379,74 @@ class RuntimeTests(unittest.TestCase):
         )
         return runtime, workspace, canvas, data, compute
 
+    def test_image_and_source_orders_produce_same_integral_even_on_square_maps(self):
+        # 真值先按源的 (X,Y) 定义。两个实际入口均可能收到显式标记的页面快照。
+        for nx in (3, 4):
+            x = np.array([9., 3., 1., -6.])[:nx]
+            y = np.array([3., 1., -2.])
+            source = np.arange(nx * 3, dtype=float).reshape(nx, 3) * 3.75 + 1.75
+            for via_canvas, order in ((True, (1, 0)), (False, (0, 1)), (False, (1, 0))):
+                for masked in (True, False):
+                    valid = np.ones_like(source, dtype=bool)
+                    if masked:
+                        valid[0, 1] = False
+                        valid[-1, 0] = False
+                    values = source.transpose(order)
+                    mask = valid.transpose(order) if masked else None
+                    snapshot = replace(make_snapshot(values, x=x, y=y), mask=mask,
+                                       metadata={"array_axis_order": order})
+                    for axis, dim, coords, label, role in (
+                        ("x", 0, y, "E (eV)", "Y"), ("y", 1, x, "kx (1/Å)", "X"),
+                    ):
+                        with self.subTest(nx=nx, canvas=via_canvas, order=order, masked=masked, axis=axis):
+                            rt, ws, canvas, data, _ = self.make_runtime(snapshot=snapshot)
+                            self.addCleanup(rt.close)
+                            if not via_canvas:
+                                canvas.snapshot = None
+                            response = rt.run_analysis(axis)
+                            self.assertTrue(response["ok"], response)
+                            self.assertEqual(len(data.calls), int(not via_canvas))
+                            self.assertEqual(len(ws.created), 1)
+                            curve = ws.created[0][1]["params"]["base_curve"]
+                            np.testing.assert_allclose(curve["y_data"], np.where(valid, source, 0).sum(axis=dim))
+                            np.testing.assert_array_equal(curve["x_data"], coords)
+                            self.assertEqual(curve["xlabel"], label)
+                            self.assertEqual(curve["x_axis_key"], role)
+                            self.assertEqual(ws.focused, "page-1")
+
+    def test_legacy_source_slice_and_already_transposed_canvas(self):
+        source = np.array([[1., 2.], [10., 20.]])
+        for rendered in (False, True):
+            meta = {"slice": {"axis": "E", "index": 1}, "axes_roles": ["X", "Y"]}
+            if rendered:
+                meta["image_order"] = "yx"
+                meta["array_axis_order"] = (0, 1)
+            snapshot = replace(make_snapshot(source.T if rendered else source), metadata=meta)
+            rt, ws, canvas, _, _ = self.make_runtime(snapshot=snapshot)
+            self.addCleanup(rt.close)
+            if not rendered:
+                canvas.snapshot = None
+            self.assertTrue(rt.run_analysis("x")["ok"])
+            self.assertEqual(ws.created[0][1]["params"]["base_curve"]["y_data"], [11., 22.])
+
+    def test_invalid_order_shape_or_mask_rejected_before_submit(self):
+        base = make_snapshot()
+        for snapshot in (
+            replace(base, metadata={"array_axis_order": (1, 1)}),
+            replace(base, metadata={"array_axis_order": (0, 1)}),
+            replace(base, metadata={"array_axis_order": (True, False)}),
+            replace(base, mask=np.ones((3, 2), dtype=bool)),
+            replace(base, axes=(replace(base.axes[0], values=np.arange(6)), base.axes[1])),
+            replace(base, axes=(replace(base.axes[0], values=np.array([0., np.nan, 4.])), base.axes[1])),
+        ):
+            rt, ws, _, _, compute = self.make_runtime(snapshot=snapshot)
+            self.addCleanup(rt.close)
+            response = rt.run_analysis("x")
+            self.assertFalse(response["ok"])
+            self.assertEqual(response["code"], "invalid_params")
+            self.assertFalse(compute.submitted)
+            self.assertFalse(ws.created)
+
     def test_run_analysis_registers_page_without_stealing_focus(self):
         runtime, workspace, canvas, data, compute = self.make_runtime()
         card = IntegralDemoCard(None, runtime)
@@ -466,9 +546,10 @@ class PluginTests(unittest.TestCase):
             )
         )
         self.assertEqual(manifest["manifest_version"], 2)
-        self.assertEqual(manifest["version"], "2.0.0")
+        self.assertEqual(manifest["version"], "2.0.2")
+        self.assertEqual(manifest["version"], PLUGIN_VERSION)
         self.assertEqual(manifest["api_version"], "2.0")
-        self.assertEqual(manifest["requires_app"], ">=2.0.0,<3.0.0")
+        self.assertEqual(manifest["requires_app"], ">=2.3.0,<3.0.0")
         self.assertEqual(manifest["contributes"]["ui_slots"], ["integral_demo:card"])
         self.assertEqual(
             set(manifest["contributes"]["agent_tools"]),
@@ -479,7 +560,7 @@ class PluginTests(unittest.TestCase):
     def test_harness_activation_state_and_release(self):
         kernel = HarnessKernel()
         plugin = IntegralDemoPlugin()
-        instance = kernel.activate(plugin, plugin_id="integral_demo", version="2.0.0")
+        instance = kernel.activate(plugin, plugin_id="integral_demo", version=PLUGIN_VERSION)
         try:
             slots = [
                 getattr(item, "item_id", "")

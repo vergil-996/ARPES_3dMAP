@@ -171,10 +171,18 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Frozen bundle audit failed" }
           $exe = (Resolve-Path "dist/$name/$name.exe").Path
           $root = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString()))
-          $env:BANDSCOPE_EXTENSION_ROOT = $root.FullName
+          $data = (New-Item -ItemType Directory -Path (Join-Path $root.FullName "empty data")).FullName
+          $env:TMPDIR = $env:TEMP = $env:TMP = (New-Item -ItemType Directory -Path (Join-Path $root.FullName "tmp")).FullName
+          $env:APPDATA = (New-Item -ItemType Directory -Path (Join-Path $root.FullName "roaming")).FullName
+          $env:LOCALAPPDATA = (New-Item -ItemType Directory -Path (Join-Path $root.FullName "local")).FullName
+          $env:MPLCONFIGDIR = Join-Path $root.FullName "mpl"
+          $env:CUPY_CACHE_DIR = Join-Path $root.FullName "cupy"
+          $env:BANDSCOPE_EXTENSION_ROOT = $data
+          $env:BANDSCOPE_AGENT_CREDENTIAL_PREFIX = "BandScopeTests/$($root.Name)/ModelAPI"
+          Remove-Item Env:PYTHONPATH,Env:PYTHONHOME -ErrorAction SilentlyContinue
           $rule = New-NetFirewallRule -DisplayName "BandScope offline smoke" -Program $exe -Direction Outbound -Action Block
           try {
-            python -c "import subprocess, sys; subprocess.run([sys.argv[1], '--smoke', '--data-root', sys.argv[2]], cwd=sys.argv[2], timeout=120, check=True)" $exe $root.FullName
+            python -c "import os, pathlib, subprocess, sys, tempfile; assert pathlib.Path(tempfile.gettempdir()).samefile(os.environ['TMPDIR']); subprocess.run([sys.argv[1], '--smoke', '--data-root', sys.argv[2]], cwd=sys.argv[2], timeout=120, check=True)" $exe $data
             if ($LASTEXITCODE -ne 0) { throw "Frozen first boot failed" }
           } finally {
             $rule | Remove-NetFirewallRule
@@ -187,6 +195,11 @@ jobs:
       - name: Compile installer
         shell: pwsh
         run: |
+          # The previous smoke test ran the exact tree Inno is about to package.
+          $flavor = "${{ matrix.flavor }}".ToLowerInvariant()
+          $name = if ($flavor -eq "cpu") { "BandScope" } else { "BandScope_NVIDIA" }
+          python scripts/validation/qa_wave6/qa6/frozen_static_check.py --dist-dir "dist/$name" --flavor $flavor
+          if ($LASTEXITCODE -ne 0) { throw "Frozen bundle audit failed after smoke" }
           $version = (python -c "from bandscope.app_metadata import APP_VERSION; print(APP_VERSION)").Trim()
           $iscc = (Get-Command ISCC.exe -ErrorAction SilentlyContinue).Source
           if (-not $iscc) {

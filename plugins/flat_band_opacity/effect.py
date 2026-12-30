@@ -317,7 +317,7 @@ class EffectState:
         return band
 
 
-def preset_unit_mismatch(state_preset: Mapping[str, Any], axis) -> Optional[str]:
+def preset_unit_mismatch(state_preset: Mapping[str, Any], axis, *, translate=str.format) -> Optional[str]:
     """导入预设时比较单位与坐标来源；返回提示文本，一致时返回 ``None``。
 
     预设里没有记录坐标信息时不提示——没有可比对的依据，不是不一致。
@@ -331,12 +331,13 @@ def preset_unit_mismatch(state_preset: Mapping[str, Any], axis) -> Optional[str]
     recorded_unit = recorded.get("unit")
 
     if recorded_source and recorded_source != current_source:
-        return (
-            f"预设记录的是 {recorded_source} 坐标，当前显示的是 {current_source}；"
-            "峰位按原样保留，不做换算。"
+        return translate(
+            "预设记录的是 {saved} 坐标，当前显示的是 {current}；峰位按原样保留，不做换算。",
+            saved=recorded_source, current=current_source,
         )
     if (recorded_unit or None) != (current_unit or None):
-        left = recorded_unit or "无单位"
-        right = current_unit or "无单位"
-        return f"预设记录的单位是 {left}，当前是 {right}；峰位按原样保留，不做换算。"
+        return translate(
+            "预设记录的单位是 {saved}，当前是 {current}；峰位按原样保留，不做换算。",
+            saved=recorded_unit or translate("无单位"), current=current_unit or translate("无单位"),
+        )
     return None

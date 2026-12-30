@@ -203,6 +203,7 @@ class SpectralRuntime:
         self._shell = shell
         self._logger = getattr(ctx, "logger", None)
         self._closed = False
+        self.analysis_tasks = None
         self.curve_clipboard: Optional[Dict[str, Any]] = None
         self.events: list = []
         self._context_menu_payload: Optional[Dict[str, Any]] = None
@@ -225,6 +226,9 @@ class SpectralRuntime:
 
     def deactivate(self) -> None:
         self._closed = True
+        if self.analysis_tasks is not None:
+            self.analysis_tasks.close()
+            self.analysis_tasks = None
         self.curve_clipboard = None
         self._context_menu_payload = None
         self._ctx = None
@@ -412,7 +416,7 @@ class SpectralRuntime:
         if workspace is None:
             return None
         try:
-            if page_id:
+            if page_id is not None:
                 return workspace.get_page(str(page_id))
             return workspace.active_page()
         except Exception:
@@ -555,7 +559,7 @@ class SpectralRuntime:
         view_id = self._view_id_for_page(page)
         kwargs = {"view_id": view_id} if view_id else {}
         try:
-            receipt = shell.execute_command(SELECTION_COMMAND_LIST, **kwargs)
+            receipt = shell.execute_command(SELECTION_COMMAND_LIST, page_id=page_id, **kwargs)
         except Exception:
             return []
         if not getattr(receipt, "ok", False):
@@ -573,6 +577,8 @@ class SpectralRuntime:
             if not isinstance(entry, Mapping) or entry.get("selection") is None:
                 continue
             item = dict(entry)
+            if "revision" in result:
+                item["selection_revision"] = result["revision"]
             item["active"] = bool(
                 active_id is not None
                 and str(item.get("selection_id", "")) == str(active_id)
@@ -1872,18 +1878,28 @@ class SpectralRuntime:
         page = self._resolve_page(page_id)
         if page is None:
             return {"ok": False, "code": "page_not_found", "message": "找不到目标曲线页。"}
+        params = page_params(page)
+        policy = str(params.get("x_match_policy") or "shared")
+        curve_kind = canonical_kind(getattr(page, "page_kind", ""))
         try:
-            curve_kind, base_curve, overlays = self._curve_group(page)
+            if curve_kind in (PAGE_KIND_GENERIC_CURVE, PAGE_KIND_GENERIC_CURVES):
+                if curve_kind == PAGE_KIND_GENERIC_CURVE:
+                    context = contexts.build_generic_curve_context(page, self._data, ctx=self._ctx)
+                else:
+                    context = contexts.build_generic_curves_context(page, ctx=self._ctx)
+                context = self._apply_page_denoise(str(page.page_id), context)
+                policy = str(context.get("x_match_policy") or policy)
+                axes = {key: context.get(key, "") for key in ("xlabel", "x_axis_key", "x_unit", "y_unit")}
+                all_curves = [{**axes, **item} for item in context.get("curves", [context])]
+            else:
+                curve_kind, base_curve, overlays = self._curve_group(page)
+                all_curves = [base_curve, *overlays]
         except ValueError as exc:
             return {"ok": False, "code": "invalid_params", "message": str(exc)}
-        all_curves = [base_curve, *overlays]
         summaries: List[Dict[str, Any]] = []
         for idx, curve in enumerate(all_curves, 1):
-            x_arr = np.asarray(curve.get("x_data") or [], dtype=np.float64).reshape(-1)
-            y_arr = np.asarray(
-                [np.nan if v is None else v for v in (curve.get("y_data") or [])],
-                dtype=np.float64,
-            ).reshape(-1)
+            x_arr = np.asarray(curve.get("x_data", ()), dtype=np.float64).reshape(-1)
+            y_arr = np.asarray(curve.get("y_data", ()), dtype=np.float64).reshape(-1)
             finite = np.isfinite(x_arr) & np.isfinite(y_arr) if x_arr.size == y_arr.size else np.zeros(0, dtype=bool)
             peak = None
             x_range = None
@@ -1900,19 +1916,21 @@ class SpectralRuntime:
                 "label": str(curve.get("label") or curve.get("title") or f"Curve {idx}"),
                 "xlabel": str(curve.get("xlabel") or ""),
                 "x_axis_key": str(curve.get("x_axis_key") or ""),
+                "x_unit": str(curve.get("x_unit") or ""),
+                "y_unit": str(curve.get("y_unit") or ""),
                 "point_count": int(np.count_nonzero(finite)),
+                "missing_count": int(x_arr.size - np.count_nonzero(finite)),
                 "x_range": x_range,
                 "y_range": y_range,
                 "peak": peak,
             })
-        params = page_params(page)
         return {
             "ok": True,
             "code": "ok",
             "page_id": str(getattr(page, "page_id", "") or ""),
             "page_kind": str(getattr(page, "page_kind", "") or ""),
             "curve_kind": curve_kind,
-            "x_match_policy": str(params.get("x_match_policy") or "shared"),
+            "x_match_policy": policy,
             "curve_count": len(summaries),
             "curves": summaries,
         }
@@ -2060,18 +2078,49 @@ class SpectralRuntime:
             return _fail(ErrorCode.ACTIVATION_FAILED, f"创建页面失败：{exc}")
 
     # ------------------------------------------------------------------ 外部能谱分析扩展目录
+    def analysis_command(self, operation: str, **kwargs) -> Dict[str, Any]:
+        """菜单、普通插件及获准的 Agent 工具共享同一受控入口。"""
+        if self._closed or self.analysis_tasks is None:
+            return {"ok": False, "code": ErrorCode.STALE_INSTANCE.value, "message": "能谱组件已停用。"}
+        tasks = self.analysis_tasks
+        if operation == "discover_external_analyses":
+            pid = kwargs.get("page_id")
+            page = self._resolve_page(pid)
+            if page is None:
+                return {"ok": False, "code": ErrorCode.PAGE_NOT_FOUND.value, "message": "找不到分析页面。"}
+            return {"ok": True, "code": "ok", "page_id": page.page_id,
+                    "analyses": list(self.discover_external_analyses(page.page_id))}
+        if operation in ("get_analysis_task", "cancel_analysis_task"):
+            return tasks.lookup(kwargs.get("task_id"), cancel=operation == "cancel_analysis_task")
+        if operation == "run_external_analysis":
+            page = self._resolve_page(kwargs.get("page_id"))
+            if page is None:
+                return {"ok": False, "code": ErrorCode.PAGE_NOT_FOUND.value, "message": "找不到分析页面。"}
+            return self.analysis_catalog.run_analysis(
+                kwargs.get("analysis_id"), page.page_id, params=kwargs.get("params"),
+                workspace=self._workspace, data=self._data, submit=tasks.submit,
+                open_view=kwargs.get("open_view", True), activate=kwargs.get("activate", True),
+            )
+        if operation == "recompute_external_analysis":
+            return self.analysis_catalog.recompute_analysis_page(
+                kwargs.get("result_page_id"), params_override=kwargs.get("params_override"),
+                mode=kwargs.get("mode", "original"), workspace=self._workspace, data=self._data,
+                submit=tasks.submit,
+            )
+        return {"ok": False, "code": ErrorCode.INVALID_PARAMS.value, "message": "未知能谱操作。"}
+
     def discover_external_analyses(self, page_id: Optional[str] = None) -> tuple:
         catalog = getattr(self, "analysis_catalog", None)
         if catalog is None:
             return ()
         pid = str(page_id or "")
-        if not pid and self._workspace is not None:
+        if page_id is None and self._workspace is not None:
             try:
                 active = self._workspace.active_page()
                 pid = str(getattr(active, "page_id", "") or "")
             except Exception:
                 pid = ""
-        return catalog.discover_for_page(pid, workspace=self._workspace)
+        return catalog.discover_for_page(pid, workspace=self._workspace, data=self._data)
 
     def run_external_analysis(
         self,
@@ -2086,7 +2135,7 @@ class SpectralRuntime:
         if catalog is None:
             return {"ok": False, "code": ErrorCode.PLUGIN_PROVIDER_MISSING.value, "message": "外部能谱分析目录未初始化。"}
         pid = str(page_id or "")
-        if not pid and self._workspace is not None:
+        if page_id is None and self._workspace is not None:
             active = self._workspace.active_page()
             pid = str(getattr(active, "page_id", "") or "")
         return catalog.run_analysis(

@@ -369,7 +369,9 @@ def commit_staged_output(stage_root, blend_path, overwrite=False) -> BlenderExpo
             except OSError as exc:
                 rollback_errors.append(str(exc))
         if rollback_errors:
-            raise BlenderExportError("提交失败且回滚未完整执行：" + "; ".join(rollback_errors)) from None
+            raise BlenderExportError(
+                f"提交失败且回滚未完整执行，恢复目录为 {backup_root}。" + "；".join(rollback_errors)
+            ) from None
         raise
     return BlenderExportResult(blend_path, assets_path, report)
 

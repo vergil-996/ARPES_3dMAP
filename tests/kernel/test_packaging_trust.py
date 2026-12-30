@@ -12,6 +12,27 @@ from bandscope.kernel import packaging, trust
 from tests.kernel._fixtures import write_legacy_plugin, write_plugin
 
 
+class ScopePackageTests(unittest.TestCase):
+    def test_rebuilding_unmarked_actions_does_not_silently_opt_in(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        project = make_project(root)
+        path = project / "plugin.json"
+        source = json.loads(path.read_text(encoding="utf-8"))
+        source["contributes"] = {"agent_tools": ["p.pack:calc"]}
+        path.write_text(json.dumps(source), encoding="utf-8")
+        original = path.read_bytes()
+        built = packaging.build_package(project, root / "out")
+        verified = packaging.verify_archive(built.path)
+        self.assertEqual(verified.manifest.action_access_version, 1)
+        self.assertEqual(verified.manifest.action_access, {})
+        self.assertEqual(verified.manifest.contributes.agent_tools, ("p.pack:calc",))
+        self.assertEqual(path.read_bytes(), original)
+        with self.assertRaises(packaging.PackagingError):
+            packaging.verify_archive(built.path, app_version="2.2.2")
+        legacy = packaging.build_package(project, root / "older", app_version="2.2.2")
+        self.assertEqual(packaging.verify_archive(legacy.path).manifest.action_access_version, 0)
+
+
 def make_project(tmp: Path, plugin_id: str = "p.pack") -> Path:
     return write_plugin(
         tmp / "projects",

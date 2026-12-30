@@ -95,8 +95,21 @@ def display_map(snapshot):
     if snapshot.kind is not DataKind.MAP_2D:
         return snapshot
     meta = snapshot.metadata or {}
-    if not meta.get("slice") or not meta.get("axes_roles") or meta.get("image_order") == "yx":
+    if snapshot.mask is not None and snapshot.mask.shape != snapshot.array.shape:
+        raise ValueError("二维地图掩膜形状必须与数值一致")
+    order = meta.get("array_axis_order")
+    if order is not None and (not isinstance(order, (tuple, list))
+                              or any(type(i) is not int for i in order)
+                              or tuple(order) not in ((0, 1), (1, 0))):
+        raise ValueError("二维快照的 array_axis_order 必须是 (0, 1) 或 (1, 0)")
+    if order is not None and tuple(order) == (1, 0):
         return snapshot
-    image = snapshot.array.T
-    return replace(snapshot, array=image, mask=None if snapshot.mask is None else snapshot.mask.T,
-                   metadata={**meta, "image_order": "yx", "result_shape": tuple(image.shape)})
+    # 兼容自行转置并保留了源切片元数据的旧页型。等长轴不能靠形状推断。
+    transpose = meta.get("image_order") != "yx" and (
+        order is not None or bool(meta.get("slice") and meta.get("axes_roles"))
+    )
+    image = snapshot.array.T if transpose else snapshot.array
+    mask = snapshot.mask.T if transpose and snapshot.mask is not None else snapshot.mask
+    return replace(snapshot, array=image, mask=mask, metadata={
+        **meta, "image_order": "yx", "array_axis_order": (1, 0), "result_shape": tuple(image.shape),
+    })

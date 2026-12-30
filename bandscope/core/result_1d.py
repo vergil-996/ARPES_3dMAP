@@ -631,7 +631,7 @@ def curves_export_layout(context) -> str:
 
     - ``view == "1d"``：单曲线 ``LAYOUT_SINGLE``；
     - ``curve_group``：通用曲线组，各曲线横坐标一致时 ``LAYOUT_CURVES``；
-    - 比较页（曲线 ``curve_kind`` 与来源语义一致）：EDC 来源 ``per_curve`` 走
+    - 比较页（曲线 ``curve_kind`` 与来源语义一致）：``per_curve`` 走
       ``LAYOUT_INDEXED``，``shared`` 且各曲线横坐标完全一致时 ``LAYOUT_CURVES``；
     - 其余多曲线（如对数页）：EDC 来源走 ``LAYOUT_INDEXED``，否则不支持。
     """
@@ -663,16 +663,10 @@ def curves_export_layout(context) -> str:
         if curve.get("curve_kind")
     }
     if source_kind and curve_kinds == {source_kind}:
-        if source_kind in _EDC_SOURCE_KINDS:
-            if policy == "per_curve":
-                return LAYOUT_INDEXED
-            if policy == "shared":
-                first = xs[0]
-                shared = all(
-                    x.size == first.size and bool(np.array_equal(x, first))
-                    for x in xs
-                )
-                return LAYOUT_CURVES if shared else LAYOUT_UNSUPPORTED
+        if policy == "per_curve":
+            return LAYOUT_INDEXED
+        if policy == "shared" and all(np.array_equal(x, xs[0]) for x in xs):
+            return LAYOUT_CURVES
         return LAYOUT_UNSUPPORTED
     if source_kind in _EDC_SOURCE_KINDS:
         return LAYOUT_INDEXED

@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 """「二维积分演示」的纯数值部分（2.0 协议）。
 
-``DataSnapshot`` 的二维快照数组按契约形状是 ``(ny, nx)``，``axes = (x_axis, y_axis)``：
+二维快照 ``axes = (x_axis, y_axis)``。按 ``array_axis_order`` 将数据和有效掩膜
+一起转成图像行列顺序 ``(ny, nx)``，不从方阵形状推断轴序。
 
 - ``axis == "x"``：沿 x 轴求和（对列求和），得到沿 y 轴变化的曲线；
 - ``axis == "y"``：沿 y 轴求和（对行求和），得到沿 x 轴变化的曲线。
@@ -36,7 +37,37 @@ def axis_text(label: str, unit: str) -> str:
     return label_text or unit_text
 
 
-def integrate_along(data, axis: str, *, cancel: Optional[Any] = None, chunk: int = CHUNK) -> np.ndarray:
+def map_arrays(inputs: Mapping[str, Any]) -> Tuple[np.ndarray, Optional[np.ndarray]]:
+    """用快照各维对应的轴下标解释数组，返回图像顺序的输入视图。"""
+    data = np.asarray(inputs.get("data"))
+    order = inputs.get("array_axis_order", (1, 0))
+    if (
+        not isinstance(order, (tuple, list))
+        or any(type(i) is not int for i in order)
+        or tuple(order) not in ((0, 1), (1, 0))
+    ):
+        raise ValueError("二维快照的 array_axis_order 必须是 (0, 1) 或 (1, 0)。")
+    mask = inputs.get("mask")
+    if mask is not None:
+        mask = np.asarray(mask)
+        if mask.shape != data.shape:
+            raise ValueError("有效掩膜形状必须与二维数组一致。")
+    if tuple(order) == (0, 1):
+        data = data.T
+        if mask is not None:
+            mask = mask.T
+    x, y = (np.asarray(inputs.get(key), dtype=float) for key in ("x_values", "y_values"))
+    if x.ndim != 1 or y.ndim != 1 or not np.isfinite(x).all() or not np.isfinite(y).all():
+        raise ValueError("二维图像需要两条有限的一维坐标轴。")
+    ny, nx = y.size, x.size
+    if not nx or not ny or data.shape != (ny, nx):
+        raise ValueError(f"二维图像形状 {data.shape} 与坐标长度 ({ny}, {nx}) 不一致。")
+    return data, mask
+
+
+def integrate_along(
+    data, axis: str, *, mask: Optional[np.ndarray] = None, cancel: Optional[Any] = None, chunk: int = CHUNK
+) -> np.ndarray:
     """沿 ``axis`` 对二维数组求和；每个分块前检查一次取消。
 
     输入数组形状为 ``(ny, nx)``。分块内使用 NumPy 自己的成对求和，常见二维结果
@@ -45,24 +76,31 @@ def integrate_along(data, axis: str, *, cancel: Optional[Any] = None, chunk: int
     values = np.asarray(data, dtype=np.float64)
     if values.ndim != 2:
         raise ValueError("演示插件只处理二维数组。")
-    step = max(1, int(chunk))
-    if axis == AXIS_X:
-        totals = np.zeros(values.shape[0], dtype=np.float64)
-        for start in range(0, values.shape[0], step):
-            if cancel is not None:
-                cancel.raise_if_cancelled()
-            stop = min(start + step, values.shape[0])
-            totals[start:stop] += values[start:stop, :].sum(axis=1)
-        return totals
+    if axis not in AXIS_CHOICES:
+        raise ValueError(f"未知的积分方向：{axis!r}")
+    if mask is not None:
+        mask = np.asarray(mask, dtype=bool)
+        if mask.shape != values.shape:
+            raise ValueError("有效掩膜形状必须与二维数组一致。")
     if axis == AXIS_Y:
-        totals = np.zeros(values.shape[1], dtype=np.float64)
-        for start in range(0, values.shape[1], step):
-            if cancel is not None:
-                cancel.raise_if_cancelled()
-            stop = min(start + step, values.shape[1])
-            totals[start:stop] += values[:, start:stop].sum(axis=0)
-        return totals
-    raise ValueError(f"未知的积分方向：{axis!r}")
+        values = values.T
+        if mask is not None:
+            mask = mask.T
+    step = max(1, int(chunk))
+    totals = np.empty(values.shape[0], dtype=np.float64)
+    for start in range(0, values.shape[0], step):
+        if cancel is not None:
+            cancel.raise_if_cancelled()
+        rows = slice(start, start + step)
+        block = values[rows]
+        valid = np.isfinite(block)
+        if mask is not None:
+            valid &= mask[rows]
+        summed = block.sum(axis=1, where=valid)
+        # 保留缺测点的位置，不能把没有任何有效样本的整条线画成零强度。
+        summed[~valid.any(axis=1)] = np.nan
+        totals[rows] = summed
+    return totals
 
 
 def curve_spec(axis: str, inputs: Mapping[str, Any]) -> Tuple[str, str, str, str, str, str]:
@@ -95,13 +133,11 @@ def run_integral(inputs: Mapping[str, Any], params: Mapping[str, Any], cancel: A
     axis = str((params or {}).get("axis") or AXIS_X).strip().lower()
     if axis not in AXIS_CHOICES:
         raise ValueError(f"未知的积分方向：{axis!r}")
-    data = np.asarray((inputs or {}).get("data"), dtype=np.float64)
-    if data.ndim != 2:
-        raise ValueError("演示插件只处理二维数组。")
+    data, mask = map_arrays(inputs)
     chunk = int((params or {}).get("chunk") or CHUNK)
     if cancel is not None:
         cancel.raise_if_cancelled()
-    totals = integrate_along(data, axis, cancel=cancel, chunk=chunk)
+    totals = integrate_along(data, axis, mask=mask, cancel=cancel, chunk=chunk)
     if cancel is not None:
         cancel.raise_if_cancelled()
     if progress is not None:
@@ -130,7 +166,8 @@ def run_integral(inputs: Mapping[str, Any], params: Mapping[str, Any], cancel: A
         "chunk": int(chunk),
         "source_page": str((inputs or {}).get("page_id") or ""),
         "data_generation": int((inputs or {}).get("data_generation") or 0),
-        "source_shape": [int(data.shape[0]), int(data.shape[1])],
+        "source_shape": list(np.shape(inputs["data"])),
+        "array_axis_order": list(inputs.get("array_axis_order", (1, 0))),
     }
 
 
@@ -147,7 +184,7 @@ def build_generic_curve_params(result: Mapping[str, Any]) -> Dict[str, Any]:
         "curve_id": "main",
         "title": title,
         "source_title": source_title,
-        "label": title,
+        "label": f"{source_title} (integrated along {result.get('axis') or AXIS_X})",
         "xlabel": str(result.get("xlabel") or ""),
         "x_axis_key": str(result.get("x_axis_key") or ""),
         "x_data": [float(value) for value in x_values],
@@ -162,6 +199,7 @@ def build_generic_curve_params(result: Mapping[str, Any]) -> Dict[str, Any]:
             "source_page": str(result.get("source_page") or ""),
             "source_title": source_title,
             "source_shape": list(result.get("source_shape") or []),
+            "array_axis_order": list(result.get("array_axis_order", (1, 0))),
             "data_generation": int(result.get("data_generation") or 0),
         },
     }

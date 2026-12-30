@@ -49,7 +49,8 @@
   ],
   "contributes": {
     "ui_slots": [
-      "canvas.context_menu"
+      "canvas.context_menu",
+      "page_tree.context_menu"
     ],
     "page_types": [],
     "canvas_tools": [],

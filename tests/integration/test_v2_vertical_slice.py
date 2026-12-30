@@ -5,7 +5,7 @@
 1. 微内核启动与五个 Wave 1 核心服务健康；
 2. 合成 4D 数据三口径只读抓取与数值差异；
 3. 3D/2D 页面挂载、叠加层与 E 翻转 + Z 旋转物理坐标；
-4. Level 1 空视图槽与 6 格上限；
+4. Level 1 空视图槽、资源不足保护与多视图扩容；
 5. 复制页面显示状态独立与只读输入共享；
 6. 临时外部插件自定义页与去噪卡片后槽位、停用零残留；
 7. 核心提供者启动异常 / 遗留哨兵 / 运行期致命错误回退与切换门禁；
@@ -23,6 +23,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("MPLBACKEND", "Agg")
@@ -56,7 +57,6 @@ from bandscope.contracts.services import (
     EXT_SETTINGS_PAGES,
     EXT_SHELL_REGIONS,
     EXT_UI_SLOTS,
-    MAX_VIEWS,
     ViewState,
 )
 from bandscope.kernel import discovery
@@ -632,18 +632,93 @@ class Wave1VerticalSliceTests(_SliceCase):
         self.assertIsNone(empty_record.page_id)
         self.assertEqual([page.page_id for page in workspace.list_pages()], pages_before)
 
-        while len(workspace.list_views()) < MAX_VIEWS:
-            added = workspace.open_empty_view(activate=False)
-            self.assertTrue(added.ok, added.message)
-        self.assertEqual(len(workspace.list_views()), MAX_VIEWS)
+        # 在仅有两个视图时拒绝新增，证明资源保护与视图数量无关。
+        self.assertEqual(len(workspace.list_views()), 2)
         view_ids_at_limit = [view.view_id for view in workspace.list_views()]
-        limit_receipt = workspace.open_empty_view(activate=True)
+        with mock.patch.object(workspace, "_view_admission", return_value=False) as deny:
+            limit_receipt = workspace.open_empty_view(activate=True)
+        deny.assert_called_once()
+        self.assertEqual(deny.call_args.args[0]["operation"], "open_empty")
+        self.assertEqual(deny.call_args.args[0]["view_count"], 2)
         self.assertFalse(limit_receipt.ok)
         self.assertEqual(limit_receipt.code, ErrorCode.VIEW_LIMIT.value)
+        self.assertFalse(limit_receipt.view_opened)
+        self.assertFalse(limit_receipt.focused)
+        self.assertEqual(workspace.list_views(), views)
         self.assertEqual([view.view_id for view in workspace.list_views()], view_ids_at_limit)
         bound_view = next(v for v in workspace.list_views() if v.view_id == page_receipt.view_id)
         self.assertEqual(bound_view.page_id, page_receipt.page_id)
         self.assertEqual([page.page_id for page in workspace.list_pages()], pages_before)
+        recovered = workspace.open_empty_view(activate=False)
+        self.assertTrue(recovered.ok, recovered.message)
+        self.assertEqual(workspace.active_view().view_id, empty_receipt.view_id)
+        self.assertEqual(
+            [view.view_id for view in workspace.list_views()], view_ids_at_limit + [recovered.view_id]
+        )
+
+    def test_04_expansion_preserves_thirteen_rendered_slices_and_bindings(self):
+        runtime, receipt = self.boot_real_runtime()
+        self.assertTrue(receipt.ok, receipt.to_dict())
+        window = runtime.services.lookup(CORE_SHELL)._ensure_window_raw()
+        window.resize(1280, 800)
+        window.show()
+        process_events(self.app)
+        data = runtime.services.lookup(CORE_DATA)
+        workspace = runtime.services.lookup(CORE_WORKSPACE)
+        canvas = runtime.services.lookup(CORE_CANVAS)
+        fixture = write_synthetic_4d(self.tmp_root / "synthetic_4d.npz")
+        loaded = data.load_source(fixture["path"], display_name="合成 4D")
+        self.assertTrue(loaded.ok, loaded.message)
+        self.activate_slice_pages(runtime)
+
+        # 每格对应唯一的帧和能量切片，按原始 NPZ 数组核对画布，避免只扩充视图记录。
+        expected = {}
+        for index in range(13):
+            frame, energy = divmod(index, fixture["data"].shape[2])
+            opened = workspace.create_page(
+                "probe:map2d",
+                source_id=loaded.source_id,
+                params={"frame_index": frame, "slice_axis": "E", "slice_index": energy},
+                open_view=True,
+                activate=True,
+            )
+            self.assertTrue(opened.ok, opened.message)
+            self.assertTrue(opened.page_registered)
+            self.assertTrue(opened.view_opened)
+            self.assertNotIn(opened.view_id, expected)
+            expected[opened.view_id] = (opened.page_id, fixture["data"][:, :, energy, frame].T)
+            if index + 1 in (7, 13):
+                process_events(self.app)
+                self.assertEqual(workspace.active_view().view_id, opened.view_id)
+                self.assertEqual(workspace._view_grid.visible_view_ids(), list(expected))
+                self.assertCountEqual(canvas.attached_views(), expected.keys())
+                views = workspace.list_views()
+                self.assertEqual([v.slot_index for v in views], list(range(index + 1)))
+                self.assertEqual([v.view_id for v in views], list(expected))
+                for view in views:
+                    page_id, pixels = expected[view.view_id]
+                    self.assertEqual(view.page_id, page_id)
+                    self.assertEqual(view.view_state, ViewState.BOUND)
+                    self.assertIsNotNone(workspace._view_grid.view_body_rect(view.view_id))
+                    snapshot = canvas.capture_view_snapshot(view.view_id)
+                    self.assertIsNotNone(snapshot)
+                    np.testing.assert_array_equal(snapshot.array, pixels)
+
+        order = list(expected)
+        first, last = order[0], order[-1]
+        self.assertTrue(workspace.swap_views(first, last).ok)
+        order[0], order[-1] = last, first
+        self.assertEqual(workspace._view_grid.view_ids(), order)
+        self.assertTrue(workspace.close_view(last).ok)
+        self.assertNotIn(last, canvas.attached_views())
+        page_id, pixels = expected[last]
+        self.assertIsNotNone(workspace.get_page(page_id))
+        reopened = workspace.open_page_in_new_view(page_id)
+        self.assertTrue(reopened.ok, reopened.message)
+        self.assertTrue(reopened.view_opened)
+        self.assertEqual(workspace._view_grid.visible_view_ids(), order[1:] + [reopened.view_id])
+        self.assertEqual(workspace.active_view().page_id, page_id)
+        np.testing.assert_array_equal(canvas.capture_view_snapshot(reopened.view_id).array, pixels)
 
     def test_05_duplicate_page_independent_display_shared_readonly(self):
         runtime, _receipt = self.boot_real_runtime()
@@ -1591,22 +1666,41 @@ class Wave1VerticalSliceTests(_SliceCase):
             origin=PluginOrigin.LOCAL_UNSIGNED,
         )
         self.assertTrue(instance.active)
-        page_receipt = workspace.create_page(
-            "probe:broken3d",
-            source_id=load_receipt.source_id,
-            params={"frame_index": 0},
-            open_view=True,
-            activate=True,
-        )
-        self.assertTrue(page_receipt.ok, page_receipt.message)
-        view_id = page_receipt.view_id
-        self.assertIn(view_id, canvas.attached_views())
-        attached = canvas._views[view_id]
+        # 首帧失败要回收挂载。在真正卸载前保留错误证据，不要求坏视图继续占位。
+        observations = []
+        detach = canvas.detach_view
+
+        def observe_detach(view_id, **kwargs):
+            observations.append((canvas.attached_views(), canvas._views[view_id]))
+            return detach(view_id, **kwargs)
+
+        with mock.patch.object(canvas, "detach_view", side_effect=observe_detach):
+            page_receipt = workspace.create_page(
+                "probe:broken3d",
+                source_id=load_receipt.source_id,
+                params={"frame_index": 0},
+                open_view=True,
+                activate=True,
+            )
+        self.assertFalse(page_receipt.ok)
+        self.assertEqual(page_receipt.code, ErrorCode.SURFACE_UNAVAILABLE.value)
+        self.assertIn("probe 3d render model failed", page_receipt.message)
+        self.assertTrue(page_receipt.page_registered)
+        self.assertIsNotNone(workspace.get_page(page_receipt.page_id))
+        self.assertFalse(page_receipt.view_opened)
+        self.assertIsNone(page_receipt.view_id)
+        self.assertEqual(len(observations), 1)
+        attached_ids, attached = observations[0]
+        self.assertIn(attached.view_id, attached_ids)
+        self.assertEqual(attached.page.page_id, page_receipt.page_id)
         self.assertEqual(attached.controller.surface_kind, "3d")
         self.assertIsNotNone(attached.render_error)
         self.assertIsNotNone(attached.controller.render_error)
         self.assertIn("probe 3d render model failed", str(attached.controller.render_error))
         self.assertIsNone(attached.controller.surface._snapshot)
+        self.assertFalse(canvas.attached_views())
+        self.assertFalse(workspace.list_views())
+        self.assertIsNone(workspace.active_view())
 
     def test_11_derived_volume_visible_to_workspace_and_page(self):
         runtime, _receipt = self.boot_real_runtime(data_name="derived-data")
@@ -2491,16 +2585,22 @@ class CoreProviderRecoveryTests(_SliceCase):
         load_receipt = data.load_source(fixture["path"], display_name="合成 4D")
         self.assertTrue(load_receipt.ok, load_receipt.message)
         self.activate_slice_pages(runtime)
-        page_receipt = workspace.create_page(
-            "probe:volume3d",
-            source_id=load_receipt.source_id,
-            params={"frame_index": 1},
-            open_view=True,
-            activate=True,
-        )
+        # 挂载确认也会查询 attached_views。先让替代服务执行真实基类查询，
+        # 挂载成功后撤去覆盖，由下方普通插件首次查询触发原夹具的致命故障。
+        healthy_query = super(type(alt_canvas), alt_canvas).attached_views
+        with mock.patch.object(alt_canvas, "attached_views", healthy_query):
+            page_receipt = workspace.create_page(
+                "probe:volume3d",
+                source_id=load_receipt.source_id,
+                params={"frame_index": 1},
+                open_view=True,
+                activate=True,
+            )
         self.assertTrue(page_receipt.ok, page_receipt.message)
         view_id = page_receipt.view_id
         self.assertIn(view_id, alt_canvas._views)
+        self.assertTrue(alt_instance.active)
+        self.assertEqual(runtime.services.owner_of(CORE_CANVAS), ALT_CANVAS_ID)
 
         class _FatalConsumer(BandScopePlugin):
             def activate(self, ctx):

@@ -74,6 +74,9 @@ class Operation:
     display_digest: str = ""
     auto_name: bool = False
     page_label: str = ""
+    other_trial: bool = False
+    connection_id: str = ""
+    peer_connections: frozenset = frozenset()
 
     def __post_init__(self):
         if self.effect not in EFFECTS:
@@ -144,13 +147,36 @@ class _TaskState:
     display_seen: dict = field(default_factory=dict)      # page_id -> digest
     display_writes: dict = field(default_factory=dict)    # page_id -> canonical payload
     data_claims: dict = field(default_factory=dict)       # shared_key -> canonical payload
-    project_claims: set = field(default_factory=set)      # plugin keys
-    trial_claims: set = field(default_factory=set)        # plugin keys
+    project_claims: dict = field(default_factory=dict)    # plugin key -> (connection id, token)
+    trial_claims: dict = field(default_factory=dict)
     exports: dict = field(default_factory=dict)           # requested normalized path -> Decision
 
     @property
     def key(self):
         return (self.session_id, self.task_id)
+
+
+@dataclass
+class _ProjectReservation:
+    claims: dict
+    key: str
+    previous: object
+    current: object
+
+    @classmethod
+    def acquire(cls, claims, key, connection_id, reservations):
+        previous = claims.get(key)
+        claims[key] = (connection_id, object())
+        if reservations is not None:
+            reservations.append(cls(claims, key, previous, claims[key]))
+
+    def rollback(self):
+        # 嵌套回调可能已在相同任务成功写入，不能释放后来的占用。
+        if self.claims.get(self.key) is self.current:
+            if self.previous is None:
+                self.claims.pop(self.key, None)
+            else:
+                self.claims[self.key] = self.previous
 
 
 class ConflictCoordinator:
@@ -292,9 +318,7 @@ class ConflictCoordinator:
 
     # ------------------------------------------------------------ 判定入口
 
-    def decide(self, op):
-        if not isinstance(op, Operation):
-            raise TypeError("decide expects an Operation")
+    def _inactive(self, op):
         sid, tid = op.session_id, op.task_id
         if sid in self._closed_sessions and sid not in self._sessions:
             return Decision(
@@ -308,6 +332,15 @@ class ConflictCoordinator:
                 "这项任务已经停止，不能再改动画面、数据或文件。需要继续的话请重新发起。",
                 "停止这次操作，不要改动任何内容；如用户需要，请用户重新发起任务。",
             )
+        return None
+
+    def decide(self, op, *, reservations=None):
+        if not isinstance(op, Operation):
+            raise TypeError("decide expects an Operation")
+        inactive = self._inactive(op)
+        if inactive is not None:
+            return inactive
+        sid, tid = op.session_id, op.task_id
         task = self._tasks.get((sid, tid))
         if task is None:
             if sid not in self._sessions:
@@ -327,9 +360,9 @@ class ConflictCoordinator:
         if effect == EFFECT_DATA:
             return self._decide_data(op, task)
         if effect == EFFECT_PLUGIN_PROJECT:
-            return self._decide_plugin_project(op, task)
+            return self._decide_plugin_project(op, task, reservations)
         if effect == EFFECT_PLUGIN_TRIAL:
-            return self._decide_plugin_trial(op, task)
+            return self._decide_plugin_trial(op, task, reservations)
         if effect == EFFECT_EXPORT:
             return self._decide_export(op, task)
         raise ValueError("Unknown operation effect: " + str(effect))
@@ -459,37 +492,54 @@ class ConflictCoordinator:
 
     # ------------------------------------------------------------ 插件工程与试用
 
-    def _decide_plugin_project(self, op, task):
+    def probe_project(self, op):
+        """只读探测。轮询等待状态时不登记任务，不持有工程或试用占用。"""
+        inactive = self._inactive(op)
+        if inactive is not None:
+            return inactive
+        if op.effect == EFFECT_PLUGIN_PROJECT:
+            return self._decide_plugin_project(op, None)
+        if op.effect == EFFECT_PLUGIN_TRIAL:
+            return self._decide_plugin_trial(op, None)
+        raise ValueError("Expected a plugin project or trial operation")
+
+    def _decide_plugin_project(self, op, task, reservations=None):
         key = self._resource_key(op)
         if key:
-            for other in self._tasks.values():
-                if other.session_id == op.session_id:
-                    continue
-                if key in other.project_claims or key in other.trial_claims:
-                    return Decision(
-                        ACTION_FORK_DRAFT, REASON_PLUGIN_PROJECT_CONFLICT,
-                        "另一个会话也正在处理这个插件。为保留双方的修改，这次会另存一份独立草稿，不覆盖对方的内容。",
-                        "把这次修改保存为独立草稿，不要改动原工程或对方正在使用的版本；完成后告诉用户草稿的位置。",
-                    )
-            task.project_claims.add(key)
+            if self._other_project_claim(op, key):
+                return Decision(
+                    ACTION_FORK_DRAFT, REASON_PLUGIN_PROJECT_CONFLICT,
+                    "另一个会话也正在处理这个插件。为保留双方的修改，这次会另存一份独立草稿，不覆盖对方的内容。",
+                    "把这次修改保存为独立草稿，不要改动原工程或对方正在使用的版本。",
+                )
+            if task is not None:
+                _ProjectReservation.acquire(task.project_claims, key, op.connection_id, reservations)
         return Decision(ACTION_ALLOW, REASON_PLUGIN_PROJECT_OK,
                         "可以修改这个插件的工程。", "继续修改工程。")
 
-    def _decide_plugin_trial(self, op, task):
+    def _decide_plugin_trial(self, op, task, reservations=None):
         key = self._resource_key(op)
         if key:
-            for other in self._tasks.values():
-                if other.session_id == op.session_id:
-                    continue
-                if key in other.trial_claims:
-                    return Decision(
-                        ACTION_ASK, REASON_PLUGIN_TRIAL_CONFLICT,
-                        "另一个会话正在试用这个插件。要替换正在试用的版本，需要先问你。",
-                        "先暂停这次试用并询问用户，是否结束另一处试用后再继续；不要替换正在使用的插件版本，也不要用旧按钮操作新实例。",
-                    )
-            task.trial_claims.add(key)
+            if self._other_project_claim(op, key):
+                return Decision(
+                    ACTION_ASK, REASON_PLUGIN_TRIAL_CONFLICT,
+                    "另一个会话正在编辑或试用这个插件。切换当前窗口的运行版本需要你确认。",
+                    "请确认是否切换试用版本。取消会保留当前正在使用的版本。",
+                )
+            if task is not None:
+                _ProjectReservation.acquire(task.trial_claims, key, op.connection_id, reservations)
         return Decision(ACTION_ALLOW, REASON_PLUGIN_TRIAL_OK,
                         "可以试用这个插件。", "继续试用，结束后按约定恢复。")
+
+    def _other_project_claim(self, op, key):
+        # 窗口内的试用可以在创建它的任务结束后继续存在。
+        if op.other_trial:
+            return True
+        for other in tuple(self._tasks.values()):
+            for claims in (other.project_claims, other.trial_claims):
+                if key in claims and (other.session_id != op.session_id or claims[key][0] in op.peer_connections):
+                    return True
+        return False
 
     # ------------------------------------------------------------ 导出
 

@@ -7,12 +7,14 @@ Files are plain JSON under the user profile.
 """
 from __future__ import annotations
 
+import errno
 import json
 import math
 import os
 import re
 import time
 import uuid
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -70,6 +72,29 @@ def infer_session_project_id(session) -> str:
                 if found:
                     return found
     return ""
+
+
+class SessionTooLargeError(OSError):
+    """Even without provider caches this session cannot be reloaded."""
+
+
+def describe_save_failure(exc: Exception) -> str:
+    """Path-free diagnosis for both the local UI and tool receipts."""
+    code = getattr(exc, "errno", None)
+    winerror = getattr(exc, "winerror", None)
+    if isinstance(exc, SessionTooLargeError):
+        return "会话超过保存上限，请导出会话后新建对话"
+    if winerror in (32, 33) or code == errno.EBUSY:
+        return "会话文件正被占用，请解除占用后重试"
+    if code in (errno.ENOSPC, getattr(errno, "EDQUOT", -1)) or winerror in (39, 112):
+        return "会话目录所在磁盘空间或配额不足，请释放空间后重试"
+    if isinstance(exc, (FileExistsError, IsADirectoryError, NotADirectoryError)):
+        return "会话文件或目录与已有路径冲突，请检查数据目录"
+    if isinstance(exc, PermissionError) or code in (errno.EACCES, errno.EPERM, errno.EROFS):
+        return "系统拒绝写入会话文件，请检查目录是否可写或文件是否被占用"
+    if isinstance(exc, (TypeError, ValueError, RecursionError, OverflowError)):
+        return "无法将会话内容转换为可保存的格式，请导出会话后反馈"
+    return "会话保存失败，请重试或导出会话后反馈"
 
 
 def default_root() -> Path:
@@ -467,9 +492,10 @@ def _target(value):
     """A pinned processing target record, or None when absent or ill-formed."""
     if not isinstance(value, dict):
         return None
-    source_id = _short(value.get("source_id"), 128)
+    # The empty string explicitly pins a source-less result. A missing key is invalid.
+    source_id = "" if value.get("source_id") == "" else _short(value.get("source_id"), 128)
     page_id = _short(value.get("page_id"), 128)
-    if not source_id or not source_id.strip() or not page_id or not page_id.strip():
+    if source_id is None or (source_id and not source_id.strip()) or not page_id or not page_id.strip():
         return None
     page_title = value.get("page_title")
     sample_alias = value.get("sample_alias")
@@ -577,6 +603,9 @@ class Session:
     saved: bool = False
     recipient_contexts: dict = field(default_factory=dict)
     archived: bool = False
+    # UI-only, intentionally absent from to_dict, model history and feedback.
+    save_warning: str = field(default="", repr=False, compare=False)
+    storage_notice: str = field(default="", repr=False, compare=False)
 
     def task_execution_plan(self):
         """Recover task context only, never pending calls or operation permissions."""
@@ -740,38 +769,137 @@ class Session:
 class SessionStore:
     """One JSON file per session, written atomically, unreadable files left alone."""
 
-    def __init__(self, root=None):
+    def __init__(self, root=None, *, check_storage=False, check_data=None):
         self.root = Path(root) if root is not None else default_root()
+        self._check_data = check_data
         self._summary_cache = {}
+        self._roots = [self.root]
+        self._owners = {}
+        self._new_root = self.root
+        self.startup_warning = ""
+        if check_storage:
+            self._check_storage()
+
+    @staticmethod
+    def probe(root: Path):
+        """Check creation, replacement and readback without creating a conversation."""
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        source, target = (root / f"{uuid.uuid4().hex}.tmp" for _ in range(2))
+        with ExitStack() as cleanup:
+            for path, content in ((source, b"{}"), (target, b"")):
+                with path.open("xb") as handle:
+                    cleanup.callback(path.unlink, missing_ok=True)
+                    handle.write(content)
+            os.replace(source, target)
+            if target.read_bytes() != b"{}":
+                raise OSError("会话写入校验失败")
+
+    def _check_storage(self):
+        # Always discover earlier recovery sessions, even if the main directory
+        # is writable again. Never switch an already persisted session's owner.
+        sibling = self.root.with_name("sessions-recovery")
+        try:
+            if not sibling.is_symlink() and not getattr(sibling, "is_junction", lambda: False)():
+                self._roots.append(sibling)
+        except OSError:
+            pass
+        try:
+            self._check_root(self.root)
+            self.probe(self.root)
+        except OSError as exc:
+            if sibling in self._roots and (isinstance(exc, PermissionError) or exc.errno == errno.EROFS):
+                try:
+                    self._check_root(sibling)
+                    self.probe(sibling)
+                except OSError:
+                    pass
+                else:
+                    self._new_root = sibling
+                    return
+            self.startup_warning = f"{describe_save_failure(exc)}。请在开始前重试保存或另选个人目录。"
+
+    def _check_root(self, root):
+        # A separately selected recovery folder stays usable when the primary disk is offline.
+        if self._check_data and root in (self.root, self.root.with_name("sessions-recovery")):
+            try:
+                self._check_data()
+            except ValueError as exc:
+                raise OSError("用户数据位置已变更，请重新定位。") from exc
+
+    def save_in_recovery_folder(self, session, folder):
+        """A user choice in the dialog, scoped to new sessions in this process."""
+        if session.saved or not folder or not Path(folder).is_absolute():
+            raise ValueError("请为尚未保存的会话选择个人目录")
+        base = Path(folder) / "BandScope-Recovery"
+        target = base / "plugin-data" / "builtin.agent" / "sessions"
+        try:
+            base.mkdir(mode=0o700, exist_ok=True)
+            self.probe(target)
+            if session.id in self._owners or (target / (session.id + ".json")).exists():
+                raise FileExistsError("目标已有同名会话")
+            self._save_at(session, target)
+        except Exception as exc:
+            session.save_warning = f"备用目录保存失败。{describe_save_failure(exc)}。关闭前请导出会话。"
+            raise
+        if target not in self._roots:
+            self._roots.append(target)
+        self._new_root = target
+        self.startup_warning = ""
+
+    def _files(self, exclude):
+        seen = set(exclude)
+        for root in self._roots:
+            try:
+                with os.scandir(root) as files:
+                    for entry in files:
+                        sid, ext = os.path.splitext(entry.name)
+                        if ext != ".json" or sid in seen or not _ID.fullmatch(sid):
+                            continue
+                        if self._owners.get(sid, root) != root:
+                            continue
+                        try:
+                            stat = entry.stat()
+                        except OSError:
+                            continue
+                        seen.add(sid)
+                        yield sid, (root, stat.st_mtime_ns, stat.st_size, stat.st_ctime_ns)
+            except OSError:
+                # An inaccessible primary must not hide a usable recovery directory.
+                continue
 
     def disk_summaries(self, exclude):
         """Refresh only changed files outside the live session set."""
         cache = {}
-        if self.root.is_dir():
-            with os.scandir(self.root) as files:
-                for entry in files:
-                    sid, ext = os.path.splitext(entry.name)
-                    if ext != ".json" or sid in exclude or not _ID.fullmatch(sid):
-                        continue
-                    try:
-                        stat = entry.stat()
-                    except OSError:
-                        continue
-                    stamp = (stat.st_mtime_ns, stat.st_size, stat.st_ctime_ns)
-                    previous, summary = self._summary_cache.get(sid, (None, None))
-                    if previous != stamp:
-                        session = self.load(sid)
-                        if session is None:
-                            continue
-                        summary = session.summary()
-                    cache[sid] = stamp, summary
+        for sid, stamp in self._files(exclude):
+            previous, summary = self._summary_cache.get(sid, (None, None))
+            if previous != stamp:
+                session = self.load(sid)
+                if session is None:
+                    continue
+                summary = session.summary()
+            cache[sid] = stamp, summary
         self._summary_cache = cache
         return [dict(summary) for _, summary in cache.values()]
 
-    def _path(self, session_id):
+    def _path(self, session_id, root=None):
         if not _ID.fullmatch(session_id):
             raise ValueError("Invalid session id")
-        return self.root / (session_id + ".json")
+        name = session_id + ".json"
+        if root is None:
+            root = self._owners.get(session_id)
+        if root is None:
+            for candidate in self._roots:
+                try:
+                    if (candidate / name).is_file():
+                        return candidate / name
+                except OSError:
+                    continue
+            root = self._new_root
+        return root / name
+
+    def _record_owner(self, session, root):
+        self._owners[session.id] = root
+        session.storage_notice = "" if root == self.root else f"本会话保存在备用目录 {root}"
 
     def load(self, session_id):
         path = self._path(session_id)
@@ -783,45 +911,75 @@ class SessionStore:
         except (OSError, ValueError, RecursionError):
             return None
         try:
-            return Session.from_dict(data, session_id)
+            session = Session.from_dict(data, session_id)
         except ValueError:
             return None
+        self._record_owner(session, path.parent)
+        return session
 
     def list(self):
         """Every readable session, most recently updated first."""
         sessions = []
-        if self.root.is_dir():
-            for path in self.root.glob("*.json"):
-                if _ID.fullmatch(path.stem):
-                    session = self.load(path.stem)
-                    if session is not None:
-                        sessions.append(session)
+        for sid, _ in self._files(()):
+            session = self.load(sid)
+            if session is not None:
+                sessions.append(session)
         return sorted(sessions, key=lambda session: session.updated, reverse=True)
 
     def save(self, session):
-        path = self._path(session.id)
-        self.root.mkdir(parents=True, exist_ok=True)
-        temporary = path.with_suffix(".tmp")
-        with open(temporary, "w", encoding="utf-8") as handle:
-            json.dump(session.to_dict(), handle, ensure_ascii=False, allow_nan=False, default=_plain)
-        # Never let archived histories push an otherwise readable session past the load limit.
-        if temporary.stat().st_size > _MAX_FILE and session.recipient_contexts:
+        try:
+            self._save_at(session, self._owners.get(session.id) if session.saved else self._new_root)
+        except Exception as exc:
+            session.save_warning = f"本次会话变更未保存。{describe_save_failure(exc)}。关闭前请导出会话。"
+            raise
+
+    def _save_at(self, session, root):
+        path = self._path(session.id, root)
+        self._check_root(path.parent)
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        temporary = path.with_suffix(f".{uuid.uuid4().hex}.tmp")
+        created = False
+        try:
             data = session.to_dict()
             data["recipient_contexts"] = dict(session.recipient_contexts)
-            while data["recipient_contexts"] and temporary.stat().st_size > _MAX_FILE:
-                data["recipient_contexts"].pop(next(iter(data["recipient_contexts"])))
-                with open(temporary, "w", encoding="utf-8") as handle:
+            with open(temporary, "x", encoding="utf-8") as handle:
+                created = True
+                while True:
                     json.dump(data, handle, ensure_ascii=False, allow_nan=False, default=_plain)
-        os.replace(temporary, path)
+                    handle.flush()
+                    if handle.tell() <= _MAX_FILE:
+                        break
+                    # Omit archived provider caches first. Preserve the last readable file.
+                    if not data["recipient_contexts"]:
+                        raise SessionTooLargeError("会话超过保存上限，请导出会话后新建对话。")
+                    data["recipient_contexts"].pop(next(iter(data["recipient_contexts"])))
+                    handle.seek(0)
+                    handle.truncate()
+            self._check_root(path.parent)
+            os.replace(temporary, path)
+            created = False
+        finally:
+            if created:
+                try:
+                    temporary.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        self._record_owner(session, path.parent)
+        if path.parent == self._new_root:
+            self.startup_warning = ""
+        session.save_warning = ""
         self._summary_cache.pop(session.id, None)
         session.saved = True
 
     def delete(self, session_id):
         self._summary_cache.pop(session_id, None)
+        path = self._path(session_id)
+        self._check_root(path.parent)
         try:
-            self._path(session_id).unlink()
+            path.unlink()
         except FileNotFoundError:
             pass
+        self._owners.pop(session_id, None)
 
     def search(self, text):
         """Sessions whose title, transcript or replayed history contains text."""

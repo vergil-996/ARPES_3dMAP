@@ -9,6 +9,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+from dataclasses import replace
 
 import numpy as np
 
@@ -64,11 +65,13 @@ class _FakeWorkspace:
             return None
         return SimpleNamespace(view_id="view-1", page_id=p.page_id, source_id=p.source_id)
 
-    def create_page(self, page_kind, *, source_id=None, params=None, title="", open_view=False, activate=False):
+    def create_page(self, page_kind, *, source_id=None, parent_page_id=None, params=None, title="",
+                    open_view=False, activate=False):
         pid = f"page-created-{len(self.created_pages) + 1}"
         rec = SimpleNamespace(
             page_id=pid,
             source_id=source_id,
+            parent_page_id=parent_page_id,
             page_kind=page_kind,
             title=title,
             state_version=1,
@@ -83,7 +86,7 @@ class _FakeData:
     def __init__(self, raw_map: dict) -> None:
         self.raw_map = dict(raw_map)
 
-    def capture_view_data(self, page_id: str, scope: str = "displayed_current"):
+    def capture_view_data(self, page_id: str, scope: str = "displayed_current", *, include_source_transforms=True):
         return self.raw_map.get((str(page_id), str(scope))) or self.raw_map.get(str(page_id))
 
 
@@ -511,6 +514,189 @@ class AgentEvidenceAndReviewTests(unittest.TestCase):
                 self.assertEqual(stale["reason"], "data_generation_changed")
             finally:
                 rt.close()
+
+    def test_grouped_peaks_intersect_quality_and_discrete_visual_layers(self):
+        with self._tmp() as td:
+            data = np.ones((3, 3, 3))
+            data[1, 1, 1] = 1000
+            mask = data != 1000
+            rt, _, raw, pg = _make_runtime(Path(td), _make_3d_snap(data, mask=mask))
+            self.addCleanup(rt.close)
+            args = dict(operation="peaks", axis="E", roi_axes=["X", "Y"], boxes=[[0, 2, 0, 2]])
+            regular = rt.execute_tool("measure", args)
+            grouped = rt.execute_tool("measure", dict(args, grouped=True))
+            self.assertEqual(regular["measured"]["peaks"][0]["value"], 3)
+            self.assertEqual(grouped["evidence"]["samples"]["valid_count"], 26)
+            with self.subTest("masked peak"):
+                self.assertEqual(grouped["measured"]["groups"][0]["peaks"][0]["value"], 3)
+            self.assertEqual(data[1, 1, 1], 1000)
+            for missing in (False, True):
+                volume = np.ones((10, 10, 6))
+                if missing:
+                    volume[2:8, 2:8, 2] = np.nan
+                raw[pg.page_id] = _make_3d_snap(volume)
+                obs = rt.execute_tool("observe_plot", {"plane": "xy", "indices": [2]})
+                self.assertTrue(obs["ok"], obs)
+                for layers in ([1, 3], [1, 2, 3], [4, 5]):
+                    with self.subTest(missing=missing, layers=layers):
+                        res = rt.execute_tool("measure", dict(
+                            operation="peaks", axis="E", image_id=obs["image_id"], panel=1,
+                            region=[0.4, 0.4, 0.6, 0.6], layers=layers))
+                        self.assertTrue(res["ok"], res)
+                        visual = res["evidence"]["visual"]
+                        expected = "aligned" if 2 in layers and not missing else "mismatch"
+                        self.assertEqual(visual["status"], expected, visual)
+
+    def test_scan_replays_keep_erase_and_per_frame_validity(self):
+        with self._tmp() as td:
+            data = np.ones((3, 3, 3, 3))
+            scan = ScanAxisSpec("temperature", "Temperature", "K", np.array([2., 40., 110.]), True, 3)
+            source = _make_3d_snap(data, scope=DataScope.SOURCE_RAW, kind=DataKind.VOLUME_4D, scan=scan)
+            rt, _, _, pg = _make_runtime(Path(td), _make_3d_snap(data[..., 0]), raw_snapshot=source)
+            self.addCleanup(rt.close)
+            for operation, count in ((None, 27), ("crop", 8), ("erase", 19)):
+                boxes = [dict(view="3d", axes=["X", "Y", "E"], bounds=[-1, 0, -2, 0, -0.5, 0],
+                              operation=operation)] if operation else []
+                pg.provenance["params"]["crop_regions"] = boxes
+                for quality in (False, True):
+                    with self.subTest(operation=operation, quality=quality):
+                        mask = np.ones_like(data, dtype=bool)
+                        if quality:
+                            mask[..., 0] = False
+                            mask[0, 0, 0, 1] = False
+                            mask[2, 2, 2, 2] = False
+                        rt.data.raw_map[(pg.page_id, "source_raw")] = replace(source, mask=mask)
+                        res = rt.execute_tool("measure", {"operation": "scan"})
+                        self.assertTrue(res["ok"], res)
+                        got = [item["total"] for item in res["measured"]["checks"]]
+                        expected = [None, count - int(operation != "erase"), count - int(operation != "crop")]
+                        self.assertEqual(got, expected if quality else [count] * 3)
+                        self.assertEqual(res["evidence"]["samples"]["valid_count"], sum(n or 0 for n in got))
+            self.assertTrue(np.all(data == 1))
+
+    def test_map_axis_order_applies_to_mask_measure_and_oneshot(self):
+        with self._tmp() as td:
+            rt, _, raw, pg = _make_runtime(Path(td), _make_3d_snap(np.ones((2, 2, 2))))
+            self.addCleanup(rt.close)
+            for nx in (3, 4):
+                rows = np.arange(3 * nx, dtype=float).reshape(3, nx)
+                x = np.array([3., 1., -2., -6.])[:nx]
+                axes = (AxisSpec("X", "kx", "Å⁻¹", x, True, False),
+                        AxisSpec("Y", "ky", "Å⁻¹", np.array([-2., 0., 1.]), True, False))
+                for order in (None, (1, 0), (0, 1)):
+                    with self.subTest(nx=nx, order=order):
+                        arr = rows.T if order == (0, 1) else rows
+                        snap = _make_3d_snap(arr, axes=axes, kind=DataKind.MAP_2D)
+                        if order is not None:
+                            snap = replace(snap, metadata={"array_axis_order": order})
+                        raw[pg.page_id] = snap
+                        spec = dict(name="sample", page_id=pg.page_id, kind="map2d", ranges={"X": [3, 3]})
+                        resolved = rt._resolve_oneshot_input(spec, rt.active_session())
+                        self.assertEqual(resolved["data"].shape, (1, 3))
+                        np.testing.assert_array_equal(resolved["data"][0], rows[:, 0])
+                        self.assertEqual(resolved["data"].sum(), 9 if nx == 3 else 12)
+                        raw[pg.page_id] = replace(snap, mask=arr != nx)
+                        result = rt.execute_tool("measure", dict(operation="profile", axis="X"))
+                        self.assertTrue(result["ok"], result)
+                        curve = rt._measure_results[result["result_id"]]["curve"]
+                        np.testing.assert_array_equal(curve["x"], x)
+                        np.testing.assert_allclose(curve["y"], np.where(rows == nx, 0., rows).sum(axis=0))
+                        selected = rt._resolve_oneshot_input(spec, rt.active_session())
+                        self.assertTrue(np.isnan(selected["data"][0, 1]))
+                        self.assertEqual(_snapshot_brief(snap)["axes"][0]["expected_size"], nx)
+
+    def test_scan_peak_means_permuted_axes_invalid_frames_and_generation(self):
+        with self._tmp() as td:
+            # Stored E,Y,X,T. E=+0.4 has one valid value 9, whereas E=+0.1
+            # has two 6s; summing rather than averaging picks the wrong peak.
+            values = np.zeros((3, 2, 2, 5))
+            values[:, :, 0, :] = np.array([[9., 900.], [6., 6.], [1., 1.]])[..., None]
+            values[1, :, 1, :] = 5.
+            valid = np.ones_like(values, dtype=bool)
+            valid[0, 1, 0, :] = False
+            values[:, :, 0, 1] = 2.
+            values[2, :, 0, 2] = 9.
+            valid[:, :, 0, 3] = False
+            values[2, :, 0, 4] = 11.
+            axes = (AxisSpec("E", "E", "eV", np.array([.4, .1, -.35]), True, False),
+                    AxisSpec("Y", "ky", "Å⁻¹", np.array([0., .5]), True, True),
+                    AxisSpec("X", "kx", "Å⁻¹", np.array([1., -1.]), True, True))
+            times = np.array([1., 2., 4., 8., 12.])
+            raw = _make_3d_snap(values, axes=axes, mask=valid, scope=DataScope.SOURCE_RAW,
+                                kind=DataKind.VOLUME_4D, scan=ScanAxisSpec("temperature", "T", "K", times, True, 5))
+            display = _make_3d_snap(np.zeros((2, 2, 3)))
+            rt, ws, pages, pg = _make_runtime(Path(td), display, raw_snapshot=raw)
+            self.addCleanup(rt.close)
+            args = dict(operation="scan_peaks", units="physical", axis="E", ranges={"E": [-.4, .5]},
+                        regions=[dict(id="high", ranges={"X": [.9, 1.1]}),
+                                 dict(id="low", ranges={"X": [-1.1, -.9]})])
+            diff = dict(left="high", right="low", baseline_before=2., unit="meV")
+            with patch.object(rt.data, "capture_view_data", wraps=rt.data.capture_view_data) as capture:
+                res = rt.execute_tool("measure", dict(args, difference=diff))
+                capture.assert_called_once_with(page_id=pg.page_id, scope="source_raw", include_source_transforms=False)
+            self.assertTrue(res["ok"], res)
+            m = res["measured"]
+            self.assertEqual((m["baseline"], m["scan_unit"]), (300., "K"))
+            self.assertEqual([r["status"]["high"] for r in m["rows"]], ["ok", "flat", "tied", "missing", "ok"])
+            self.assertEqual([r["change"] for r in m["rows"]], [0., None, None, None, -750.])
+            self.assertEqual([r["peaks"]["low"] for r in m["rows"]], [100.] * 5)
+            for change in (dict(baseline_before=1.), dict(unit="fs"), dict(right="unknown")):
+                failed = rt.execute_tool("measure", dict(args, difference=dict(diff, **change)))
+                self.assertFalse(failed["ok"])
+                self.assertNotIn("result_id", failed)
+            grouped = rt.execute_tool("measure", args)
+            saved = rt.execute_tool("commit_result", dict(
+                result_id=grouped["result_id"], criterion="individual series", artifact="scan_curve",
+                request_id="group"))
+            self.assertTrue(saved["ok"], saved)
+            self.assertEqual(saved["parent_page_id"], pg.page_id)
+            self.assertEqual(ws.get_page(saved["result_page_id"]).parent_page_id, pg.page_id)
+            curves = ws.get_page(saved["result_page_id"]).provenance["params"]["curves"]
+            self.assertEqual([item["label"] for item in curves["series"]], ["high", "low"])
+            self.assertEqual(curves["series"][0]["x_data"], times.tolist())
+            pages[pg.page_id] = replace(display, data_generation=2)
+            stale = rt.execute_tool("commit_result", dict(
+                result_id=res["result_id"], criterion="old", artifact="scan_curve", request_id="stale"))
+            self.assertEqual(stale["error_code"], "stale_target")
+            self.assertEqual(len(ws.created_pages), 1)
+
+    def test_oneshot_binds_result_revision_frames_and_axes(self):
+        with self._tmp() as td:
+            data = np.arange(54.).reshape(3, 2, 3, 3)
+            scan = ScanAxisSpec("time", "t", "fs", np.array([8., 2., -1.]), True, 3)
+            snap = _make_3d_snap(data, kind=DataKind.VOLUME_4D, scan=scan)
+            rt, _, raw, pg = _make_runtime(Path(td), snap)
+            self.addCleanup(rt.close)
+            session = rt.active_session()
+            spec = dict(name="v", kind="volume4d", page_id=pg.page_id)
+            def resolve(**kwargs):
+                return rt._resolve_oneshot_input(dict(spec, **kwargs), session)
+            with self.subTest("frames"):
+                frames = resolve(frames=[2, 0])
+                np.testing.assert_array_equal(frames["data"], data[..., [2, 0]])
+                np.testing.assert_array_equal(frames["axes"][-1]["indices"], [2, 0])
+                np.testing.assert_array_equal(frames["axes"][-1]["values"], [-1, 8])
+            for request in (dict(frames=[3]), dict(reference=[0]), dict(revision="expired"),
+                            dict(result_id="nonexistent"), dict(source_id="other")):
+                with self.subTest(request=request), self.assertRaises(Rejected):
+                    resolve(**request)
+            raw[pg.page_id] = _make_3d_snap(data[..., 0])
+            profile = rt.execute_tool("measure", dict(operation="profile", axis="E"))
+            ref = dict(name="line", result_id=profile["result_id"], kind="curve")
+            result = rt._resolve_oneshot_input(ref, session)
+            np.testing.assert_allclose(result["data"], data[..., 0].sum(axis=(0, 1)))
+            self.assertEqual(result["axes"][0]["unit"], "eV")
+            projected = rt.execute_tool("measure", dict(operation="map", axis="E"))
+            m = rt._resolve_oneshot_input(dict(ref, result_id=projected["result_id"], kind="map2d"), session)
+            np.testing.assert_allclose(m["data"], data[..., 0].sum(axis=2))
+            other = rt.create_session("other", activate=False, persist=False)
+            with self.assertRaises(Rejected) as denied:
+                rt._resolve_oneshot_input(ref, other)
+            self.assertEqual(denied.exception.code, "not_authorized")
+            raw[pg.page_id] = replace(raw[pg.page_id], data_generation=2)
+            with self.assertRaises(Rejected) as stale:
+                rt._resolve_oneshot_input(ref, session)
+            self.assertEqual(stale.exception.code, "stale_target")
 
     # S6, S7, S8: Disputes block commit & bypassing, goal mode isolates disputed criterion, explicit override works
     def test_s6_s7_s8_dispute_gating_goal_isolation_and_numeric_path(self):

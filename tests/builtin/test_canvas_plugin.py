@@ -277,6 +277,33 @@ class CustomWidgetViewTests(unittest.TestCase):
         self.assertIsNotNone(minimal)
         self.assertIsNotNone(provider_min)
 
+    def test_invalid_custom_widget_releases_partial_mount_and_allows_retry(self):
+        from PyQt5 import sip
+        from PyQt5.QtCore import QCoreApplication, QEvent
+
+        class BrokenController(MinimalViewController):
+            def widget(self):
+                return None
+
+        provider, _ = self.activate_pages(
+            controller_factory=lambda v, p, parent, ctx: BrokenController(v, p, parent)
+        )
+        parent = QWidget()
+        self.addCleanup(parent.deleteLater)
+        page = make_page("p-custom", "probe:custom", "probe.pages")
+        with self.assertRaises(ContractError) as caught:
+            self.canvas.attach_view("v7", page, parent)
+        self.assertIs(caught.exception.code, ErrorCode.SURFACE_UNAVAILABLE)
+        self.assertEqual(provider.controllers[0].disposed, 1)
+        host = provider.controller_calls[0][2]
+        QCoreApplication.sendPostedEvents(host, QEvent.DeferredDelete)
+        self.assertTrue(sip.isdeleted(host))
+        self.assertNotIn("v7", self.canvas.attached_views())
+        self.assertIsNone(self.canvas.refresh_coordinator("v7"))
+        provider.controller_factory = self.make_controller_factory()
+        self.canvas.attach_view("v7", page, parent)
+        self.assertIn("v7", self.canvas.attached_views())
+
     def test_detach_disposes_once_and_missing_provider_raises(self):
         provider, plugin = self.activate_pages(controller_factory=self.make_controller_factory())
         page = make_page("p-custom", "probe:custom", "probe.pages")
@@ -491,25 +518,29 @@ class BuiltinSurfaceAttachmentTests(unittest.TestCase):
         self.assertEqual(companions[1].theme_events[-1], "dark")
         self.canvas.set_view_focused("v2", True)
         self.assertEqual(companions[1].focus_events[-1], True)
-        # 计算失败 / 控制器失败不阻断挂载，服务仍健康。
-        c4 = self.canvas.attach_view(
-            "v4", make_page("p4", "probe:badcompute", "probe.pages"), None
-        )
+        # 首帧失败必须撤回本次挂载。内置面仍可在非必需的伴随控件创建失败时独立绘制。
+        with self.assertRaisesRegex(ContractError, "probe compute failure") as error:
+            self.canvas.attach_view("v4", make_page("p4", "probe:badcompute", "probe.pages"), None)
+        self.assertIs(error.exception.code, ErrorCode.SURFACE_UNAVAILABLE)
+        self.assertNotIn("v4", self.canvas.attached_views())
+        self.assertIsNone(self.canvas.refresh_coordinator("v4"))
+        self.assertNotIn("v4", self.canvas._view_request_tokens)
+        self.assertNotIn("v4", self.canvas._view_display_cache)
+        self.assertEqual(providers[3].controllers[0].disposed, 1)
+        self.assertEqual(self.canvas.focused_view_id(), "v2")
         c5 = self.canvas.attach_view(
             "v5", make_page("p5", "probe:badcontroller", "probe.pages"), None
         )
-        self.assertIsNotNone(c4.widget())
         self.assertIsNotNone(c5.widget())
-        self.assertIsNotNone(self.canvas._views["v4"].controller.surface)
         self.assertIsNotNone(self.canvas._views["v5"].controller.surface)
         self.assertIsNone(self.canvas._views["v5"].controller.controller)
         self.assertTrue(self.canvas.health_check())
-        self.assertEqual(len(self.canvas.attached_views()), 5)
+        self.assertEqual(len(self.canvas.attached_views()), 4)
         # detach 同时销毁内置渲染面与伴随控制器。
         self.canvas.detach_view("v2")
         self.assertEqual(companions[1].disposed, 1)
         self.assertTrue(s2._closed)
-        self.assertEqual(tuple(self.canvas.attached_views()), ("v1", "v3", "v4", "v5"))
+        self.assertEqual(tuple(self.canvas.attached_views()), ("v1", "v3", "v5"))
         # 设置页面更新重算内置模型。
         updated_page = make_page("p3", "probe:vol3d", "probe.pages", title="updated 3d")
         self.assertEqual(self.canvas.notify_page_updated(updated_page), 1)

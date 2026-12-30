@@ -11,7 +11,7 @@ import math
 import re
 from typing import Any, Dict, Mapping, Optional
 
-from PyQt5.QtCore import QEvent, QPoint, QRectF, QSignalBlocker, QSize, Qt, pyqtSignal
+from PyQt5.QtCore import QEvent, QObject, QPoint, QRectF, QSignalBlocker, QSize, Qt, pyqtSignal, pyqtSlot
 from PyQt5.QtGui import QColor, QPainter, QPen
 from PyQt5.QtWidgets import (
     QApplication,
@@ -151,11 +151,9 @@ def _resolve_service(ctx: Any) -> Any:
 
 
 def _focused_view_id(service: Any) -> str:
-    getter = getattr(service, "focused_view_id", None)
-    if not callable(getter):
-        return ""
     try:
-        return str(getter() or "")
+        # 热换时在获取代理属性的阶段就可能因旧实例停用而被拒绝。
+        return str(service.focused_view_id() or "") if service is not None else ""
     except Exception:  # noqa: BLE001
         return ""
 
@@ -163,14 +161,39 @@ def _focused_view_id(service: Any) -> str:
 def _view_snapshot(service: Any, view_id: str) -> Optional[Mapping[str, Any]]:
     if service is None or not view_id:
         return None
-    getter = getattr(service, "curve_zoom_snapshot", None)
-    if not callable(getter):
-        return None
     try:
-        snapshot = getter(view_id)
+        snapshot = service.curve_zoom_snapshot(view_id)
     except Exception:  # noqa: BLE001
         return None
     return snapshot if isinstance(snapshot, Mapping) else None
+
+
+class _ZoomSubscriptions(QObject):
+    """在控件的 destroyed 信号中解除订阅，不用已析构的控件自身接收信号。"""
+
+    def __init__(self, parent: QWidget, ctx: Any, on_focus, on_zoom) -> None:
+        super().__init__(parent)
+        self._handles = []
+        parent.destroyed.connect(self.release)
+        for topic, handler in (
+            (CANVAS_FOCUSED_VIEW_CHANGED_TOPIC, on_focus),
+            (CANVAS_CURVE_ZOOM_CHANGED_TOPIC, on_zoom),
+        ):
+            try:
+                handle = ctx.subscribe(topic, handler) if ctx is not None else None
+            except Exception:  # 插件已停用，不再接收通知
+                self.release()
+                return
+            if handle is not None:
+                self._handles.append(handle)
+
+    @pyqtSlot()
+    def release(self) -> None:
+        while self._handles:
+            try:
+                self._handles.pop().release()
+            except Exception:
+                _LOGGER.debug("释放曲线工具栏订阅失败", exc_info=True)
 
 
 class CurveZoomPanel(QFrame):
@@ -214,6 +237,8 @@ class CurveZoomPanel(QFrame):
         self.result_label = QLabel(self)
         self.result_label.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         layout.addWidget(self.result_label)
+        self.effective_label = QLabel(self)
+        layout.addWidget(self.effective_label)
 
         self.apply_theme()
         self.present(1.0)
@@ -239,6 +264,7 @@ class CurveZoomPanel(QFrame):
         theme.set_stylesheet_if_changed(self.axis_label, theme.field_label_qss())
         theme.set_stylesheet_if_changed(self.edit, theme.value_input_qss())
         theme.set_stylesheet_if_changed(self.result_label, theme.slider_value_qss())
+        theme.set_stylesheet_if_changed(self.effective_label, theme.slider_value_qss())
         self.update()
 
     # ---- 数值 ---------------------------------------------------------
@@ -290,7 +316,26 @@ class CurveZoomPanel(QFrame):
         if pair is None:
             self.result_label.setText("—")
             return
-        self.result_label.setText(f"横轴 {pair[0]:.2f}× · 纵轴 {pair[1]:.2f}×")
+        self.result_label.setText(f"设定  横轴 {pair[0]:.2f}× · 纵轴 {pair[1]:.2f}×")
+
+    def present_snapshot(self, snapshot: Optional[Mapping[str, Any]]) -> None:
+        """设定倍率比与当前窗口实际倍率分别展示，例如复位后实际为 1×。"""
+        self.present(_snapshot_ratio(snapshot))
+        try:
+            x, y = (float(v) for v in (snapshot or {}).get("requested", ()))
+            if all(math.isfinite(v) and v > 0 for v in (x, y)):
+                self.result_label.setText(f"设定  横轴 {x:.2f}× · 纵轴 {y:.2f}×")
+        except (ValueError, TypeError):
+            pass
+        try:
+            x, y = (float(v) for v in (snapshot or {}).get("effective", ()))
+            if not all(math.isfinite(v) and v > 0 for v in (x, y)):
+                raise ValueError
+        except (ValueError, TypeError):
+            self.effective_label.hide()
+        else:
+            self.effective_label.setText(f"当前  横轴 {x:.2f}× · 纵轴 {y:.2f}×")
+            self.effective_label.show()
 
     # ---- 显隐 ---------------------------------------------------------
     @staticmethod
@@ -431,7 +476,7 @@ class CurveZoomToolWidget(QFrame):
         self.toggle_button.setProperty("compactIconButton", True)
         self.toggle_button.setText("")
         self.toggle_button.setAccessibleName("曲线缩放倍率")
-        self.toggle_button.setToolTip(
+        self._edit_tip = (
             "曲线缩放倍率比：滚轮以光标为中心缩放，左键拖动平移；点击设置纵轴 ÷ 横轴倍率比"
         )
         self.toggle_button.setFixedSize(28, 26)
@@ -447,32 +492,11 @@ class CurveZoomToolWidget(QFrame):
         self.panel.committed.connect(self._on_panel_committed)
         self.panel.closed.connect(self._on_panel_closed)
 
-        self._disposables = []
-        subscriber = getattr(ctx, "subscribe", None)
-        if callable(subscriber):
-            for topic, handler in (
-                (CANVAS_FOCUSED_VIEW_CHANGED_TOPIC, self._on_focus_changed),
-                (CANVAS_CURVE_ZOOM_CHANGED_TOPIC, self._on_zoom_changed),
-            ):
-                try:
-                    disposable = subscriber(topic, handler)
-                except Exception:  # noqa: BLE001
-                    disposable = None
-                if disposable is not None:
-                    self._disposables.append(disposable)
-        self.destroyed.connect(self._release)
+        self._subscriptions = _ZoomSubscriptions(self, ctx, self._on_focus_changed, self._on_zoom_changed)
         self.setFixedSize(28, 26)
         self.bind_view(_focused_view_id(self._service))
 
     # ---- 状态同步 -----------------------------------------------------
-    def _release(self, *_args: Any) -> None:
-        for disposable in list(self._disposables):
-            try:
-                disposable.release()
-            except Exception:  # noqa: BLE001
-                pass
-        self._disposables = []
-
     def _sync_toggle_button(self) -> None:
         blocker = QSignalBlocker(self.toggle_button)
         self.toggle_button.setChecked(bool(self.panel.isVisible()))
@@ -485,13 +509,19 @@ class CurveZoomToolWidget(QFrame):
         """按聚焦视图的缩放快照刷新可用性与输入框。"""
         snapshot = self._snapshot()
         available = bool(snapshot and snapshot.get("available"))
-        self.setEnabled(available)
-        if not available:
+        writable = bool(available and snapshot.get("can_set_ratio"))
+        self.panel.present_snapshot(snapshot if available else None)
+        tip = self._edit_tip if writable else "当前视图暂无曲线缩放数据"
+        if available and not writable:
+            tip = f"曲线缩放倍率比（只读）  {_format_ratio(_snapshot_ratio(snapshot))}"
+        self.toggle_button.setToolTip(tip)
+        self.setToolTip(tip)
+        self.setEnabled(writable)
+        if not writable:
             if self.panel.isVisible():
                 self.panel.dismiss()
             self._sync_toggle_button()
             return
-        self.panel.present(_snapshot_ratio(snapshot))
         if not self.panel.isVisible():
             self._sync_toggle_button()
 
@@ -500,7 +530,11 @@ class CurveZoomToolWidget(QFrame):
 
     def _on_zoom_changed(self, payload: Any = None) -> None:
         if isinstance(payload, Mapping) and "view_id" in payload:
-            if str(payload.get("view_id") or "") != _focused_view_id(self._service):
+            view_id = str(payload.get("view_id") or "")
+            if payload.get("detached"):
+                self._panel_open_by_view.pop(view_id, None)
+                return
+            if view_id != _focused_view_id(self._service):
                 return
         self.refresh_from_service()
 
@@ -547,6 +581,8 @@ class CurveZoomToolWidget(QFrame):
             self._sync_toggle_button()
             return
         self.refresh_from_service()
+        if not self.isEnabled():
+            return
         self.panel.show_near(self.toggle_button)
         self._sync_toggle_button()
 
@@ -580,11 +616,10 @@ class CurveZoomToolWidget(QFrame):
             self.refresh_from_service()
             return
         service = self._service
-        setter = getattr(service, "set_curve_zoom_ratio", None) if service is not None else None
         view_id = _focused_view_id(service)
-        if callable(setter) and view_id:
+        if view_id and view_id == self._view_id and self.isEnabled():
             try:
-                setter(view_id, pair[0], pair[1])
+                service.set_curve_zoom_ratio(view_id, pair[0], pair[1])
             except Exception:  # noqa: BLE001
                 pass
         # 回显夹紧后的比例（较小轴固定 1×）。
@@ -609,39 +644,20 @@ class CurveZoomResetButton(ActionButton):
         self.setFocusPolicy(Qt.StrongFocus)
         theme.style_push_button(self, "quiet")
         self.clicked.connect(self._on_clicked)
-        self._disposables = []
-        subscriber = getattr(ctx, "subscribe", None)
-        if callable(subscriber):
-            for topic in (CANVAS_FOCUSED_VIEW_CHANGED_TOPIC, CANVAS_CURVE_ZOOM_CHANGED_TOPIC):
-                try:
-                    disposable = subscriber(topic, self._sync_enabled)
-                except Exception:  # noqa: BLE001
-                    disposable = None
-                if disposable is not None:
-                    self._disposables.append(disposable)
-        self.destroyed.connect(self._release)
+        self._subscriptions = _ZoomSubscriptions(self, ctx, self._sync_enabled, self._sync_enabled)
         self._sync_enabled()
-
-    def _release(self, *_args: Any) -> None:
-        for disposable in list(self._disposables):
-            try:
-                disposable.release()
-            except Exception:  # noqa: BLE001
-                pass
-        self._disposables = []
 
     def _sync_enabled(self, _payload: Any = None) -> None:
         snapshot = _view_snapshot(self._service, _focused_view_id(self._service))
-        self.setEnabled(bool(snapshot and snapshot.get("available")))
+        self.setEnabled(bool(snapshot and snapshot.get("can_reset")))
 
     def _on_clicked(self, *_args: Any) -> None:
         service = self._service
-        reset = getattr(service, "reset_curve_zoom", None) if service is not None else None
         view_id = _focused_view_id(service)
-        if not callable(reset) or not view_id:
+        if not view_id or not self.isEnabled():
             return
         try:
-            reset(view_id)
+            service.reset_curve_zoom(view_id)
         except Exception:  # noqa: BLE001
             pass
 

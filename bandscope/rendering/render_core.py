@@ -5,7 +5,6 @@ from matplotlib import colormaps, transforms as mtransforms
 from matplotlib.cm import ScalarMappable
 from matplotlib.colors import PowerNorm, to_rgba
 from PIL import Image
-from pyvista.plotting.cube_axes_actor import make_axis_labels
 from vtkmodules.util.numpy_support import numpy_to_vtk
 
 import bandscope.ui.theme as theme
@@ -17,6 +16,17 @@ from bandscope.core.display_style import (
 from bandscope.processing.volume_intro import RevealCursor, glide_factor, reveal_factor
 from bandscope.processing import display_transfer
 from bandscope.rendering.color_mapping import LeveledColormap
+from bandscope.rendering.rotation_grid import volume_clip, volume_matrix
+
+
+def set_volume_rotation(actor, angle, bounds, spacing):
+    """Rotate the scalar lattice in world space, leaving the axes fixed."""
+    if not angle:
+        actor.SetUserMatrix(None)
+        return
+    matrix = vtk.vtkMatrix4x4()
+    matrix.DeepCopy(volume_matrix(angle, bounds, spacing).ravel())
+    actor.SetUserMatrix(matrix)
 
 
 def build_volume_grid(shape, data_bounds, spacing, *, masked=False):
@@ -839,6 +849,49 @@ class VisualEngine:
         VisualEngine._remove_3d_colorbar(plotter)
 
     @staticmethod
+    def volume_viewport_layout(width, height, *, long_title=False):
+        """Screen-space scale, tick density and legend orientation in VTK pixels."""
+        if width <= 0 or height <= 0:
+            return 1.0, 5, False
+        short = min(width, height)
+        labels = 2 if short < 240 else 3 if short < 420 else 5
+        # A fitted cube occupies about 80% of the camera's vertical span.
+        # Reserve a fixed text margin where possible. Preserve at least half
+        # the short dimension for data in very small cells.
+        # VTK rotates an axis title around the middle of its projected edge.
+        # On a thin volume, a title with units can extend below both endpoints.
+        margin = min(86 if long_title and width < 520 else 66, short * .25)
+        scale = min(1.0, (short - 2 * margin) / (.8 * height))
+        return scale, labels, width < 520
+
+    @staticmethod
+    def layout_volume_legend(plotter, horizontal, *, inset=False):
+        """Use the lower edge when there is no room for labels on the right."""
+        try:
+            bar = plotter.scalar_bars[VisualEngine.COLORBAR_TITLE]
+        except (KeyError, AttributeError):
+            return
+        if horizontal:
+            bar.SetOrientationToHorizontal()
+            # Leave the lower left free for the sloping Y title. Keep the bar
+            # and both endpoint labels inside the right edge.
+            bar.SetPosition(.36 if inset else .15, .025)
+            bar.SetWidth(.54 if inset else .70)
+            bar.SetHeight(.085)
+        else:
+            bar.SetOrientationToVertical()
+            bar.SetPosition(.88, .08)
+            bar.SetWidth(.08)
+            bar.SetHeight(.84)
+        # VTK places annotations on the opposite side from tick labels.
+        # Keep the visible set on the inside of a compact horizontal bar.
+        if horizontal and bar.GetDrawAnnotations():
+            bar.SetTextPositionToPrecedeScalarBar()
+        else:
+            bar.SetTextPositionToSucceedScalarBar()
+        return bar
+
+    @staticmethod
     def _3d_colorbar_args(plotter):
         return {
             "title": VisualEngine.COLORBAR_TITLE,
@@ -1305,15 +1358,33 @@ class VisualEngine:
             canvas.draw_idle()
             return False
 
-    #: 3D 三条轴名的既有默认文字（用户没有改名时使用）。
-    DEFAULT_3D_AXIS_TITLES = ("Kx", "Ky", "E (eV)")
+    #: 没有轴元数据时仅显示轴名，不推断物理单位。
+    DEFAULT_3D_AXIS_TITLES = ("Kx", "Ky", "E")
+
+    @staticmethod
+    def _volume_ticks(values, label_count):
+        """Map evenly spaced positions in the voxel grid to physical coordinates."""
+        if values is None or not len(values):
+            return ()
+        if len(values) == 1:
+            return (float(values[0]),)
+        size = len(values)
+        positions = np.linspace(0, size - 1, min(size, max(2, label_count)))
+        ticks = []
+        for position in positions:
+            start = int(position)
+            value = float(values[start])
+            if position > start:
+                value += (position - start) * (float(values[start + 1]) - value)
+            ticks.append(value)
+        return tuple(ticks)
 
     @staticmethod
     def render_axes(plotter, data_shape, coords, axis_titles=None, spacing=None,
-                    full_shape=None):
+                    full_shape=None, label_count=5):
         """重画 3D 坐标轴与刻度；axis_titles 为 X/Y/E 三条轴名。
 
-        传 None 时沿用既有默认文字，保持旧调用与既有截图不变。spacing 与
+        传 None 时使用无单位轴名。spacing 与
         full_shape 给出实际世界盒（绘制比例），坐标轴盒必须与数据体贴合；缺省时
         退回历史「每轴 200 单位」。
         """
@@ -1334,9 +1405,13 @@ class VisualEngine:
             titles = [str(title or "") for title in axis_titles][:3] + [""] * 3
         try:
             # 获取物理范围用于 Title 显示
-            xp, yp, zp = coords['X'], coords['Y'], coords['E']
-
             plotter.remove_bounds_axes()
+            axes = [coords.get(key) for key in ("X", "Y", "E")]
+            ticks = [VisualEngine._volume_ticks(values, label_count) for values in axes]
+            if not all(ticks):
+                return
+            # VTK needs both ends of each edge. A singleton gets one label and a blank.
+            nx, ny, nz = (max(2, len(items)) for items in ticks)
 
             # 根据背景色自动调整标尺颜色
             bg = plotter.background_color
@@ -1349,13 +1424,24 @@ class VisualEngine:
             actor = plotter.show_bounds(
                 bounds=[0.0, box_lengths[0], 0.0, box_lengths[1], 0.0, box_lengths[2]],
                 grid='back', location='outer', ticks='both',
-                axes_ranges=[float(np.min(xp)), float(np.max(xp)), float(np.min(yp)), float(np.max(yp)),
-                    float(np.min(zp)), float(np.max(zp))], font_size=10, color=ax_color, fmt="%.2f", xtitle=titles[0],
+                n_xlabels=nx, n_ylabels=ny, n_zlabels=nz,
+                axes_ranges=[float(fn(values)) for values in axes for fn in (np.min, np.max)],
+                font_size=10, color=ax_color, fmt="%.2f", xtitle=titles[0],
                 ytitle=titles[1], ztitle=titles[2], render=False)
 
-            actor.SetAxisLabels(0, make_axis_labels(vmin=float(xp[0]), vmax=float(xp[-1]), n=actor.n_xlabels, fmt="%.2f"))
-            actor.SetAxisLabels(1, make_axis_labels(vmin=float(yp[0]), vmax=float(yp[-1]), n=actor.n_ylabels, fmt="%.2f"))
-            actor.SetAxisLabels(2, make_axis_labels(vmin=float(zp[0]), vmax=float(zp[-1]), n=actor.n_zlabels, fmt="%.2f"))
+            for i, values in enumerate(ticks):
+                fmt = "%.2f"
+                if len(values) < 5:
+                    for precision in range(3, 16):
+                        fmt = f"%.{precision}g"
+                        if len({fmt % t for t in values}) == len(set(values)):
+                            break
+                labels = vtk.vtkStringArray()
+                for value in values:
+                    labels.InsertNextValue(fmt % value)
+                if len(values) == 1:
+                    labels.InsertNextValue("")
+                actor.SetAxisLabels(i, labels)
         except Exception as e:
             print(f"Axes Error: {e}")
 
@@ -1649,7 +1735,9 @@ class VolumeRenderSession:
         self.level_info = None
         self._style_signature = None
         self._display_signature = None
+        self._legend_lut = None
         self._clip_signature = None
+        self._grid_angle = 0.0
         self._axes_signature = None
         self._axes_state = None
         self._domain_signature = None
@@ -1719,7 +1807,9 @@ class VolumeRenderSession:
         self.level_info = None
         self._style_signature = None
         self._display_signature = None
+        self._legend_lut = None
         self._clip_signature = None
+        self._grid_angle = 0.0
         self._axes_signature = None
         self._axes_state = None
         self._domain_signature = None
@@ -1874,6 +1964,7 @@ class VolumeRenderSession:
         axis_titles=None,
         display_fields=None,
         display_token=None,
+        rotation_angle=0.0,
         render=True,
     ):
         source = np.asarray(data, dtype=np.float32)
@@ -2004,8 +2095,7 @@ class VolumeRenderSession:
                                   or previous_display[4] != display_signature[4]),
                 )
                 self._style_signature = signature if display_fields is None else None
-                if display_fields is not None:
-                    self._display_signature = display_signature
+                self._display_signature = display_signature if display_fields is not None else None
             if display_fields is not None:
                 distance = float(display_fields.get(
                     "opacity_unit_distance", self.volume.GetProperty().GetScalarOpacityUnitDistance(),
@@ -2015,6 +2105,7 @@ class VolumeRenderSession:
                 scalar_bar = self.plotter.scalar_bars[VisualEngine.COLORBAR_TITLE]
                 lut = VisualEngine._3d_colorbar_lut(cmap, self.level_info)
                 scalar_bar.SetLookupTable(lut)
+                self._legend_lut = lut
                 VisualEngine._apply_3d_colorbar_ticks(self.plotter, self.level_info, normalized=True)
             except (KeyError, AttributeError):
                 pass
@@ -2022,6 +2113,7 @@ class VolumeRenderSession:
             if self.display_channel is not None:
                 self.display_channel.detach()
                 self.display_channel = None
+                self._display_signature = None
                 self._style_signature = None
             self._attach_alpha_channel()
             self._update_style(levels_params, opac_mode, cmap, include_zero=bool(include_zero))
@@ -2029,9 +2121,10 @@ class VolumeRenderSession:
             try:
                 scalar_bar = self.plotter.scalar_bars[VisualEngine.COLORBAR_TITLE]
                 scalar_bar.SetLookupTable(self.volume.mapper.lookup_table)
+                self._legend_lut = None
             except (KeyError, AttributeError):
                 pass
-        self._update_clipping(clip_ranges)
+        self.rotate_grid(rotation_angle, clip_ranges)
         self._update_axes(bool(show_axes), core_coords, axis_titles)
         self._set_interactive_quality(quality, quality_config)
 
@@ -2137,6 +2230,9 @@ class VolumeRenderSession:
         self.data_token = self._array_token(data)
         self.level_info = None
         self._style_signature = None
+        # A forced refresh (e.g. recipe restore) can preserve display tokens.
+        # Rebuild the scalar levels and both display channels for this data.
+        self._display_signature = None
         self._alpha_state = None
         if self.alpha_channel is not None:
             if self.alpha_channel.buffer.shape[0] == int(buffer.size):
@@ -2228,6 +2324,15 @@ class VolumeRenderSession:
         values = self.OPACITY_MAPS.get(str(opac_mode), self.OPACITY_MAPS["linear"])
         return display_transfer.mapped_opacity(values, level_info)
 
+    def rotate_grid(self, angle, clip_ranges=None):
+        if angle or self._grid_angle:
+            bounds = self._domain_signature[1]
+            set_volume_rotation(self.volume, angle, bounds, self._spacing)
+            self._grid_angle = angle
+            if angle and clip_ranges is None:
+                clip_ranges = volume_clip(bounds, self._spacing)
+        self._update_clipping(clip_ranges)
+
     def _update_clipping(self, clip_ranges):
         signature = None if clip_ranges is None else tuple(float(value) for value in clip_ranges)
         if signature == self._clip_signature or self.volume is None:
@@ -2263,6 +2368,45 @@ class VolumeRenderSession:
             self._axes_signature = None
             self._update_axes(*state)
 
+    def update_viewport_layout(self, width, height):
+        """Only the axis actor and scalar bar need to change on a grid resize."""
+        state = getattr(self, "_axes_state", None)
+        titles = state[2] if state and state[0] else None
+        long_title = titles is not None and any(len(str(title or "")) > 8 for title in titles)
+        scale, labels, horizontal = VisualEngine.volume_viewport_layout(
+            width, height, long_title=long_title)
+        bar = VisualEngine.layout_volume_legend(
+            self.plotter, horizontal, inset=long_title and min(width, height) >= 320)
+        if bar is not None and self.level_info is not None:
+            # The lower corner of the cube projects onto the centre of a
+            # compact legend. Keep both endpoints and restore the midpoint
+            # on enlargement. Never edit the volume mapper's lookup table.
+            lut = self._legend_lut
+            if lut is not None and bar.GetLookupTable() is lut:
+                if lut.GetNumberOfAnnotatedValues() != (2 if horizontal else 3):
+                    values = {0.: "black_value", 1.: "white_value"}
+                    if not horizontal:
+                        values[.5] = "gray_value"
+                    lut.ResetAnnotations()
+                    lut.annotations = {k: VisualEngine._format_level_tick(self.level_info[v])
+                                       for k, v in values.items()}
+            elif not bar.GetDrawAnnotations() and bar.GetUseCustomLabels():
+                ticks = VisualEngine._level_ticks(self.level_info)
+                if horizontal and len(ticks) == 3:
+                    ticks = ticks[::2]
+                current = bar.GetCustomLabels()
+                if current is not None and current.GetNumberOfValues() != len(ticks):
+                    levels = vtk.vtkDoubleArray()
+                    for tick in ticks:
+                        levels.InsertNextValue(tick)
+                    bar.SetCustomLabels(levels)
+                    bar.SetNumberOfLabels(len(ticks))
+        if labels != getattr(self, "_axis_label_count", 5):
+            self._axis_label_count = labels
+            if state is not None and self.active:
+                self._update_axes(*state)
+        return scale
+
     def _update_axes(self, show_axes, coords, axis_titles=None):
         self._axes_state = bool(show_axes), coords, axis_titles
         box_spacing = getattr(self, "_spacing", None)
@@ -2270,14 +2414,10 @@ class VolumeRenderSession:
         box_full_shape = domain[0] if domain is not None else None
         coord_signature = None
         if show_axes and coords:
-            pieces = []
-            for key in ("X", "Y", "E"):
-                values = np.asarray(coords.get(key, []))
-                if values.size == 0:
-                    pieces.append((key, 0, 0.0, 0.0))
-                else:
-                    pieces.append((key, len(values), float(values[0]), float(values[-1])))
-            coord_signature = tuple(pieces)
+            coord_signature = tuple(
+                VisualEngine._volume_ticks(coords.get(key), getattr(self, "_axis_label_count", 5))
+                for key in ("X", "Y", "E")
+            )
         # 轴名要进签名：坐标没变但改了名时同样需要重画。隐藏状态下也记名字，
         # 这样先改名、后打开坐标轴开关能直接生效。
         title_signature = (
@@ -2287,7 +2427,7 @@ class VolumeRenderSession:
         )
         signature = (
             bool(show_axes), coord_signature, title_signature,
-            box_spacing, box_full_shape,
+            box_spacing, box_full_shape, getattr(self, "_axis_label_count", 5),
         )
         if signature == self._axes_signature:
             return
@@ -2295,6 +2435,7 @@ class VolumeRenderSession:
             VisualEngine.render_axes(
                 self.plotter, self.grid.dimensions, coords, axis_titles=axis_titles,
                 spacing=box_spacing, full_shape=box_full_shape,
+                label_count=getattr(self, "_axis_label_count", 5),
             )
         else:
             self.plotter.remove_bounds_axes()

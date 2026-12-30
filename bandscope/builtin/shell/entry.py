@@ -5,7 +5,7 @@
 1. 注册 `core.shell` 服务（`ShellService`）；
 2. 向 `ui.slot` 贡献外壳自带的顶栏主题开关（填充 `anchor:tb.theme`）与设置按钮
    （填充 `anchor:tb.settings`）；
-3. 向 `ext.settings_pages` 贡献内置「插件管理」与「核心服务提供者」两页。
+3. 向 `ext.settings_pages` 贡献插件管理、存储管理与核心服务提供者页面。
 所有贡献都由 `PluginContext` 追踪，停用时自动释放；`deactivate()` 关闭主窗口与设置窗口。
 """
 from __future__ import annotations
@@ -19,7 +19,7 @@ from bandscope.contracts.services import (
     EXT_UI_SLOTS,
     SERVICE_CONTRACT_VERSION,
 )
-from bandscope.contracts.ui import SettingsPageSpec, SlotContribution
+from bandscope.contracts.ui import AnchorSpec, SettingsPageSpec, SlotContribution
 
 PLUGIN_ID = "builtin.shell"
 
@@ -38,6 +38,14 @@ def create_settings_button_widget(parent, ctx):
     return service.make_settings_button(parent, ctx)
 
 
+def create_language_button(parent, ctx):
+    return ctx.get_service(CORE_SHELL).make_language_button(parent)
+
+
+def create_language_page(parent, ctx):
+    return ctx.get_service(CORE_SHELL).make_language_page(parent)
+
+
 def create_plugin_manager_page(parent, ctx):
     service = ctx.get_service(CORE_SHELL)
     return service.create_plugin_manager_page(parent)
@@ -46,6 +54,11 @@ def create_plugin_manager_page(parent, ctx):
 def create_provider_settings_page(parent, ctx):
     service = ctx.get_service(CORE_SHELL)
     return service.create_provider_settings_page(parent)
+
+
+def create_storage_page(parent, ctx):
+    from bandscope.builtin.shell.storage_page import StoragePage
+    return StoragePage(ctx.get_service("kernel.storage_admin", required=False), parent)
 
 
 class ShellPlugin(BandScopePlugin):
@@ -63,6 +76,25 @@ class ShellPlugin(BandScopePlugin):
 
         service = ShellService(ctx)
         ctx.register_service(CORE_SHELL, service, version=SERVICE_CONTRACT_VERSION)
+        ctx.contribute(
+            EXT_UI_SLOTS,
+            SlotContribution(
+                item_id="builtin.shell:language",
+                slot_id="top_toolbar.right",
+                anchor=AnchorSpec(relative_to="anchor:tb.settings", position="before"),
+                widget_factory=create_language_button,
+            ),
+        )
+        ctx.contribute(
+            EXT_SETTINGS_PAGES,
+            SettingsPageSpec(
+                page_id="builtin.shell:language",
+                title="Language",
+                category="anchor:settings.general",
+                factory=create_language_page,
+                order=0.0,
+            ),
+        )
         ctx.contribute(
             EXT_UI_SLOTS,
             SlotContribution(
@@ -99,6 +131,16 @@ class ShellPlugin(BandScopePlugin):
                 category="anchor:settings.providers",
                 factory=create_provider_settings_page,
                 order=10.0,
+            ),
+        )
+        ctx.contribute(
+            EXT_SETTINGS_PAGES,
+            SettingsPageSpec(
+                page_id="builtin.shell:storage",
+                title="存储管理",
+                category="anchor:settings.plugins",
+                factory=create_storage_page,
+                order=15.0,
             ),
         )
         status_service = None

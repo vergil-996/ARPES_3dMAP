@@ -82,6 +82,10 @@ class _ScaleDenoisePlugin(BandScopePlugin):
     """测试去噪插件：对输入乘以固定倍数以便精确核对单次应用。"""
 
     def activate(self, ctx) -> None:
+        # 与去噪贡献同一外部身份，通过普通服务代理验证跨插件复用。
+        self.crop = ctx.get_service(CROP_SELECTION_SERVICE)
+        self.enhancement = ctx.get_service(LOCAL_ENHANCEMENT_SERVICE)
+
         def _run(req):
             factor = float(req.params.get("factor", 2.0))
             return np.asarray(req.array, dtype=np.float32) * factor
@@ -138,13 +142,14 @@ class Stage4BExtensibilityTests(unittest.TestCase):
                 kernel.activate_plugin_object(LocalEnhancementPlugin(), plugin_id="builtin.local_enhancement", version="2.0.0")
                 kernel.activate_plugin_object(DenoisePlugin(), plugin_id="builtin.denoise", version="2.0.0")
                 kernel.activate_plugin_object(_CustomColormapPlugin(), plugin_id="lab_cmap", version="1.0.0")
-                kernel.activate_plugin_object(_ScaleDenoisePlugin(), plugin_id="lab_denoise", version="1.0.0")
+                consumer = _ScaleDenoisePlugin()
+                kernel.activate_plugin_object(consumer, plugin_id="lab_denoise", version="1.0.0")
 
                 data = kernel.services.lookup(CORE_DATA)
                 workspace = kernel.services.lookup(CORE_WORKSPACE)
                 display = kernel.services.lookup(STATE_SERVICE_ID)
-                crop_svc = kernel.services.lookup(CROP_SELECTION_SERVICE)
-                enh_svc = kernel.services.lookup(LOCAL_ENHANCEMENT_SERVICE)
+                crop_svc = consumer.crop
+                enh_svc = consumer.enhancement
                 denoise_svc = kernel.services.lookup(PIPELINE_SERVICE_ID)
 
                 r1 = data.load_source(str(f1), activate=True, auto_open=False)

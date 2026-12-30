@@ -299,6 +299,7 @@ class CurveStyleEditor(QWidget):
     def _build_presets(self):
         layout = self._tab("预设")
         self.preset_combo = QComboBox()
+        self.preset_combo.setProperty("i18nSkip", True)  # User names double as preset keys.
         layout.addWidget(self.preset_combo)
         for title, callback in (("应用预设", self._apply_preset), ("保存 / 覆盖预设", self._save_preset), ("删除预设", self._delete_preset)):
             button = QPushButton(title)

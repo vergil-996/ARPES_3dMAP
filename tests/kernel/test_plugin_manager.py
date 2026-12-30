@@ -638,6 +638,37 @@ class _AdminCallerPlugin(BandScopePlugin):
 
 
 class PluginAdminWiringTests(unittest.TestCase):
+    def test_manager_handoff_requires_original_digest_and_preserves_agent_edits(self):
+        base = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        runtime = _runtime(base)
+        self.addCleanup(runtime.shutdown)
+        shell = _AdminCallerPlugin()
+        runtime.activate_plugin_object(shell, plugin_id="builtin.shell")
+        other = _AdminCallerPlugin()
+        runtime.activate_plugin_object(other, plugin_id="third.party")
+        source = runtime.plugin_manager().projects_store.create("my.project")
+        pid, digest = source.plugin_id, source.digest
+        self.assertFalse(other.proxy.handoff_project(pid, digest)["ok"])
+        self.assertFalse(shell.proxy.handoff_project(pid, digest)["ok"])
+
+        class Agent(BandScopePlugin):
+            def activate(self, ctx):
+                ctx.register_service("core.agent", self, version="2.0")
+
+        agent = runtime.activate_plugin_object(Agent(), plugin_id="builtin.agent")
+        target = agent.data_dir / "projects" / pid
+        self.assertFalse(shell.proxy.handoff_project(pid, "stale")["ok"])
+        self.assertFalse(target.exists())
+        for _ in range(2):
+            result = shell.proxy.handoff_project(pid, digest)
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(result["result"]["digest"], digest)
+        self.assertEqual((target / "entry.py").read_bytes(), (source.path / "entry.py").read_bytes())
+        (target / "entry.py").write_text("# keep this change", encoding="utf-8")
+        self.assertFalse(shell.proxy.handoff_project(pid, digest)["ok"])
+        self.assertEqual((target / "entry.py").read_text(encoding="utf-8"), "# keep this change")
+        self.assertEqual(runtime.plugin_manager().projects_store.digest(pid), digest)
+
     def test_upgrade_and_restore_previous_through_shell_service(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)

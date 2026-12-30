@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ast
 import json
+import math
 import os
 import re
 import shutil
@@ -562,6 +563,7 @@ class _RestrictedRunner:
         while True:
             if cancelled is not None and cancelled():
                 self._sandbox.terminate()
+                self._sandbox.wait(handle, 5000, terminate_on_deadline=True)
                 result = {"state": "cancelled", "exit_code": 1}
                 break
             remaining = deadline - time.monotonic()
@@ -587,10 +589,6 @@ class _RestrictedRunner:
                 box.close()
             except Exception:
                 pass
-        try:
-            shutil.rmtree(self._base, ignore_errors=True)
-        except OSError:
-            pass
 
 
 class FakeRunner:
@@ -655,6 +653,60 @@ def expected_rank_for(one_kind: str) -> Optional[int]:
     return None
 
 
+def select_input(spec: Mapping[str, Any], data: np.ndarray, axes: Sequence[Mapping[str, Any]],
+                 mask: Optional[np.ndarray] = None) -> Dict[str, Any]:
+    """Slice signal, quality, physical coordinates and original indices together."""
+    expected = expected_rank_for(spec["kind"])
+    if data.ndim != expected:
+        raise Rejected("input_unavailable", name=spec.get("name"), reason="rank_mismatch",
+                       expected_rank=expected, actual_rank=int(data.ndim))
+    if len(axes) != data.ndim:
+        raise Rejected("input_unavailable", reason="missing_axis")
+    if "reference" in spec:
+        raise Rejected("invalid_arguments", field="reference", reason="unsupported_reference",
+                       next_action="请用单独的 volume4d 输入及 frames 指定参考帧。")
+    roles = [axis["role"] for axis in axes]
+    ranges = spec.get("ranges") or {}
+    if set(ranges) - set(roles):
+        raise Rejected("invalid_arguments", field="ranges", reason="missing_axis")
+    frames = spec.get("frames")
+    if frames is not None and (data.ndim != 4 or roles[-1] != "T" or "T" in ranges):
+        raise Rejected("invalid_arguments", field="frames", reason="requires_scan_without_time_range")
+    selected = []
+    for dim, axis in enumerate(axes):
+        values = np.asarray(axis["values"], dtype=np.float64)
+        if values.ndim != 1 or values.size != data.shape[dim] or not np.all(np.isfinite(values)):
+            raise Rejected("input_unavailable", reason="invalid_axis", axis=axis["role"])
+        indices = np.arange(values.size, dtype=np.int64)
+        if frames is not None and dim == 3:
+            if (not frames or any(type(i) is not int or not 0 <= i < values.size for i in frames)
+                    or len(set(frames)) != len(frames)):
+                raise Rejected("invalid_arguments", field="frames", reason="invalid_frame_indices")
+            indices = np.asarray(frames, dtype=np.int64)
+        elif axis["role"] in ranges:
+            low, high = sorted(ranges[axis["role"]])
+            indices = np.flatnonzero((values >= low) & (values <= high))
+            if not indices.size:
+                raise Rejected("input_unavailable", name=spec.get("name"), reason="empty_range")
+        selected.append(dict(axis, values=values[indices], indices=indices))
+    # Match _build_process_arrays (float64 data, float64 axes and int64 indices).
+    # Do this before slicing, so a narrow final axis never needs a full scan copy.
+    sizes = [int(a["indices"].size) for a in selected]
+    nbytes = math.prod(sizes) * 8 + sum(sizes) * 16
+    if nbytes > MAX_INPUT_BYTES:
+        raise Rejected("input_too_large", name=spec.get("name"), bytes=nbytes, limit=MAX_INPUT_BYTES,
+                       next_action="请缩小物理范围或分批指定扫描帧。")
+    if frames is not None or tuple(sizes) != data.shape:
+        index = np.ix_(*(a["indices"] for a in selected))
+        data = data[index]
+        if mask is not None:
+            mask = mask[index]
+    result = np.array(data, dtype=np.float64, copy=True)
+    if mask is not None:
+        result[~mask] = np.nan
+    return {"data": result, "axes": selected}
+
+
 def _numeric_summary(array: np.ndarray) -> Dict[str, Any]:
     data = np.asarray(array, dtype=np.float64)
     summary = {
@@ -677,6 +729,7 @@ def run_oneshot(
     *,
     resolve_inputs: Callable[[Mapping[str, Any]], Mapping[str, Any]],
     runner_factory: Optional[Callable[[Path, float], Any]] = None,
+    storage: Any = None,
     timeout: float = DEFAULT_TIMEOUT,
     export_dir: Optional[Path] = None,
     cancelled: Optional[Callable[[], bool]] = None,
@@ -690,6 +743,8 @@ def run_oneshot(
     except Rejected as exc:
         return {"ok": False, "error_code": exc.code, "executed": False, **exc.details}
 
+    if cancelled is not None and cancelled():
+        return {"ok": False, "error_code": "cancelled", "executed": False, "saved_files": []}
     status = isolation_status()
     if not status.get("ok"):
         return _isolation_failure(normalized["request_id"], status.get("reason", ""), status.get("detail", ""))
@@ -697,6 +752,16 @@ def run_oneshot(
         return {"ok": False, "error_code": "invalid_arguments", "field": "outputs",
                 "reason": "export_directory_unavailable", "executed": False,
                 "message": "输出带 filename 需要已授权导出目录。"}
+
+    if export_dir is not None:
+        planned = set()
+        for item in outputs:
+            if item.get("filename"):
+                target = Path(export_dir) / item["filename"]
+                if target in planned or target.exists():
+                    return {"ok": False, "error_code": "file_exists", "executed": False,
+                            "request_id": normalized["request_id"], "path": str(target), "saved_files": []}
+                planned.add(target)
 
     try:
         prepared_inputs = []
@@ -718,17 +783,18 @@ def run_oneshot(
     if total_bytes > MAX_INPUT_BYTES:
         return {"ok": False, "error_code": "input_too_large", "executed": False,
                 "bytes": int(total_bytes), "limit": int(MAX_INPUT_BYTES)}
-    if runner_factory is None:
-        base = Path(tempfile.mkdtemp(prefix=WORK_PREFIX))
-        runner = _RestrictedRunner(base, timeout)
-        cleanup_runner = True
-    else:
-        base = Path(tempfile.mkdtemp(prefix=WORK_PREFIX))
-        runner = runner_factory(base, timeout)
-        cleanup_runner = True
+    if cancelled is not None and cancelled():
+        return {"ok": False, "error_code": "cancelled", "executed": False, "saved_files": []}
+    try:
+        base = Path(storage.allocate_temp("oneshot") if storage is not None
+                    else tempfile.mkdtemp(prefix=WORK_PREFIX))
+    except Exception as exc:
+        return _isolation_failure(normalized["request_id"], "launch_failed", str(exc)[:200])
+    runner = None
     started = time.monotonic()
     try:
         try:
+            runner = (runner_factory or _RestrictedRunner)(base, timeout)
             exit_code, result = runner.execute(base / "work", code=normalized["code"],
                                                request=request, arrays=arrays, cancelled=cancelled)
         except Rejected as exc:
@@ -738,8 +804,8 @@ def run_oneshot(
         except Exception as exc:  # noqa: BLE001 - 启动失败如实报告不支持，不降级
             return _isolation_failure(normalized["request_id"], "launch_failed", str(exc)[:200])
         state = str(result.get("state") or "exited")
-        if state == "cancelled":
-            return {"ok": False, "error_code": "cancelled", "executed": False,
+        if state == "cancelled" or (cancelled is not None and cancelled()):
+            return {"ok": False, "error_code": "cancelled", "executed": True, "saved_files": [],
                     "request_id": normalized["request_id"]}
         if state == "terminated":
             return {"ok": False, "error_code": "timeout", "executed": True,
@@ -757,6 +823,7 @@ def run_oneshot(
                     "request_id": normalized["request_id"], **exc.details}
         summary_outputs: Dict[str, Any] = {}
         saved_files: List[str] = []
+        artifacts = []
         for item in outputs:
             array = arrays_out[item["index"]]
             entry = _numeric_summary(array)
@@ -765,12 +832,21 @@ def run_oneshot(
             summary_outputs[item["name"]] = entry
             if item.get("filename") and export_dir is not None:
                 target = Path(export_dir) / item["filename"]
-                if target.exists():
-                    return {"ok": False, "error_code": "file_exists", "executed": True,
-                            "request_id": normalized["request_id"], "path": str(target)}
-                target.parent.mkdir(parents=True, exist_ok=True)
-                np.savez(str(target), output=array)
-                saved_files.append(str(target))
+                if cancelled is not None and cancelled():
+                    return {"ok": False, "error_code": "cancelled", "executed": True,
+                            "request_id": normalized["request_id"], "saved_files": saved_files,
+                            "partial": bool(saved_files), "artifacts": artifacts}
+                try:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    with target.open("xb") as stream:
+                        np.savez(stream, output=array)
+                    saved_files.append(str(target))
+                    artifacts.append({"kind": "file", "ref": target.name, "bytes_written": target.stat().st_size})
+                except OSError as exc:
+                    return {"ok": False, "error_code": "file_exists" if isinstance(exc, FileExistsError)
+                            else "write_unknown", "executed": True, "request_id": normalized["request_id"],
+                            "path": str(target), "saved_files": saved_files, "partial": bool(saved_files),
+                            "artifacts": artifacts}
         return {
             "ok": True,
             "executed": True,
@@ -778,17 +854,24 @@ def run_oneshot(
             "code_info": code_info,
             "outputs": summary_outputs,
             "saved_files": saved_files,
+            "artifacts": artifacts,
             "duration": round(time.monotonic() - started, 3),
             "isolation": "restricted_process",
         }
     finally:
-        if cleanup_runner:
+        try:
+            if hasattr(runner, "close"):
+                runner.close()
+        finally:
             try:
-                if hasattr(runner, "close"):
-                    runner.close()
-            except Exception:
-                pass
-            shutil.rmtree(base, ignore_errors=True)
+                shutil.rmtree(base, ignore_errors=True)
+            finally:
+                if storage is not None:
+                    try:
+                        storage.release_temp(str(base))
+                    except Exception:
+                        # A revoked plugin proxy leaves the lease with kernel shutdown.
+                        pass
 
 
 __all__ = ["run_oneshot", "isolation_status", "FakeRunner", "_validate_code", "MAX_CURVES", "expected_rank_for"]

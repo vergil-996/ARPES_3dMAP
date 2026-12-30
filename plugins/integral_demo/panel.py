@@ -8,6 +8,7 @@ from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QComboBox, QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
 from bandscope.ui import theme
+from bandscope.ui.plugin_text import PluginText
 
 from .analysis import AXIS_CHOICES, AXIS_X, axis_label
 
@@ -23,6 +24,8 @@ class IntegralDemoCard(QFrame):
     def __init__(self, parent: Optional[QWidget] = None, runtime: Any = None) -> None:
         super().__init__(parent)
         self.setObjectName("integral_demo_card")
+        self.setProperty("i18nScope", "integral_demo")
+        self._text = getattr(runtime, "text", None) or PluginText()
         self._runtime = runtime
         self._disposed = False
         layout = QVBoxLayout(self)
@@ -96,9 +99,9 @@ class IntegralDemoCard(QFrame):
         except RuntimeError:
             pass
 
-    def set_status(self, message: str) -> None:
+    def set_status(self, message: str, **values: Any) -> None:
         try:
-            self.status.setText(str(message or ""))
+            self._text.bind(self.status, str(message or ""), **values)
         except RuntimeError:
             pass
 

@@ -2,11 +2,8 @@
 """独立 Blender 工程导出面板；冻结在 GUI 线程，数组与外部进程在 worker。"""
 from __future__ import annotations
 
-import datetime
 from pathlib import Path
-import sys
 import threading
-import uuid
 
 from PyQt5.QtCore import QObject, QRunnable, Qt, QThreadPool, QUrl, pyqtSignal, pyqtSlot
 from PyQt5.QtGui import QDesktopServices, QPixmap
@@ -23,7 +20,7 @@ from bandscope.builtin.export.blender_export import (
     BLENDER_PATH_SETTING, BlenderExportCancelled, assets_path_for, blender_version,
     detect_blender, remember_blender_path,
 )
-from bandscope.builtin.export.blender_index import BlenderProjectIndexStore
+from bandscope.builtin.export.blender_index import BlenderProjectIndexStore, blender_log_path
 from bandscope.builtin.export.blender_index_dialog import FloatingBubbleHost
 from bandscope.builtin.export.blender_jobs import BlenderProjectExportJob
 from bandscope.exporting.blender_project import (
@@ -759,12 +756,11 @@ class BlenderExportPanel(QWidget):
         if exists and overwrite is False:
             self.status_label.setText("目标已存在，未开始导出。")
             return False
-        log_root = Path.cwd() / ".local" / "logs"
-        if getattr(sys, "_MEIPASS", None):
-            from PyQt5.QtCore import QStandardPaths
-            log_root = Path(QStandardPaths.writableLocation(QStandardPaths.AppLocalDataLocation)) / "logs"
-        stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-        log_path = log_root / f"blender-export-{stamp}-{uuid.uuid4().hex[:8]}.log"
+        try:
+            log_path = blender_log_path(self._ctx, "export")
+        except (OSError, ValueError) as exc:
+            self.status_label.setText(f"日志目录不可用，未开始导出。{exc}")
+            return False
         self._cancel_event = threading.Event()
         self._freezing = True
         self.output_path = None

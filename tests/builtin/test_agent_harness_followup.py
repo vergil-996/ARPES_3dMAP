@@ -37,6 +37,35 @@ class Stage1APreconditionCardTests(unittest.TestCase):
     def setUpClass(cls):
         cls.app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
 
+    def test_german_skip_rejects_a_later_english_export_after_language_switch(self):
+        from bandscope.core import i18n
+
+        self.addCleanup(i18n.set_language, i18n.language_preference())
+        with tempfile.TemporaryDirectory() as tmp_s:
+            ctrl, rt, _ws, exp, queue, _reqs = _make_harness(Path(tmp_s), level="always", export_dir=None)
+            try:
+                def export(name):
+                    return _resp(calls=[(name, "export_1d", {
+                        "page_id": "pg-r1", "kind": "data", "fmt": "csv",
+                        "filename": name + ".csv", "request_id": "req-" + name,
+                    })])
+
+                queue[:] = [export("first"), export("renamed"), _resp("Skipped.")]
+                ctrl.send("Export the result as a CSV file.")
+                _pump(ctrl)
+                self.assertTrue(ctrl._precondition_hold)
+                i18n.set_language("de")
+                self.assertEqual(ctrl.send("Export überspringen").get("handled"), "intent")
+                i18n.set_language("en")
+                _pump(ctrl)
+                self.assertIsNone(ctrl._precondition_hold)
+                self.assertFalse(exp.calls)
+                self.assertEqual(ctrl.task.skipped_steps[0]["action"], "export")
+                self.assertFalse(queue)
+            finally:
+                ctrl.close()
+                rt.close()
+
     def test_invalid_dir_retries_on_same_card_and_skip_cancels_only_this_step(self):
         with tempfile.TemporaryDirectory() as tmp_s:
             tmp = Path(tmp_s)

@@ -19,6 +19,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Dict, Mapping, Optional, Tuple
 
 from bandscope.core.axis_units import axis_label, resolve_axis_unit
+from bandscope.exporting.publication_text import resolve_language
 
 STYLE_SCHEMA_VERSION = 1
 SETTINGS_PREFIX = "publication_export/v1"
@@ -121,6 +122,13 @@ class OutputOptions:
     # 透明背景：导出时不填充白底。PNG 写入 alpha 通道，PDF/SVG 页面底色留空，
     # 便于直接叠到深色幻灯片或后期排版里。
     transparent: bool = False
+    # 本图的渲染选项。语言在复现文件中独立保存，绝不混入共享尺寸偏好
+    # 或增加旧 publication.output 回读校验要求的字段。
+    language: Optional[str] = None
+
+    @property
+    def effective_language(self) -> str:
+        return resolve_language(self.language)
 
     def resolved_height_mm(self, family: str) -> float:
         if self.height_mm is not None:
@@ -144,6 +152,7 @@ class OutputOptions:
             int(self.dpi),
             str(self.fmt),
             bool(self.transparent),
+            self.effective_language,
         )
 
     def with_updates(self, **kwargs) -> "OutputOptions":
@@ -664,6 +673,7 @@ class PublicationSnapshot:
     source_session_id: Optional[str] = None
     view_recipe: Optional[Dict[str, Any]] = None
     recipe_error: str = ""
+    restored_publication: Mapping[str, Any] = field(default_factory=dict)
 
     def axis_label(self, axis_key: str) -> str:
         return axis_label(

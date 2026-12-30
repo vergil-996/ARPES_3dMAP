@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import csv
 import io
 import tempfile
 import unittest
@@ -156,6 +157,32 @@ class SpectralCurveCropTests(unittest.TestCase):
                 with self.exported(child) as data:
                     np.testing.assert_array_equal(data["E"], [1, 3])
                     np.testing.assert_array_equal(data["curves"], [[8, 7], [2, 1]])
+
+    def test_uncropped_time_trace_comparison_exports_all_columns(self):
+        times = [-70, 0, 35, 190]
+        traces = [dict(curve(f"K{i}", times, [100*i+j for j in range(4)]),
+                       x_axis_key="delay", xlabel="t (fs)", curve_kind="builtin:slice_dos")
+                  for i in range(1, 7)]
+        traces[0]["label"] = 'K1 ("上", 0.0)'
+        params = dict(comparison_kind="builtin:slice_dos", x_match_policy="shared",
+                      base_curve=traces[0], overlay_curves=traces[1:])
+        page = self.create("builtin:curve_comparison_1d", params)
+        provider = self.instance.plugin.provider(page.page_kind)
+        self.assertIn("csv", provider.export_formats_for(page))
+        with self.exported(page) as data:
+            np.testing.assert_array_equal(data["time"], times)
+            np.testing.assert_array_equal(data["curves"], [c["y_data"] for c in traces])
+        payload = provider.export_payload(page, "csv", self.data)
+        rows = list(csv.reader(io.StringIO(payload.text)))
+        self.assertEqual(rows[0][1:], [c["label"] for c in traces])
+        np.testing.assert_array_equal(np.asarray(rows[1:], dtype=float),
+                                      np.array([times]+[c["y_data"] for c in traces]).T)
+        params["x_match_policy"] = "per_curve"
+        traces[-1]["x_data"] = [-70, 0, 35, 200]
+        separate = self.create("builtin:curve_comparison_1d", params)
+        self.assertNotIn("csv", provider.export_formats_for(separate))
+        with self.exported(separate) as data:
+            self.assertEqual(len(data["curve_labels"]), 6)
 
     def test_old_rectangle_still_masks_y_before_new_interval(self):
         legacy = CropSelection("1d", ("E", "I"), (-2, 2, 0, 4))

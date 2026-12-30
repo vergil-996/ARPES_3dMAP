@@ -7,7 +7,7 @@ import ctypes
 import json
 import sys
 import threading
-from collections import OrderedDict, deque
+from collections import Counter, OrderedDict, deque
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
@@ -18,9 +18,10 @@ from PyQt5 import QtCore, QtGui, QtWidgets
 from bandscope.ui import theme
 from bandscope.ui.floating_layer import NON_BLOCKING_WINDOW_PROP
 
-from .cards import ENTRY_CARD_KINDS, make_card
+from .cards import ENTRY_CARD_KINDS, PLUGIN_SCOPE_LABELS, make_card
 from .deepseek import ENDPOINT
 from .export_dialog import ExportDialog
+from .language import ui
 from .model_capabilities import is_local_endpoint, is_official_deepseek, normalize_endpoint, resolve_capabilities
 from .project_groups import ProjectGroupStore
 from .tools import Rejected
@@ -190,8 +191,9 @@ _HINTS = {
     "measurement_limit": "测量超过计算或内存上限，请缩小数据范围。",
     "empty_source": "取样范围内没有有效数据。",
     "no_scan": "没有可用的扫描维度。",
-    "view_limit": "已打开六个视图。关闭一格后即可继续，原页面仍保留。",
+    "view_limit": "当前资源不足，未打开新视图。若页面已生成，可稍后直接打开该页。",
     "view_not_open": "此页面当前没有打开的视图。",
+    "view_not_found": "找不到指定视图，请核对目标页当前绑定的视图。",
     "inactive_source": "请先切换到目标数据源。",
     "invalid_value": "控件参数超出范围或格式不正确。",
     "unknown_control": "控件已失效，请重新查询当前页面。",
@@ -203,7 +205,7 @@ _HINTS = {
     "empty_plot": "所选范围没有可显示的有效样本。",
     "invalid_plot_axis": "图区坐标缺失、重复或非单调，无法可靠定位。请检查坐标轴。",
     "plot_limit": "已达到图片数量或大小上限，请缩小范围或新开一轮。",
-    "not_authorized": "请核对可见来源及导出目录。",
+    "not_authorized": "本次操作未获授权，请核对当前会话的来源、作品或导出目录权限。",
     "no_selections": "请先在来源页框选区域。",
     "file_exists": "该文件已存在，请选择新文件名。",
     "step_limit": "已达到单轮请求上限。",
@@ -314,7 +316,12 @@ class _ModelPopup(QtWidgets.QStyledItemDelegate):
     """Each provider is a small grey caption under a faint dashed rule; its models are the rows below."""
 
     def sizeHint(self, option, index):
-        return QtCore.QSize(0, 32 if index.data(_CAPTION) else 26)
+        if index.data(_CAPTION):
+            font = QtGui.QFont(option.font)
+            font.setPixelSize(11)
+            width = QtGui.QFontMetrics(font).horizontalAdvance(index.data()) + 22
+            return QtCore.QSize(width, 32)
+        return QtCore.QSize(super().sizeHint(option, index).width(), 26)
 
     def paint(self, painter, option, index):
         if not index.data(_CAPTION):
@@ -330,6 +337,72 @@ class _ModelPopup(QtWidgets.QStyledItemDelegate):
         painter.setPen(QtGui.QColor(theme.TEXT_3))
         painter.drawText(option.rect.adjusted(12, 8, -10, 0), QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter, index.data())
         painter.restore()
+
+
+class _ModelComboBox(WheelLockedComboBox):
+    """输入栏只为当前模型留宽，弹出时再按全部服务和模型测量。"""
+
+    _POPUP_MIN_WIDTH = 260
+
+    def __init__(self):
+        super().__init__()
+        self.setObjectName("agent_model_combo")
+        self.setModel(QtGui.QStandardItemModel(self))
+        self.setItemDelegate(_ModelPopup(self))
+        self.setEditable(True)
+        self.setInsertPolicy(QtWidgets.QComboBox.NoInsert)
+        self.setCompleter(None)
+        self.setMaxVisibleItems(14)
+        # 避免换肤后 Qt 把整个模型列表的最长名称缓存为最小宽度。
+        self.setSizeAdjustPolicy(QtWidgets.QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.setMinimumWidth(90)
+        self.view().setMinimumWidth(self._POPUP_MIN_WIDTH)
+        self.lineEdit().setStyleSheet(
+            f"QLineEdit {{ background: transparent; border: none; padding: 0; color: {theme.TEXT_1}; }}")
+        # 刷新服务列表会暂时屏蔽组合框的信号，编辑器仍会报告最新文本。
+        self.lineEdit().textChanged.connect(self._text_changed)
+        self.editing_model_id = False
+        self.lineEdit().textEdited.connect(self._editing_id)
+        self.setToolTip("模型")
+
+    def _editing_id(self):
+        self.editing_model_id = True
+
+    def _text_changed(self, text):
+        self.setToolTip(text or "模型")
+        self.updateGeometry()
+
+    def sizeHint(self):
+        editor = self.lineEdit()
+        metrics = editor.fontMetrics()
+        contents = QtCore.QSize(metrics.horizontalAdvance(editor.text()) + 8, metrics.height())
+        option = QtWidgets.QStyleOptionComboBox()
+        self.initStyleOption(option)
+        return self.style().sizeFromContents(QtWidgets.QStyle.CT_ComboBox, option, contents, self)
+
+    def _fit_popup(self, view, content_width, scrollable):
+        width = content_width + 2 * view.frameWidth()
+        if scrollable:
+            width += view.verticalScrollBar().sizeHint().width()
+        limit = self.screen().availableGeometry().width()
+        view.setMinimumWidth(min(limit, max(self._POPUP_MIN_WIDTH, width)))
+
+    def set_model_suggestions(self, names):
+        super().set_model_suggestions(names)
+        if names:
+            # 手输补全使用独立列表，刷新时可能仍在按上一次的输入过滤。
+            completer = self.lineEdit().completer()
+            popup = completer.popup()
+            popup.ensurePolished()
+            metrics = popup.fontMetrics()
+            width = max(metrics.horizontalAdvance(name) for name in names) + 12
+            self._fit_popup(popup, width, len(names) > completer.maxVisibleItems())
+
+    def showPopup(self):
+        self.editing_model_id = False
+        view = self.view()
+        self._fit_popup(view, view.sizeHintForColumn(0), self.count() > self.maxVisibleItems())
+        super().showPopup()
 
 
 class _SessionDelegate(QtWidgets.QStyledItemDelegate):
@@ -480,7 +553,7 @@ class _SidebarToggleButton(QtWidgets.QPushButton):
 
 
 class AgentDialog(QtWidgets.QDialog):
-    models_ready = QtCore.pyqtSignal(str, str, list)
+    models_ready = QtCore.pyqtSignal(str, str, list, str, int)
     config_changed = QtCore.pyqtSignal()
 
     def __init__(self, runtime: Any, *, controller: Any = None,
@@ -491,6 +564,7 @@ class AgentDialog(QtWidgets.QDialog):
         self._updating_sessions = False
         self.config = runtime.config
         self._shown = None
+        self._shown_model = ""
         self._model_signature = None
         self._fetching = set()
         self._recent_signature = None
@@ -1061,6 +1135,7 @@ class AgentDialog(QtWidgets.QDialog):
         chip_layout.setContentsMargins(8, 2, 4, 2)
         chip_layout.setSpacing(4)
         self.project_label = QtWidgets.QLabel("")
+        self.project_label.setProperty("i18nSkip", True)
         self.project_label.setTextFormat(QtCore.Qt.PlainText)
         self.project_label.setStyleSheet(f"color: {theme.TEXT_1}; font-size: 12px;")
         self.project_clear_button = QtWidgets.QPushButton("×")
@@ -1113,34 +1188,20 @@ class AgentDialog(QtWidgets.QDialog):
         row.setSpacing(4)
         self.plus = _icon_button("ic_fluent_add_filled", "选择 Skill", self._open_skill_menu, "quiet")
         self.plus.setAccessibleName("Skill")
-        self.model = WheelLockedComboBox()
-        self.model.setObjectName("agent_model_combo")
-        self.model.setModel(QtGui.QStandardItemModel(self.model))
-        self.model.setItemDelegate(_ModelPopup(self.model))
-        self.model.setEditable(True)
-        self.model.setInsertPolicy(QtWidgets.QComboBox.NoInsert)
-        self.model.setCompleter(None)
-        self.model.setMaxVisibleItems(14)
-        self.model.setMinimumWidth(90)
-        self.model.setMaximumWidth(240)
-        self.model.lineEdit().setStyleSheet(
-            f"QLineEdit {{ background: transparent; border: none; padding: 0; color: {theme.TEXT_1}; }}")
-        self.model.view().setMinimumWidth(260)
-        self.model.setToolTip("模型")
+        self.model = _ModelComboBox()
+        self.model.setProperty("i18nSkip", True)
         self.effort = WheelLockedComboBox()
         self.effort.setObjectName("agent_effort_combo")
         for title, value in (("关闭", "off"), ("low", "low"), ("medium", "medium"),
                              ("high", "high"), ("xhigh", "xhigh"), ("max", "max")):
             self.effort.addItem(title, value)
         self.effort.setCurrentIndex(5)
-        self.effort.setMinimumWidth(64)
         self.mode = WheelLockedComboBox()
         self.mode.setObjectName("agent_policy_combo")
         for value, title in _POLICY_LABELS.items():
             self.mode.addItem(title, value)
-            self.mode.setItemData(self.mode.count() - 1, _POLICY_TIPS[value], QtCore.Qt.ToolTipRole)
+            self.mode.setItemData(self.mode.count() - 1, ui(_POLICY_TIPS[value]), QtCore.Qt.ToolTipRole)
         self.mode.setCurrentIndex(1)
-        self.mode.setMinimumWidth(84)
         self.pause_button = _button("暂停", self._pause_or_resume, "quiet")
         self.pause_button.setToolTip("暂停任务")
         self.pause_button.hide()
@@ -1167,6 +1228,30 @@ class AgentDialog(QtWidgets.QDialog):
         self.send_hint.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
         self.send_hint.hide()
         layout.addWidget(self.send_hint)
+        save_row = QtWidgets.QHBoxLayout()
+        self.save_warning = _note("")
+        self.save_warning.setObjectName("agent_session_save_warning")
+        self.save_warning.setStyleSheet(f"color: {theme.WARNING}; font-size: 12px;")
+        self.save_warning.hide()
+        self.save_retry_button = _button("重试保存", self._retry_session_save)
+        self.save_retry_button.setObjectName("agent_session_save_retry")
+        self.save_retry_button.setToolTip("只保存当前会话，不会重新发送消息或执行操作。")
+        self.save_retry_button.hide()
+        self.save_folder_button = _button("另选目录…", lambda: self._retry_session_save(choose_folder=True))
+        self.save_folder_button.setObjectName("agent_session_save_folder")
+        self.save_folder_button.setToolTip(
+            "仅本次运行有效。当前会话和后续新会话将保存在所选目录下的 "
+            "BandScope-Recovery/plugin-data/builtin.agent/sessions。已保存的会话不会移动。")
+        self.save_folder_button.hide()
+        save_row.addWidget(self.save_warning, 1)
+        save_row.addWidget(self.save_retry_button)
+        save_row.addWidget(self.save_folder_button)
+        layout.addLayout(save_row)
+        self.storage_notice = _note("")
+        self.storage_notice.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
+        self.storage_notice.setObjectName("agent_session_storage_notice")
+        self.storage_notice.hide()
+        layout.addWidget(self.storage_notice)
 
         self.suggest = QtWidgets.QListWidget(self)
         self.suggest.setObjectName("skillSuggest")
@@ -1397,7 +1482,7 @@ class AgentDialog(QtWidgets.QDialog):
             if auth is not None and hasattr(auth, "level_value"):
                 auth_level = auth.level_value()
             return (session.id, len(session.entries), self.controller.state, cards, held_card_id,
-                    pending_plugin_id,
+                    pending_plugin_id, self._session_storage_state(),
                     session.work_mode, session.title, session.project_id, id(session.target),
                     bool(getattr(self.controller, "_restorable_pending", False)),
                     auth_level, getattr(self.controller, "builtin", None),
@@ -1748,12 +1833,12 @@ class AgentDialog(QtWidgets.QDialog):
         if controller is None:
             return
         mode = str(getattr(controller.session, "work_mode", "analysis") or "analysis")
-        label = _MODE_LABELS.get(mode, "处理分析")
+        label = ui(_MODE_LABELS.get(mode, "处理分析"))
         locked = self._work_mode_locked()
         self.work_bubble.setText(label + " ▾")
-        self.work_bubble.setAccessibleName("工作模式：" + label)
+        self.work_bubble.setAccessibleName(ui("工作模式：{name}", name=label))
         self.work_bubble.setToolTip(
-            _WORK_MODE_LOCK_MESSAGE if locked else "切换工作模式"
+            ui(_WORK_MODE_LOCK_MESSAGE if locked else "切换工作模式")
         )
         self.work_bubble.setProperty("locked", locked)
 
@@ -1896,8 +1981,11 @@ class AgentDialog(QtWidgets.QDialog):
         self.refresh_status()
 
     def _model_chosen(self, index: Optional[int] = None) -> None:
-        if index is None:
+        # QComboBox emits activated(first matching row) before editingFinished.
+        # A typed ID or completion must never select a different account with the same ID.
+        if index is None or self.model.editing_model_id:
             provider_id, model = self.config.active_id, self.model.currentText().strip()
+            self.model.editing_model_id = False
         else:
             provider_id, model = self.model.itemData(index) or (None, "")
         if not model:
@@ -1908,14 +1996,37 @@ class AgentDialog(QtWidgets.QDialog):
             self.config.set_model(model)
         except (OSError, ValueError, Rejected):
             self._show_send_hint(_HINTS["profile_unavailable"], "profile_unavailable")
+            self._model_signature = None
+            self._shown = None
             self.refresh_providers()
             return
         self.model.setCurrentText(model)
         self._sync_effort()
 
     # ------------------------------------------------------------------ 刷新
+    def retranslate_ui(self) -> None:
+        """Refresh computed captions without rebuilding drafts, cards or active turns."""
+        if self.controller is None or not hasattr(self, "mode"):
+            return
+        with QtCore.QSignalBlocker(self.mode):
+            for index in range(self.mode.count()):
+                value = self.mode.itemData(index)
+                if value in _POLICY_LABELS:
+                    self.mode.setItemText(index, ui(_POLICY_LABELS[value]))
+                    self.mode.setItemData(index, ui(_POLICY_TIPS[value]), QtCore.Qt.ToolTipRole)
+        self._sync_prompt_placeholder()
+        self._sync_work_mode()
+        self._sync_controls()
+        self._sync_usage()
+        self._source_caption()
+        self.refresh_sessions()
+        self.refresh_tool_history()
+        if self.mcp_row.isVisible():
+            self.refresh_mcp_status()
+
     def refresh_all(self) -> None:
-        if getattr(self, "_source_target", None) is not self.controller.session.target:
+        if (getattr(self, "_source_target", None) is not self.controller.session.target
+                or getattr(self, "_source_recipient", "") != self.controller.session.recipient_key):
             self._refresh_sources()
         self.refresh_status()
         self.refresh_feed()
@@ -2013,7 +2124,7 @@ class AgentDialog(QtWidgets.QDialog):
         if self.go.property("goState") == state:
             return
         self.go.setProperty("goState", state)
-        self.go.setToolTip("停止" if stop else "发送 (Enter)")
+        self.go.setToolTip(ui("停止" if stop else "发送 (Enter)"))
         self.go.setAccessibleName(self.go.toolTip())
         theme.style_push_button(self.go, "secondary" if stop else "primary")
         # A round, borderless action button beside the context ring.
@@ -2033,8 +2144,8 @@ class AgentDialog(QtWidgets.QDialog):
         stop_available = active or paused
         self._style_go(stop_available)
         self.pause_button.setVisible((active or paused) and not controller.restored_question)
-        self.pause_button.setText("继续" if paused else "暂停")
-        self.pause_button.setToolTip("继续任务" if paused else "暂停任务")
+        self.pause_button.setText(ui("继续" if paused else "暂停"))
+        self.pause_button.setToolTip(ui("继续任务" if paused else "暂停任务"))
         self.pause_button.setEnabled(active or paused)
         # 会话导航在任务运行或等待期间始终保持可用；仅锁定当前任务的工作模式切换。
         for widget in (self.sessions, self.fresh, self.search):
@@ -2050,7 +2161,7 @@ class AgentDialog(QtWidgets.QDialog):
             busy_text = "正在恢复…"
         else:
             busy_text = "正在思考…"
-        self.busy.setText(busy_text)
+        self.busy.setText(ui(busy_text))
         self.busy.setVisible(active and not paused and state not in (
             "waiting_question", "waiting_plan", "waiting_permission"))
 
@@ -2122,13 +2233,13 @@ class AgentDialog(QtWidgets.QDialog):
     def _sync_usage(self) -> None:
         used, tokens, window = self._usage_values()
         self.usage_ring.set_usage(used, window)
-        text = f"上下文 {format_tokens(used)} / {format_tokens(window)}"
+        text = ui("上下文 {used} / {window}", used=format_tokens(used), window=format_tokens(window))
         config = getattr(self.runtime, "config", None)
         limit = int(getattr(config, "session_tokens", 0) or 0) if config is not None else 0
         if limit:
-            text += f" · 本会话 {format_tokens(tokens)} / {format_tokens(limit)}"
+            text += ui(" · 本会话 {tokens} / {limit}", tokens=format_tokens(tokens), limit=format_tokens(limit))
         elif tokens:
-            text += f" · 本会话累计 {format_tokens(tokens)} tokens"
+            text += ui(" · 本会话累计 {tokens} tokens", tokens=format_tokens(tokens))
         self.usage_ring.setToolTip(text)
 
     def refresh_status(self) -> None:
@@ -2202,7 +2313,7 @@ class AgentDialog(QtWidgets.QDialog):
         if isinstance(target, Mapping) and target:
             alias = target.get("sample_alias") or target.get("source_alias") or target.get("source_id") or ""
             title = target.get("page_title") or target.get("page_id") or ""
-            tooltip += f"\n处理对象：{alias} / {title}"
+            tooltip += "\n" + ui("处理对象：{alias} / {title}", alias=alias, title=title)
         self.source_bubble.setToolTip(tooltip)
 
     def refresh_providers(self) -> None:
@@ -2216,15 +2327,24 @@ class AgentDialog(QtWidgets.QDialog):
     def _config_changed(self) -> None:
         provider = self.config.current()
         shown = provider.id if provider else None
-        signature = (shown, tuple((name, p.id, p.endpoint, p.model, tuple(self.config.models.get(p.id, ())))
+        model = provider.model if provider else ""
+        signature = (shown, tuple((name, p.id, p.endpoint, getattr(p, "api", ""), p.model,
+                                   tuple(self.config.models.get(p.id, ())))
                                   for name, p in self._providers()))
         if signature != self._model_signature:
             self._model_signature = signature
-            typed = self.model.currentText().strip() if shown == self._shown else ""
-            self._shown = shown
+            typed = self.model.currentText().strip() if (shown, model) == (self._shown, self._shown_model) else ""
+            self._shown, self._shown_model = shown, model
             with QtCore.QSignalBlocker(self.model):
                 self._fill_models()
-                self.model.setCurrentText(typed or (provider.model if provider else ""))
+                # Typing a model ID always targets the current service. The grouped
+                # menu is the explicit way to switch accounts, even for identical IDs.
+                self.model.set_model_suggestions(list(self.config.models.get(shown, ())))
+                for row in range(self.model.count()):
+                    if self.model.itemData(row) == (shown, model):
+                        self.model.setCurrentIndex(row)
+                        break
+                self.model.setCurrentText(typed or model)
         self._sync_effort()
         self._sync_usage()
         self._sync_hint()
@@ -2242,6 +2362,7 @@ class AgentDialog(QtWidgets.QDialog):
         items = self.model.model()
         for name, provider in self._providers():
             caption = QtGui.QStandardItem(name)
+            caption.setToolTip(name)
             caption.setFlags(QtCore.Qt.ItemIsEnabled)
             caption.setData(True, _CAPTION)
             items.appendRow(caption)
@@ -2250,6 +2371,7 @@ class AgentDialog(QtWidgets.QDialog):
                 names.insert(0, provider.model)
             for model in names:
                 row = QtGui.QStandardItem(model)
+                row.setToolTip(model)
                 row.setData((provider.id, model), QtCore.Qt.UserRole)
                 items.appendRow(row)
 
@@ -2260,7 +2382,9 @@ class AgentDialog(QtWidgets.QDialog):
                 canon = normalize_endpoint(provider.endpoint)
             except Rejected:
                 continue
-            token = (provider.id, canon)
+            api = getattr(provider, "api", "openai-completions")
+            generation = self.config.provider_credential_generation(provider.id)
+            token = (provider.id, canon, api, generation)
             if provider.id in self.config.models or token in self._fetching:
                 continue
             self._fetching.add(token)
@@ -2268,27 +2392,31 @@ class AgentDialog(QtWidgets.QDialog):
             if not key and not is_local_endpoint(provider.endpoint):
                 self._fetching.discard(token)
                 continue
-            threading.Thread(target=self._fetch_models, args=(provider.id, provider.endpoint, canon, key), daemon=True).start()
+            threading.Thread(target=self._fetch_models, args=(provider.id, provider.endpoint, canon, key, api, generation),
+                             daemon=True).start()
 
-    def _fetch_models(self, provider_id: str, endpoint: str, canon: str, key: str) -> None:
+    def _fetch_models(self, provider_id: str, endpoint: str, canon: str, key: str, api: str, generation: int) -> None:
         try:
-            models = list(self.config.model_fetcher(key, endpoint))
+            fetch = self.config.model_fetcher
+            models = list(fetch(key, endpoint) if api == "openai-completions" else fetch(key, endpoint, api=api))
         except Exception:
             models = []
         try:
-            self.models_ready.emit(provider_id, canon, models)
+            self.models_ready.emit(provider_id, canon, models, api, generation)
         except RuntimeError:
             pass  # 窗口在网络请求完成前已销毁。
 
-    def _apply_models(self, provider_id: str, endpoint: str, models: list) -> None:
+    def _apply_models(self, provider_id: str, endpoint: str, models: list,
+                      api: str = "openai-completions", generation: Optional[int] = None) -> None:
         try:
             canon = normalize_endpoint(endpoint)
         except Rejected:
             canon = endpoint
-        self._fetching.discard((provider_id, canon))
-        self._fetching.discard((provider_id, endpoint))
+        self._fetching.discard((provider_id, canon, api, generation))
+        if generation is not None and generation != self.config.provider_credential_generation(provider_id):
+            return
         for _, p in self._providers():
-            if p.id != provider_id:
+            if p.id != provider_id or getattr(p, "api", "openai-completions") != api:
                 continue
             try:
                 p_canon = normalize_endpoint(p.endpoint)
@@ -2298,8 +2426,50 @@ class AgentDialog(QtWidgets.QDialog):
                 self.config.set_models(provider_id, models)
                 break
 
+    def _session_storage_state(self) -> Tuple[str, bool, str]:
+        session = self.controller.session
+        unsaved = not getattr(session, "saved", True)
+        warning = getattr(session, "save_warning", "")
+        if unsaved and not warning:
+            warning = getattr(getattr(self.runtime, "sessions_store", None), "startup_warning", "")
+        return warning, bool(warning and unsaved), getattr(session, "storage_notice", "")
+
+    def _retry_session_save(self, *, choose_folder: bool = False) -> None:
+        controller = self.controller
+        session = controller.session
+        warning, can_choose, _ = self._session_storage_state()
+        if not warning or (choose_folder and not can_choose):
+            return
+        if choose_folder:
+            folder = QtWidgets.QFileDialog.getExistingDirectory(self, "请选择个人可写目录以保存当前及后续新会话")
+            if not folder:
+                return
+            # The folder chooser can run a nested event loop.
+            if (self.controller is not controller or controller.session is not session
+                    or not self._session_storage_state()[1]):
+                self._sync_hint()
+                return
+        try:
+            if choose_folder:
+                self.runtime.sessions_store.save_in_recovery_folder(session, folder)
+            else:
+                self.runtime.sessions_store.save(session)
+        except Exception:
+            # The store supplies the current warning. Never replay the failed action.
+            pass
+        self._sync_hint()
+        self.refresh_sessions()
+
     def _sync_hint(self) -> None:
-        empty = not self.controller.session.entries and not self._live_assistant_text
+        session = self.controller.session
+        warning, can_choose, notice = self._session_storage_state()
+        self.save_warning.setText(warning)
+        self.save_warning.setVisible(bool(warning))
+        self.save_retry_button.setVisible(bool(warning))
+        self.save_folder_button.setVisible(can_choose)
+        self.storage_notice.setText(notice)
+        self.storage_notice.setVisible(bool(notice))
+        empty = not session.entries and not self._live_assistant_text
         if not empty:
             self.hint.hide()
             return
@@ -2357,6 +2527,7 @@ class AgentDialog(QtWidgets.QDialog):
             if str(item.get("project_id") or item.get("id") or "").strip()
         ]
         rows.sort(key=lambda item: item["modified"] or 0, reverse=True)
+        names = Counter(str(item.get("name") or "").strip().casefold() for item in rows)
         try:
             installed = self.runtime.installed_project_versions(
                 item["project_id"] for item in rows
@@ -2365,6 +2536,8 @@ class AgentDialog(QtWidgets.QDialog):
             installed = {}
         for item in rows:
             item.setdefault("installed_version", installed.get(item["project_id"], ""))
+            name = str(item.get("name") or "").strip().casefold()
+            item["same_name"] = bool(name and names[name] > 1)
         _, counts = self._project_sessions_map()
         store = self._project_groups_store()
         rows_sig = tuple(
@@ -2372,6 +2545,9 @@ class AgentDialog(QtWidgets.QDialog):
                 item["project_id"],
                 str(item.get("name") or ""),
                 str(item.get("version") or ""),
+                str(item.get("digest") or ""),
+                str(item.get("source_label") or ""),
+                str(item.get("preview") or ""),
                 str(item.get("description") or ""),
                 float(item.get("modified") or 0),
                 str(item.get("installed_version") or ""),
@@ -2414,7 +2590,8 @@ class AgentDialog(QtWidgets.QDialog):
             color = theme.TEXT_1
         self.project_label.setText(text)
         self.project_label.setStyleSheet(f"color: {color}; font-size: 12px;")
-        tooltip = pid or name
+        tooltip = "\n".join(str(project.get(k) or "") for k in ("source_label", "preview", "project_id")
+                            if project.get(k))
         self.project_label.setToolTip(tooltip)
         self.project_chip.setToolTip(tooltip)
         self.project_chip.show()
@@ -2424,11 +2601,35 @@ class AgentDialog(QtWidgets.QDialog):
         self._sync_projects(force=True)
 
     def _continue_project(self, project_id: str) -> bool:
+        if not self._check_project_selection(project_id):
+            return False
         ok = self.controller.set_project(project_id)
         if not ok:
             self._show_send_hint("找不到已绑定的插件工程，请核对工程是否仍在制作目录中。", "project_missing")
         self._sync_projects(force=True)
         return ok
+
+    def _check_project_selection(
+        self, pid: str, snapshot: Optional[Mapping[str, Any]] = None,
+    ) -> bool:
+        # 菜单打开期间列表可能已刷新，仍须核对用户看到的那份作品。
+        if snapshot is None:
+            snapshot = next((p for p in self._recent_projects_cache if p["project_id"] == pid), None)
+        current = self.runtime.projects.summary(pid) if pid else {}
+        if not current or current.get("missing"):
+            self._show_send_hint("找不到这份作品，请从更新后的列表重新选择。", "project_missing")
+        elif self._same_project_revision(snapshot, current):
+            return True
+        else:
+            self._show_send_hint("作品的来源或内容已变化，或无法核实。请查看最新预览后重新选择。", "project_changed")
+        self._sync_projects(force=True)
+        return False
+
+    @staticmethod
+    def _same_project_revision(snapshot: Optional[Mapping[str, Any]], current: Mapping[str, Any]) -> bool:
+        return bool(snapshot and snapshot.get("digest") and all(
+            snapshot.get(k) == current.get(k) for k in ("project_id", "version", "digest", "source_label")
+        ))
 
     def _find_recent_session_for_project(self, project_id: str) -> Optional[str]:
         pid = str(project_id or "").strip()
@@ -2458,28 +2659,32 @@ class AgentDialog(QtWidgets.QDialog):
                 return name
         return pid or "未命名插件"
 
-    def _open_project_recent_session(self, project_id: str) -> bool:
+    def _open_project_recent_session(
+        self, project_id: str, snapshot: Optional[Mapping[str, Any]] = None,
+    ) -> bool:
         pid = str(project_id or "").strip()
-        if not pid or not self.runtime.projects.exists(pid):
-            self._show_send_hint("找不到已绑定的插件工程，请核对工程是否仍在制作目录中。", "project_missing")
-            return False
         recent_sid = self._find_recent_session_for_project(pid)
         if not recent_sid:
-            return self._open_project_new_session(pid)
+            return self._open_project_new_session(pid, snapshot)
+        if not self._check_project_selection(pid, snapshot):
+            return False
         if recent_sid != self._session_id():
             if not self._select_session(recent_sid):
-                return self._open_project_new_session(pid)
+                return self._open_project_new_session(pid, snapshot)
         if str(getattr(self.controller.session, "project_id", "") or "") != pid:
-            self.controller.set_project(pid)
+            if not self.controller.set_project(pid):
+                self._show_send_hint("这份作品已不可用，请重新选择。", "project_missing")
+                return False
         self._ensure_authoring_mode()
         self._sync_projects(force=True)
         self.input.setFocus()
         return True
 
-    def _open_project_new_session(self, project_id: str) -> bool:
+    def _open_project_new_session(
+        self, project_id: str, snapshot: Optional[Mapping[str, Any]] = None,
+    ) -> bool:
         pid = str(project_id or "").strip()
-        if not pid or not self.runtime.projects.exists(pid):
-            self._show_send_hint("找不到已绑定的插件工程，请核对工程是否仍在制作目录中。", "project_missing")
+        if not self._check_project_selection(pid, snapshot):
             return False
         name = self._project_display_name(pid)
         title = f"制作 {name}"[:30]
@@ -2584,13 +2789,14 @@ class AgentDialog(QtWidgets.QDialog):
         menu = QtWidgets.QMenu(self)
         if item is not None and item.data(0, _PROJECT_KIND_ROLE) == "project":
             pid = str(item.data(0, _PROJECT_ID_ROLE) or "").strip()
+            snapshot = next((p for p in self._recent_projects_cache if p["project_id"] == pid), {})
             open_recent = menu.addAction("回到最近会话")
             open_recent.triggered.connect(
-                lambda _checked=False, p=pid: self._open_project_recent_session(p)
+                lambda _checked=False: self._open_project_recent_session(pid, snapshot)
             )
             new_sess = menu.addAction("新建会话")
             new_sess.triggered.connect(
-                lambda _checked=False, p=pid: self._open_project_new_session(p)
+                lambda _checked=False: self._open_project_new_session(pid, snapshot)
             )
             menu.addSeparator()
             move_menu = menu.addMenu("移到分组")
@@ -2771,6 +2977,16 @@ class AgentDialog(QtWidgets.QDialog):
         return True
 
     @staticmethod
+    def _project_modified_text(item: Mapping[str, Any]) -> str:
+        stamp = item.get("modified_at") or item.get("modified")
+        if isinstance(stamp, (int, float)) and stamp > 0:
+            try:
+                return time.strftime("%Y-%m-%d %H:%M", time.localtime(stamp))
+            except (ValueError, OSError, OverflowError):
+                pass
+        return "时间未知"
+
+    @staticmethod
     def _project_tooltip(item: Mapping[str, Any], *, bound: bool, session_count: int) -> str:
         pid = str(item.get("project_id") or "")
         name = str(item.get("name") or pid or "未命名插件").strip()
@@ -2779,13 +2995,13 @@ class AgentDialog(QtWidgets.QDialog):
         installed = str(item.get("installed_version") or "").strip()
         error = str(item.get("error") or "").strip()
         complete = item.get("complete")
-        modified = item.get("modified")
-
         header = f"{name} (v{version})" if version else name
         lines = [header]
-        if pid:
-            lines.append(f"ID：{pid}")
-        if desc:
+        if item.get("source_label"):
+            lines.append(f"来源：{item['source_label']}")
+        if item.get("preview"):
+            lines.append(f"预览：{item['preview']}")
+        if desc and desc != item.get("preview"):
             lines.append(f"简介：{desc}")
         status_parts = []
         if installed:
@@ -2797,12 +3013,13 @@ class AgentDialog(QtWidgets.QDialog):
         if error:
             status_parts.append(f"错误：{error}")
         lines.append("状态：" + " · ".join(status_parts))
-        if isinstance(modified, (int, float)) and not isinstance(modified, bool) and modified > 0:
-            lines.append("更新时间：" + time.strftime("%Y-%m-%d %H:%M", time.localtime(modified)))
+        lines.append("更新时间：" + AgentDialog._project_modified_text(item))
         lines.append(f"关联会话：{session_count} 个")
         if bound:
             lines.append("当前会话已绑定")
         lines.append("双击回到最近会话，右键查看更多操作")
+        if pid:
+            lines.append(f"ID：{pid}")
         return "\n".join(lines)
 
     def _build_project_tree_item(
@@ -2833,6 +3050,10 @@ class AgentDialog(QtWidgets.QDialog):
             icon_color = theme.TEXT_3
             text_color = theme.TEXT_2
 
+        if item.get("same_name"):
+            source = item.get("source_label") or "来源未知"
+            preview = item.get("preview") or item.get("description") or "暂无预览"
+            label += f"\n{source} · {self._project_modified_text(item)}\n{' '.join(str(preview).split())}"
         node = QtWidgets.QTreeWidgetItem([label])
         node.setData(0, _PROJECT_KIND_ROLE, "project")
         node.setData(0, _PROJECT_ID_ROLE, pid)
@@ -2863,6 +3084,7 @@ class AgentDialog(QtWidgets.QDialog):
         store = self._project_groups_store()
         groups = store.groups()
         items = list(self._recent_projects_cache)
+        tree.setUniformRowHeights(not any(p.get("same_name") for p in items))
         bound_id = str(getattr(self.controller.session, "project_id", "") or "")
 
         self._updating_project_tree = True
@@ -2963,14 +3185,14 @@ class AgentDialog(QtWidgets.QDialog):
         tips: List[str] = []
         if item.get("has_task"):
             state = str(item.get("state") or "")
-            detail = _STATE_LABELS.get(state, state)
-            tips.append("未完成任务" + (f" · 当前状态：{detail}" if detail else ""))
+            detail = ui(_STATE_LABELS.get(state, state))
+            tips.append(ui("未完成任务") + (ui(" · 当前状态：{v1}", v1=detail) if detail else ""))
         if item.get("unread"):
-            tips.append("有新消息")
+            tips.append(ui("有新消息"))
         mode = str(item.get("work_mode") or "analysis")
-        tips.append("模式：" + _MODE_LABELS.get(mode, mode))
+        tips.append(ui("模式：") + ui(_MODE_LABELS.get(mode, mode)))
         if item.get("active"):
-            tips.append("当前会话")
+            tips.append(ui("当前会话"))
         return (" · ".join(tips) + " · " + base) if tips else base
 
     def refresh_sessions(self) -> None:
@@ -2999,9 +3221,11 @@ class AgentDialog(QtWidgets.QDialog):
             for item in filtered:
                 session_id = str(item.get("session_id") or "")
                 title = str(item.get("title") or "新对话")
+                if title == "新对话" and not item.get("has_task"):
+                    title = ui("新对话")
                 unread = bool(item.get("unread"))
                 unfinished = bool(item.get("has_task"))
-                label = title + "（未完成）" if unfinished else title
+                label = title + ui("（未完成）") if unfinished else title
                 tip = self._session_tooltip(item)
                 specs.append((session_id, label, tip, unread or unfinished))
             existing_ids = [str(session_list.item(row).data(QtCore.Qt.UserRole) or "")
@@ -3189,11 +3413,14 @@ class AgentDialog(QtWidgets.QDialog):
         session = self._session_by_id(session_id)
         if session is None or not str(title or "").strip():
             return False
+        previous = session.title
         session.title = str(title).strip()[:60]
         try:
             self.runtime.sessions_store.save(session)
         except Exception:
-            pass
+            session.title = previous
+            self._show_send_hint("无法保存会话名称，已保留原名称。")
+            return False
         self.refresh_sessions()
         return True
 
@@ -3352,6 +3579,7 @@ class AgentDialog(QtWidgets.QDialog):
 
     def _refresh_sources(self) -> None:
         self._source_target = self.controller.session.target
+        self._source_recipient = self.controller.session.recipient_key
         sources = []
         workspace = getattr(self.runtime, "workspace", None)
         if workspace is not None:
@@ -3372,10 +3600,15 @@ class AgentDialog(QtWidgets.QDialog):
         if signature == self._source_signature:
             return
         self._source_signature = signature
+        self._source_caption()
+
+    def _source_caption(self):
+        ids = getattr(self, "_source_order", ())
         count = len(self._selected_sources)
-        self.source_bubble.setText(f"数据源 · {count} ▾")
+        self.source_bubble.setText(ui("数据源 · {count} ▾", count=count))
         names = [self._source_label(self._source_objects[item]) for item in ids if item in self._selected_sources]
-        self._source_tooltip = "已选数据源：" + "、".join(names) if names else "选择 Agent 可以访问的数据源"
+        self._source_tooltip = (ui("已选数据源：{names}", names="、".join(names)) if names
+                                else ui("选择 Agent 可以访问的数据源"))
         self.refresh_target()
 
     def _source_menu(self) -> QtWidgets.QMenu:
@@ -3389,6 +3622,7 @@ class AgentDialog(QtWidgets.QDialog):
         for source_id in order:
             label = self._source_label(objects.get(source_id, {}))
             action = menu.addAction(f"{label}  ·  {source_id[:8]}")
+            action.setProperty("i18nSkip", True)
             action.setCheckable(True)
             action.setChecked(source_id in self._selected_sources)
             action.setData(source_id)
@@ -3400,7 +3634,11 @@ class AgentDialog(QtWidgets.QDialog):
         return menu
 
     def _open_source_menu(self) -> None:
-        self._source_menu().exec_(self.source_bubble.mapToGlobal(QtCore.QPoint(0, self.source_bubble.height())))
+        menu = self._source_menu()
+        try:
+            menu.exec_(self.source_bubble.mapToGlobal(QtCore.QPoint(0, self.source_bubble.height())))
+        finally:
+            menu.deleteLater()
 
     def toggle_source(self, source_id: str, on: bool) -> None:
         source_id = str(source_id or "")
@@ -3455,15 +3693,15 @@ class AgentDialog(QtWidgets.QDialog):
         clients = list(status.get("clients") or ())
         self._mcp_config = str(status.get("config") or "")
         if enabled:
-            text = "外部 MCP：已启用（" + (target or "本机桥接") + "）"
+            text = ui("外部 MCP：已启用（{target}）", target=target or ui("本机桥接"))
             if clients:
-                text += " · 已配对 " + str(len(clients)) + " 个客户端"
+                text += ui(" · 已配对 {count} 个客户端", count=len(clients))
             else:
-                text += " · 等待本机客户端连接"
-            self.mcp_toggle_button.setText("停用外部 MCP")
+                text += ui(" · 等待本机客户端连接")
+            self.mcp_toggle_button.setText(ui("停用外部 MCP"))
         else:
-            text = "外部 MCP：未启用"
-            self.mcp_toggle_button.setText("启用外部 MCP")
+            text = ui("外部 MCP：未启用")
+            self.mcp_toggle_button.setText(ui("启用外部 MCP"))
         self._mcp_text = text
         self.mcp_status_label.setText(text)
         self.mcp_copy_button.setEnabled(bool(self._mcp_config))
@@ -3473,9 +3711,10 @@ class AgentDialog(QtWidgets.QDialog):
         return self._mcp_text, self._mcp_config
 
     def _enable_mcp(self) -> Dict[str, Any]:
-        started = self.runtime.start_mcp() if hasattr(self.runtime, "start_mcp") else {"ok": False}
+        from .settings import start_mcp_with_confirmation
+
+        started = start_mcp_with_confirmation(self.runtime) if hasattr(self.runtime, "start_mcp") else {"ok": False}
         if started.get("ok"):
-            self.runtime.confirm_mcp_image = self._confirm
             try:
                 self.runtime._publish("builtin.agent.mcp_state", {"enabled": True, "target": started.get("target")})
             except Exception:
@@ -3543,7 +3782,7 @@ class AgentDialog(QtWidgets.QDialog):
                 placeholder = "描述需要修改计划的内容…"
             elif kind == "choice":
                 placeholder = "或在此直接输入你的选择…"
-        self.prompt.setPlaceholderText(placeholder)
+        self.prompt.setPlaceholderText(ui(placeholder))
 
     def _clear_feed(self) -> None:
         while self.feed_layout.indexOf(self.hint) > 0:
@@ -3639,6 +3878,7 @@ class AgentDialog(QtWidgets.QDialog):
             return holder
         if kind == "assistant":
             view = MarkdownView(self.feed)
+            view.setProperty("i18nSkip", True)
             view.setObjectName("agent_message_assistant")
             view.set_text(entry.get("text", ""))
             return view
@@ -3662,6 +3902,7 @@ class AgentDialog(QtWidgets.QDialog):
             detail = entry.get("detail")
             if isinstance(detail, str) and detail.strip():
                 detail_label = QtWidgets.QLabel(detail, wrap)
+                detail_label.setProperty("i18nSkip", True)
                 detail_label.setWordWrap(True)
                 detail_label.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
                 wrap_layout.addWidget(FoldWidget("记录", detail_label, wrap, opened=False))
@@ -3678,6 +3919,8 @@ class AgentDialog(QtWidgets.QDialog):
             return label
         if kind == "tool":
             summary = entry.get("summary") or ("成功" if (entry.get("result") or {}).get("ok") else "失败")
+            if entry.get("name") == "measure" and (entry.get("result") or {}).get("drift_table"):
+                summary = "查看峰位漂移表"
             button = QtWidgets.QPushButton(f"{entry.get('name', '')}  ·  {summary}", self.feed)
             button.setObjectName("agent_feed_tool")
             button.setCursor(QtCore.Qt.PointingHandCursor)
@@ -4120,6 +4363,63 @@ class AgentDialog(QtWidgets.QDialog):
         preview.deleteLater()
         return {"ok": True}
 
+    def _plugin_scope(self, card_id: str, action_id: str, scope: str) -> Dict[str, Any]:
+        if self._plugin_actions_locked():
+            return {"ok": False, "error_code": "busy", "message": "插件制作任务尚未结束，请稍后再操作。"}
+        controller = self.controller
+        owner = self._session_id()
+        card = controller.cards.get(card_id, {})
+        project = card.get("project") or {}
+        pid = card.get("project_id")
+        baseline = project.get("digest")
+        actions = project.get("action_scopes") or {}
+        row = actions.get(action_id) or {}
+        if (card.get("kind") != "plugin" or not pid or project.get("project_id") != pid
+                or not baseline or not row.get("editable") or scope not in PLUGIN_SCOPE_LABELS):
+            return {"ok": False, "error_code": "stale_instance", "message": "请在最新的作品卡片上调整这项功能。"}
+        ctx = self.runtime.ctx
+        access = ctx.get_service("kernel.action_access", required=False) if ctx is not None else None
+        if access is None or access.channel() != "manual":
+            return {"ok": False, "error_code": "not_authorized", "message": "请在本机的插件卡片上亲自调整使用范围。"}
+
+        title = row.get("title")
+        if not title or title == action_id:
+            title = f"功能 {list(actions).index(action_id) + 1}"
+        name = project.get("name") or "当前作品"
+        source = f"（{project['source_label']}）" if project.get("source_label") else ""
+        box = QtWidgets.QMessageBox(self)
+        box.setWindowTitle("调整功能使用范围")
+        box.setTextFormat(QtCore.Qt.PlainText)
+        box.setText(f"将「{name}」{source}的「{title}」改为“{PLUGIN_SCOPE_LABELS[scope]}”？")
+        box.setInformativeText(
+            "收窄范围会先限制后续调用。扩大范围需要重新检查并试用成功，仍受本机授权限制。"
+            "本次选择不会自动连接外部助手、发送图片或安装插件。"
+        )
+        box.setStandardButtons(QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No)
+        box.setDefaultButton(QtWidgets.QMessageBox.No)
+        signature = self._card_sig(card)
+        approved = box.exec_() == QtWidgets.QMessageBox.Yes
+        box.deleteLater()
+        if not approved:
+            return {"ok": False, "error_code": "declined", "message": "已取消调整。"}
+        # 确认框的事件循环中可能已切换会话、更新卡片或开始新的任务。
+        if (controller is not self.controller or owner != self._session_id() or self._plugin_actions_locked()
+                or signature != self._card_sig(controller.cards.get(card_id, {}))):
+            return {"ok": False, "error_code": "stale_instance", "message": "会话或作品状态已经改变，请重新确认。"}
+        try:
+            if not self._same_project_revision(project, self.runtime.projects.summary(pid)):
+                return {"ok": False, "error_code": "project_changed", "message": "作品已变化，请核对最新卡片再调整。"}
+            result = self.runtime.projects.set_action_scope(
+                pid, action_id, scope, baseline=baseline, access=access,
+            )
+        finally:
+            # 写入失败也可能已经收紧了运行中的权限，必须回读实际状态。
+            controller.refresh_plugin_card(card_id)
+            self._sync_projects(force=True)
+        if result.get("ok"):
+            self._show_send_hint(result.get("message") or "已保存选择，请重新检查并试用。", "plugin_scope")
+        return result
+
     def _plugin_action(self, card_id: str, action: str) -> Any:
         if self._plugin_actions_locked():
             return {"ok": False, "error_code": "busy", "message": "插件制作任务尚未结束，请稍后再操作。"}
@@ -4142,6 +4442,8 @@ class AgentDialog(QtWidgets.QDialog):
                 result = self.runtime.projects.end_project(pid)
                 if result.get("ok"):
                     self.controller.record_project_result(card_id)
+                else:
+                    self.controller.refresh_plugin_card(card_id)
                 return result
             if action in ("source", "diff"):
                 return self._preview_project(pid, diff=action == "diff")
@@ -4159,9 +4461,12 @@ class AgentDialog(QtWidgets.QDialog):
                 return {"ok": False, "message": receipt.message or "未找到当前视图中可见的插件面板。"}
             receipt = shell.execute_command("builtin.shell:review_project_install", project_id=pid)
             if not receipt.ok or not isinstance(receipt.result, Mapping):
+                self.controller.refresh_plugin_card(card_id)
                 return {"ok": False, "message": receipt.message or "当前窗口无法安装插件。"}
             if receipt.result.get("ok"):
                 self.controller.record_project_result(card_id, installed_version=receipt.result["version"])
+            else:
+                self.controller.refresh_plugin_card(card_id)
             return receipt.result
         if action == "restore_previous":
             action = "rollback"
@@ -4199,11 +4504,23 @@ class AgentDialog(QtWidgets.QDialog):
                 result = controller.plan_action(card_id, version, plan_action, edits=edits)
             elif action == "plugin_action":
                 result = self._plugin_action(args[0], args[1])
+            elif action == "plugin_scope":
+                result = self._plugin_scope(args[0], args[1], args[2])
             elif action == "skill_action":
                 result = controller.skill_action(args[0], args[1], **kwargs)
             elif action == "choice_action":
                 choice: Any = args[1] if len(args) > 1 else kwargs.get("choice")
-                result = controller.choice_action(args[0], choice)
+                option = choice.get("option") if isinstance(choice, Mapping) else choice
+                if option == "verify_exports":
+                    generation = self.runtime.export_generation
+                    folder = QtWidgets.QFileDialog.getExistingDirectory(
+                        self, "只读核对原导出目录（不会更改当前保存位置）", "")
+                    if controller is not self.controller or generation != self.runtime.export_generation:
+                        return {"ok":False, "error_code":"revoked", "executed":False}
+                    extra = choice.get("text", "") if isinstance(choice, Mapping) else ""
+                    result = controller.verify_previous_exports(args[0], folder, extra)
+                else:
+                    result = controller.choice_action(args[0], choice)
             elif action == "precondition_select":
                 card_id = args[0]
                 current = getattr(getattr(self.runtime, "config", None), "directory", None) or getattr(self.runtime, "export_dir", None) or ""
@@ -4222,8 +4539,15 @@ class AgentDialog(QtWidgets.QDialog):
             result = {"ok": False, "error_code": "action_failed", "message": str(exc)[:300]}
         if isinstance(result, Mapping) and result.get("ok") is False:
             code = result.get("error_code", "")
-            if code not in ("declined", "plan_declined"):
+            # The controller opened a chooser and has not settled the tool.
+            # Don't leave a stale denial under the composer after a successful save.
+            choosing = (code == "not_authorized" and result.get("reason") == "directory_not_selected"
+                        and getattr(controller, "_precondition_hold", None))
+            if not choosing and code not in ("declined", "plan_declined", "skipped"):
                 self._show_send_hint(result.get("message") or "操作未完成。", code)
+        elif action in ("precondition_select", "precondition_skip") and getattr(
+                self, "_last_hint_code", "") == "invalid_directory":
+            self._clear_send_hint()
         self._rendered_signature = None
         self.refresh_all()
         return result
@@ -4352,6 +4676,7 @@ class AgentDialog(QtWidgets.QDialog):
         selected = set(getattr(self.controller, "skills", []) or [])
         for item in self._skill_items():
             action = menu.addAction(str(getattr(item, "name", "")))
+            action.setProperty("i18nSkip", True)
             action.setCheckable(True)
             action.setChecked(item.id in selected)
             action.setData(("skill", item.id))
@@ -4509,7 +4834,7 @@ class AgentDialog(QtWidgets.QDialog):
         """每次调用单独折叠。只追加新行，保留已展开详情和用户选区。"""
         session = self.controller.session
         entries = [entry for entry in session.entries if entry.get("kind") == "tool"]
-        self.tools_toggle.setText(f"工具调用 ({len(entries)})" if entries else "工具调用")
+        self.tools_toggle.setText(ui("工具调用 ({count})", count=len(entries)) if entries else ui("工具调用"))
         self.tool_empty.setVisible(not entries)
         keys = [id(entry) for entry in entries]
         if self._tool_session_id != session.id or list(self._tool_items) != keys[:len(self._tool_items)]:
@@ -4534,9 +4859,60 @@ class AgentDialog(QtWidgets.QDialog):
             self.tool_layout.insertWidget(self.tool_layout.count() - 1, fold)
 
     @staticmethod
-    def _tool_details(entry: Mapping[str, Any]) -> QtWidgets.QPlainTextEdit:
+    def _tool_details(entry: Mapping[str, Any]) -> QtWidgets.QWidget:
         detail = {"arguments": entry.get("args", {}), "result": entry.get("result")}
-        return _mono(json.dumps(detail, ensure_ascii=False, indent=2, default=str))
+        raw = _mono(json.dumps(detail, ensure_ascii=False, indent=2, default=str))
+        result = detail["result"]
+        if entry.get("name") != "measure" or not isinstance(result, Mapping) or not result.get("ok"):
+            return raw
+        drift = result.get("drift_table")
+        if not isinstance(drift, Mapping) or drift.get("columns") != [
+                "region", "time", "peak", "change", "valid", "sampled"]:
+            return raw
+        rows = drift.get("rows")
+        if (not isinstance(rows, list) or not 1 <= len(rows) <= 32
+                or any(not isinstance(row, list) or len(row) != 6 for row in rows)):
+            return raw
+        panel = QtWidgets.QWidget()
+        layout = QtWidgets.QVBoxLayout(panel)
+        layout.setContentsMargins(0, 0, 0, 0)
+        regions = {str(row[0]) for row in rows}
+        title = str(drift.get("title") or result.get("page_id") or "")
+        if len(regions) == 1:
+            title += f" · {rows[0][0]}"
+        caption = QtWidgets.QLabel(panel)
+        caption.setTextFormat(QtCore.Qt.PlainText)
+        caption.setText(f"{title} · 峰位漂移")
+        caption.setWordWrap(True)
+        layout.addWidget(caption)
+        table = QtWidgets.QTableWidget(len(rows), 5, panel)
+        table.setObjectName("agent_drift_table")
+        table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+        table.setAlternatingRowColors(True)
+        table.verticalHeader().hide()
+        unit = "索引" if drift.get("unit") == "index" else drift.get("unit", "")
+        table.setHorizontalHeaderLabels([
+            "区域", f"延迟\n{drift.get('time_unit', '')}", f"峰位\n{unit}", f"漂移\n{unit}", "有效帧\n/采集帧"])
+        table.setColumnHidden(0, len(regions) == 1)
+        for i, row in enumerate(rows):
+            for j, value in enumerate([*row[:4], f"{row[4]}/{row[5]}"]):
+                text = "—" if value is None else str(value)
+                item = QtWidgets.QTableWidgetItem(text)
+                item.setToolTip(text)
+                if j:
+                    item.setTextAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
+                table.setItem(i, j, item)
+        table.resizeColumnsToContents()
+        table.resizeRowsToContents()
+        table.horizontalHeader().setStretchLastSection(True)
+        height = table.horizontalHeader().sizeHint().height() + table.verticalHeader().length()
+        table.setFixedHeight(min(268, height + table.horizontalScrollBar().sizeHint().height() + 4))
+        layout.addWidget(table)
+        help_text = QtWidgets.QLabel("只列实际采样的延迟。— 表示没有有效峰位或缺少有效基准。", panel)
+        help_text.setWordWrap(True)
+        layout.addWidget(help_text)
+        layout.addWidget(raw)
+        return panel
 
     def _reveal_tool_entry(self, entry: Mapping[str, Any]) -> bool:
         self._set_tools_visible(True)

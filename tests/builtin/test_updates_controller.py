@@ -227,6 +227,11 @@ class _AppMixin:
 
 
 class ControllerSchedulingTests(_AppMixin, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        # Exercise the real scheduler against this suite's fake clients.
+        self.enterContext(patch.dict(os.environ, {"BANDSCOPE_SMOKE": ""}))
+
     def test_constants_and_due_gate(self):
         self.assertEqual(AUTO_CHECK_INITIAL_DELAY_MS, 5000)
         self.assertEqual(AUTO_CHECK_POLL_INTERVAL_MS, 60 * 60 * 1000)

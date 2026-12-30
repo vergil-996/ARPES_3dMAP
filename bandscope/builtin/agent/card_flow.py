@@ -16,6 +16,7 @@ import uuid
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from .sessions import jsonable
+from .task_commands import NEGATIVE, phrase
 from .tools import failure
 
 PLUGIN_CARD_ACTIONS: Dict[str, str] = {
@@ -343,7 +344,17 @@ def build_conflict_card(
     reason = str(result.get("conflict_reason") or result.get("reason") or "")
     message = str(result.get("message") or "这一步与其他会话有冲突，需要你确认。")
     card_id = make_card_id("conflict")
-    if action == "pause_ask":
+    if action == "fork_draft":
+        context = "独立草稿尚未写入。可等待对方结束后重新检查原工程，也可放弃这次操作。"
+        options = [
+            {"id": "wait", "label": "等待另一个会话完成",
+             "reason": "保留当前基线，原工程变化后需要重新核对。", "recommended": True,
+             "enabled": True, "disabled_reason": ""},
+            {"id": "decline", "label": "不执行",
+             "reason": "保留原工程。", "recommended": False,
+             "enabled": True, "disabled_reason": ""},
+        ]
+    elif action == "pause_ask":
         context = "这一步尚未执行。可以等另一个会话完成，或仍然应用（会改变对方看到的数据），也可以跳过这一步。"
         options = [
             {"id": "wait", "label": "等待另一个会话完成",
@@ -354,6 +365,16 @@ def build_conflict_card(
              "enabled": True, "disabled_reason": ""},
             {"id": "skip", "label": "跳过这一步",
              "reason": "不执行这一步，继续其余步骤。", "recommended": False,
+             "enabled": True, "disabled_reason": ""},
+        ]
+    elif reason == "plugin_trial_conflict":
+        context = "替换会结束另一会话正在使用的试用版本。只有明确同意后才会尝试替换。"
+        options = [
+            {"id": "apply", "label": "同意替换试用版本",
+             "reason": "核对内容和试用权限后替换当前版本。", "recommended": False,
+             "enabled": True, "disabled_reason": ""},
+            {"id": "decline", "label": "保留当前版本",
+             "reason": "放弃本次切换。", "recommended": True,
              "enabled": True, "disabled_reason": ""},
         ]
     else:
@@ -391,24 +412,28 @@ def build_conflict_card(
 
 
 def conflict_option_from_text(text: Any, action: Any) -> str:
-    compact = str(text or "").strip().replace(" ", "").replace("　", "")
+    value = phrase(text)
+    if value in NEGATIVE | {"skip", "skip this step", "cancel", "überspringen", "abbrechen", "nicht ausführen"}:
+        return "skip" if action == "pause_ask" else "decline"
+    if action in ("pause_ask", "fork_draft") and value in {
+            "wait", "wait for the other session", "warten", "auf die andere sitzung warten"}:
+        return "wait"
+    # A short affirmative must never grant a live replacement or elevated permission.
+    if action != "fork_draft" and value in {
+            "apply anyway", "replace the trial version", "trotzdem anwenden", "testversion ersetzen"}:
+        return "apply"
+    compact = str(text or "").strip().replace(" ", "").replace("　", "").rstrip("。！!")
     if not compact:
         return ""
-    if str(action or "ask") == "pause_ask":
-        if any(word in compact for word in ("等待", "等对方", "等另一个", "稍后", "等它结束", "等一会儿")):
-            return "wait"
-        if any(word in compact for word in ("仍然应用", "继续应用", "还是应用", "照样应用",
-                                            "仍然继续", "强行", "还是改", "仍要")):
-            return "apply"
-        if any(word in compact for word in ("跳过", "不执行", "放弃这步", "略过", "不用了",
-                                            "拒绝", "取消", "算了", "不要")):
-            return "skip"
-        return ""
-    if any(word in compact for word in ("拒绝", "不执行", "取消", "算了", "不要",
-                                        "不同意", "跳过", "放弃", "不继续")):
-        return "decline"
-    if any(word in compact for word in ("继续", "同意", "确认", "仍然", "可以", "执行",
-                                        "应用", "好的", "好")):
+    if any(word in compact for word in ("拒绝", "不执行", "取消", "算了", "不要", "不同意",
+                                        "跳过", "放弃", "不继续", "略过", "不用了", "保留当前版本")):
+        return "skip" if action == "pause_ask" else "decline"
+    if action in ("pause_ask", "fork_draft") and compact in _WAIT_ALIASES | {
+            "等待另一个会话", "等它结束", "等一会儿"}:
+        return "wait"
+    # A question or an instruction mentioning "继续" is not consent to replace a live object.
+    if action != "fork_draft" and compact in {
+            "仍然应用", "继续应用", "还是应用", "照样应用", "同意替换试用版本", "确认替换试用版本"}:
         return "apply"
     return ""
 
@@ -422,13 +447,17 @@ def decide_conflict_resolution(
 ) -> Dict[str, Any]:
     if not isinstance(hold, Mapping):
         return {"ok": False, "error_code": "not_found", "message": "冲突卡不存在或已处理。"}
-    if hold.get("status") == "resolved":
+    if hold.get("status") != "open":
         return {"ok": False, "error_code": "not_found", "message": "冲突卡不存在或已处理。"}
     if str(hold.get("card_id") or "") != str(card_id):
         return {"ok": False, "error_code": "not_found", "message": "冲突卡不存在或已处理。"}
     action = str(hold.get("action") or "ask")
     raw = str(option or "").strip()
-    if action == "pause_ask":
+    if action == "fork_draft":
+        choice = conflict_option_from_text(raw or text, action)
+        if raw in _DECLINE_ALIASES or raw in _SKIP_ALIASES:
+            choice = "decline"
+    elif action == "pause_ask":
         if raw in _WAIT_ALIASES:
             choice = "wait"
         elif raw in _APPLY_ALIASES:

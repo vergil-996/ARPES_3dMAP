@@ -117,7 +117,7 @@ def build_agent_tool_contributions(runtime: AgentRuntime) -> List[AgentToolContr
         _make_contribution(
             "builtin.agent:inspect_plugin_contracts",
             "查询插件契约",
-            "实时读取 bandscope/contracts/、槽位/锚点表与范例，生成 2.0 插件开发参考。",
+            "实时查询插件契约、槽位和范例。传类名或类名.方法名查定义，模块名查全文，留空查索引。",
             inspect_handler,
             parameters_schema={"type": "object", "properties": {"topic": {"type": "string"}}, "required": []},
             examples=("查询 slots 锚点", "查看 examples 范例"),
@@ -140,7 +140,7 @@ def build_agent_tool_contributions(runtime: AgentRuntime) -> List[AgentToolContr
         _make_contribution(
             "builtin.agent:open_blank_view",
             "新增空白视图",
-            "调用工作区 Level 1 空白视图槽（不进页面树，满 6 格返回 view_limit）。",
+            "新增 Level 1 空白视图槽，不登记页面。视图网格按需扩容。",
             open_blank_handler,
             op_class=AuthorizationClass.SENSITIVE,
             parameters_schema={
@@ -153,7 +153,7 @@ def build_agent_tool_contributions(runtime: AgentRuntime) -> List[AgentToolContr
         _make_contribution(
             "builtin.agent:copy_view",
             "复制当前视图",
-            "调用工作区 duplicate_page 复制独立页面状态并打开视图（共享只读输入）。",
+            "复制独立页面状态，共享只读输入。默认请求打开，分别核对 page_registered 和 view_opened。",
             copy_view_handler,
             op_class=AuthorizationClass.SENSITIVE,
             parameters_schema={

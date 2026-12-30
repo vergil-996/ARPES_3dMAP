@@ -144,10 +144,38 @@ class Panel:
                        vertical=expand(self.vertical, region[1]))
 
 
-def _save(figure: Figure) -> bytes:
+def render_figure_png(figure: Figure) -> bytes:
+    """Apply the publication fallback only to non-ASCII labels in this preview."""
+    from matplotlib.text import Text
+    from bandscope.exporting.plugin_result_figures import FONT_FAMILY
+
+    for artist in figure.findobj(match=Text):
+        if not artist.get_text().isascii():
+            artist.set_fontfamily(FONT_FAMILY)
     stream = BytesIO()
     FigureCanvasAgg(figure).print_png(stream)
     return stream.getvalue()
+
+
+def _adjacent_steps(image: np.ndarray, axes: Sequence[str]) -> Dict[str, Any]:
+    """Measure changes along increasing array indices, after masks and before color mapping."""
+    steps = {}
+    for dimension, role in enumerate(axes):
+        matrix = image if dimension == 0 else image.T
+        total = max(0, matrix.shape[0]-1) * matrix.shape[1]
+        sampled = min(total, 2048)
+        offsets = np.linspace(0, total-1, num=sampled, dtype=np.intp)
+        rows, columns = np.divmod(offsets, matrix.shape[1])
+        with np.errstate(invalid="ignore", over="ignore"):
+            delta = matrix[rows+1, columns] - matrix[rows, columns]
+        valid = delta[np.isfinite(delta)]
+        steps[role] = {
+            "total_pairs": total, "sampled_pairs": sampled, "valid_pairs": int(valid.size),
+            "min_step": float(valid.min()) if valid.size else None,
+            "max_step": float(valid.max()) if valid.size else None,
+            "max_abs_step": float(np.max(np.abs(valid))) if valid.size else None,
+        }
+    return steps
 
 
 def _guide(axes: Any) -> None:
@@ -210,7 +238,7 @@ def _curve(snapshot: Any, title: str, flip: bool) -> Tuple[bytes, Tuple[Panel, .
             ax.legend(loc="best", fontsize=8)
         if flip:
             ax.invert_xaxis()
-        return _save(figure), (), {
+        return render_figure_png(figure), (), {
             "curve_count": len(labels),
             "labels": labels,
             "xlabel": xlabel or "Coordinate",
@@ -246,7 +274,7 @@ def _curve(snapshot: Any, title: str, flip: bool) -> Tuple[bytes, Tuple[Panel, .
         valid_idx = np.nonzero(finite)[0]
         best = valid_idx[int(np.argmax(y[valid_idx]))]
         peaks.append({"label": title or "1", "index": int(best), "x": float(x[best]), "y": float(y[best])})
-    return _save(figure), (), {
+    return render_figure_png(figure), (), {
         "curve_count": 1,
         "xlabel": x_label,
         "peaks": peaks,
@@ -443,23 +471,29 @@ def render_snapshot_plot(
                 slice_h = slice(zoomed.horizontal[0], zoomed.horizontal[1] + 1)
                 slice_v = slice(zoomed.vertical[0], zoomed.vertical[1] + 1)
                 frames = [(frame[slice_h, slice_v], None if mask is None else mask[slice_h, slice_v])]
-    finite_values = [image[np.isfinite(image)] for image, _mask in frames]
-    merged = np.concatenate(finite_values) if finite_values else np.asarray([])
-    if not merged.size:
-        raise Rejected("empty_plot")
-    minimum, maximum = float(merged.min()), float(merged.max())
+    minimum, maximum = np.inf, -np.inf
     values_per_panel = []
     for (frame, mask), panel in zip(frames, panels):
         image = np.asarray(frame, dtype=np.float64)
         if mask is not None:
             image = np.where(mask, image, np.nan)
+        finite = np.isfinite(image)
+        minimum = min(minimum, float(np.min(image, where=finite, initial=np.inf)))
+        maximum = max(maximum, float(np.max(image, where=finite, initial=-np.inf)))
         values_per_panel.append(image)
+    if not np.isfinite(minimum):
+        raise Rejected("empty_plot")
     count = len(panels)
     columns = min(3, count)
     rows = (count + columns - 1) // columns
     figure = Figure(figsize=(6.4, 5.6) if count == 1 else (4.2 * columns, 3.9 * rows),
                     layout="constrained")
-    metadata: Dict[str, Any] = {"panels": [panel.describe() for panel in panels]}
+    metadata: Dict[str, Any] = {
+        "panels": [dict(panel.describe(), adjacent_steps=_adjacent_steps(image, panel.axes))
+                   for panel, image in zip(panels, values_per_panel)],
+        "adjacent_step_scope": "当前面板按网格索引递增的相邻强度差。各轴均匀抽取至多 2048 对，"
+                               "仅计掩膜内且差值有限的相邻对。局部或抽样差值为零不能断言整轴不变。",
+    }
     if kind == "2d" and frames:
         frame_shape = [int(size) for size in np.asarray(frames[0][0]).shape]
         source_meta = getattr(snapshot, "metadata", None)
@@ -506,7 +540,7 @@ def render_snapshot_plot(
                 metadata["overlay_count"] = len(prev_drawn)
     if mesh is not None:
         figure.colorbar(mesh, ax=figure.axes, shrink=0.82, label="Intensity")
-    return _save(figure), panels, metadata
+    return render_figure_png(figure), panels, metadata
 
 
 def _highlight(ax: Any, panel: Panel, coords: Mapping[str, np.ndarray],

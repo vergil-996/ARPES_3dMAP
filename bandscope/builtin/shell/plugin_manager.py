@@ -14,7 +14,9 @@ from __future__ import annotations
 
 import inspect
 import weakref
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
+from bandscope.core import i18n
+from bandscope.ui.i18n import display_text
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
@@ -23,6 +25,8 @@ from PyQt5.QtGui import QDesktopServices
 from PyQt5.QtWidgets import (
     QAbstractItemView,
     QComboBox,
+    QDialog,
+    QDialogButtonBox,
     QFileDialog,
     QHBoxLayout,
     QHeaderView,
@@ -74,6 +78,7 @@ class InstalledPluginInfo:
     error: str = ""
     source_label: str = ""
     removable: bool = True
+    localized: Mapping[str, Mapping[str, str]] = field(default_factory=dict, hash=False)
 
     def resolved_status(self) -> str:
         if self.status_text:
@@ -89,6 +94,8 @@ class AuthoringProjectInfo:
     name: str = ""
     path: str = ""
     status: str = ""
+    digest: str = ""
+    version: str = ""
 
 
 @dataclass(frozen=True)
@@ -108,6 +115,7 @@ class CatalogEntryView:
     reason: str = ""
     package: Optional[Mapping[str, Any]] = None
     signature: Optional[Mapping[str, Any]] = None
+    localized: Mapping[str, Mapping[str, str]] = field(default_factory=dict, hash=False)
 
     def resolved_status(self) -> str:
         if self.status_text:
@@ -126,6 +134,16 @@ class CatalogSnapshot:
     revision: int = 0
     message: str = ""
     entries: Tuple[CatalogEntryView, ...] = ()
+
+
+def _plugin_text(record, field_name):
+    original = (record.name or record.plugin_id) if field_name == "name" else (
+        record.description if isinstance(record, InstalledPluginInfo) else record.notes)
+    for code in (i18n.current_language(), "en"):
+        row = record.localized.get(code, {}) if isinstance(record.localized, Mapping) else {}
+        if isinstance(row, Mapping) and isinstance(row.get(field_name), str) and row[field_name]:
+            return row[field_name]
+    return original
 
 
 def catalog_snapshot_from_mapping(
@@ -177,6 +195,7 @@ def catalog_snapshot_from_mapping(
                 requires_app=str(raw.get("requires_app") or ""),
                 api_version=str(raw.get("api_version") or ""),
                 notes=str(raw.get("notes") or ""),
+                localized=raw.get("localized") or {},
                 reason=str(raw.get("reason") or ""),
                 package=dict(raw_package) if isinstance(raw_package, Mapping) else None,
                 signature=dict(raw_signature) if isinstance(raw_signature, Mapping) else None,
@@ -374,7 +393,7 @@ class DefaultPluginAdminBackend(PluginAdminBackend):
             return None
 
     def _service(self, service_id: str) -> Any:
-        if str(service_id) not in (CORE_UPDATES, KERNEL_PLUGIN_ADMIN_SERVICE):
+        if str(service_id) not in (CORE_UPDATES, KERNEL_PLUGIN_ADMIN_SERVICE, "kernel.action_access"):
             return None
         ops = _BACKEND_OPS.get(self)
         if ops is None:
@@ -439,6 +458,7 @@ class DefaultPluginAdminBackend(PluginAdminBackend):
                 status_text=str(item.get("status_text") or ""),
                 origin=str(item.get("origin") or ""),
                 description=str(item.get("description") or ""),
+                localized=item.get("localized") or {},
                 location=str(item.get("location") or item.get("path") or ""),
                 settings_page_id=str(item.get("settings_page_id") or ""),
                 error=str(item.get("error") or ""),
@@ -488,6 +508,8 @@ class DefaultPluginAdminBackend(PluginAdminBackend):
                             name=str(item.get("name") or plugin_id),
                             path=str(item.get("path") or ""),
                             status=str(item.get("status") or ""),
+                            digest=str(item.get("digest") or ""),
+                            version=str(item.get("version") or ""),
                         )
                     )
                 continue
@@ -620,6 +642,17 @@ class DefaultPluginAdminBackend(PluginAdminBackend):
             return self._unsupported("从文件夹导入插件工程")
         return _coerce_receipt(result)
 
+    def handoff_project(self, project: AuthoringProjectInfo) -> CommandReceipt:
+        result = self._delegate(("handoff_project",), project.plugin_id, project.digest)
+        return self._unsupported("交给助手") if result is None else _coerce_receipt(result)
+
+    def action_ranges(self, plugin_id: str):
+        access = self._service("kernel.action_access")
+        return access.describe(plugin_id) if access else {}
+
+    def set_action_range(self, plugin_id: str, key: str, scope: str):
+        return self._service("kernel.action_access").restrict(plugin_id, key, scope)
+
     def open_projects_directory(self) -> CommandReceipt:
         result = self._delegate(("open_projects_directory",))
         if result is not None:
@@ -711,13 +744,21 @@ class DefaultPluginAdminBackend(PluginAdminBackend):
         handled, result = self._install_package_via(admin, package_path, replace=installed)
         if not handled:
             return self._unsupported("从官方目录安装插件")
-        if isinstance(result, CommandReceipt):
-            return result
         if result is None:
             return CommandReceipt(
                 False, "plugin_admin_failed", "内核插件管理接口未返回安装结果。"
             )
-        return _coerce_receipt(result)
+        receipt = _coerce_receipt(result)
+        download_id = download_result.get("download_id") if isinstance(download_result, Mapping) else None
+        if receipt.ok and download_id:
+            try:
+                self.event_context().publish(
+                    "shell.official_package_installed", {"download_id": download_id}
+                )
+            except Exception:
+                # 文件收尾失败不逆转内核已经提交的安装事务。
+                pass
+        return receipt
 
     def open_install_location(self, plugin_id: str) -> CommandReceipt:
         result = self._delegate(("open_install_location",), str(plugin_id))
@@ -1039,14 +1080,15 @@ class PluginManagerPage(QWidget):
     @staticmethod
     def format_impact_confirmation(plugin_id: str, action_label: str, impact: Mapping[str, Any]) -> str:
         """把内核预检结果格式化为区分「整体暂停」「单项不可用」和「运行中任务」的确认文案。"""
-        lines = [f"确定{action_label}插件「{plugin_id}」？"]
+        lines = [i18n.tr("确定{v1}插件「{v3}」？", scope="builtin.shell",
+                         v1=display_text(action_label), v3=plugin_id)]
         suspend_all = list(impact.get("suspend_order") or ())
         if not suspend_all:
             suspend_all = list(impact.get("direct_dependents") or ()) + list(impact.get("indirect_dependents") or ())
         degraded = list(impact.get("degraded_contributions") or ())
         tasks = list(impact.get("running_tasks") or ())
         if suspend_all:
-            lines.append("将整体暂停以下依赖插件：" + "、".join(str(p) for p in suspend_all))
+            lines.append(display_text("将整体暂停以下依赖插件：") + "、".join(str(p) for p in suspend_all))
         if degraded:
             labels = [
                 f"{item.get('contribution_id') or item.get('point_id')}（{item.get('owner_plugin_id', '')}）"
@@ -1054,9 +1096,9 @@ class PluginManagerPage(QWidget):
                 else str(item)
                 for item in degraded
             ]
-            lines.append("以下可选功能将变为单项不可用：" + "、".join(labels))
+            lines.append(display_text("以下可选功能将变为单项不可用：") + "、".join(labels))
         if tasks:
-            lines.append(f"当前有 {len(tasks)} 个关联计算任务正在运行，切换前将安全等待或按选择取消。")
+            lines.append(display_text(f"当前有 {len(tasks)} 个关联计算任务正在运行，切换前将安全等待或按选择取消。"))
         return "\n".join(lines)
 
     def _build_catalog_tab(self) -> QWidget:
@@ -1136,6 +1178,8 @@ class PluginManagerPage(QWidget):
         header.setSectionResizeMode(1, QHeaderView.Stretch)
         header.setSectionResizeMode(2, QHeaderView.ResizeToContents)
         layout.addWidget(self.projects_table, 1)
+        self.btn_handoff = self._button("交给助手…", "secondary", self._handoff_selected)
+        layout.addWidget(self.btn_handoff, 0, Qt.AlignLeft)
 
         self.projects_hint = QLabel(
             "制作工程保存在制作目录中；可从文件夹导入已有工程，或在插件条目上打开该插件的设置页。",
@@ -1155,9 +1199,10 @@ class PluginManagerPage(QWidget):
             except Exception:
                 return False
         box = QMessageBox(self)
-        box.setWindowTitle(title)
+        box.setWindowTitle(display_text(title))
         box.setIcon(QMessageBox.Question)
-        box.setText(text)
+        box.setTextFormat(Qt.PlainText)
+        box.setText(display_text(text))
         yes = box.addButton("确认", QMessageBox.AcceptRole)
         no = box.addButton("取消", QMessageBox.RejectRole)
         box.setDefaultButton(no)
@@ -1220,12 +1265,12 @@ class PluginManagerPage(QWidget):
                     existing.deleteLater()
         self.table.setRowCount(len(records))
         for row, info in enumerate(records):
-            name_item = QTableWidgetItem(info.name or info.plugin_id)
+            name_item = QTableWidgetItem(_plugin_text(info, "name"))
             name_item.setData(Qt.UserRole, info.plugin_id)
-            name_item.setToolTip(info.description or info.plugin_id)
+            name_item.setToolTip(_plugin_text(info, "notes") or info.plugin_id)
             self.table.setItem(row, 0, name_item)
             self.table.setItem(row, 1, QTableWidgetItem(info.version or "—"))
-            self.table.setItem(row, 2, QTableWidgetItem(info.resolved_status()))
+            self.table.setItem(row, 2, QTableWidgetItem(display_text(info.resolved_status())))
 
             settings_page_id = self._settings_page_for_plugin(
                 info.plugin_id, info.settings_page_id
@@ -1250,6 +1295,12 @@ class PluginManagerPage(QWidget):
             actions_layout = QHBoxLayout(actions)
             actions_layout.setContentsMargins(4, 2, 4, 2)
             actions_layout.setSpacing(6)
+            ranges = getattr(self._backend, "action_ranges", None)
+            if callable(ranges) and ranges(info.plugin_id):
+                access = self._button("助手权限…", "secondary",
+                                      lambda _checked=False, pid=info.plugin_id: self._edit_ranges(pid))
+                access.setObjectName(f"pluginActionAccess::{info.plugin_id}")
+                actions_layout.addWidget(access)
             location = QPushButton("位置", actions)
             location.setObjectName(f"pluginLocationButton::{info.plugin_id}")
             location.setCursor(Qt.PointingHandCursor)
@@ -1278,8 +1329,8 @@ class PluginManagerPage(QWidget):
             remove.setEnabled(info.removable)
             theme.style_push_button(remove, "danger")
             remove.clicked.connect(
-                lambda _checked=False, pid=info.plugin_id, name=info.name or info.plugin_id: self._on_uninstall(
-                    pid, name
+                lambda _checked=False, item=info: self._on_uninstall(
+                    item.plugin_id, _plugin_text(item, "name")
                 )
             )
             actions_layout.addWidget(remove)
@@ -1295,6 +1346,58 @@ class PluginManagerPage(QWidget):
             self.hint.setText(
                 "可在「官方目录」页查看可安装的官方插件，或点「安装插件…」选择本地插件包。"
             )
+
+    def _edit_ranges(self, plugin_id: str) -> None:
+        rows = self._backend.action_ranges(plugin_id)
+        if not rows:
+            self.hint.setText("当前没有已启用的动作，请刷新插件列表。")
+            return
+        labels = {"manual": "仅手动使用", "internal": "内置助手也能用", "external": "也允许外部助手使用"}
+        dialog = QDialog(self)
+        dialog.setWindowTitle("助手权限")
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(QLabel("只能在作者允许的范围内调整。每次调用仍需符合当前授权。"))
+        for key, row in rows.items():
+            line = QHBoxLayout()
+            title = row["title"] + ("（沿用旧版设置）" if row["legacy"] else "")
+            label = QLabel(title)
+            label.setTextFormat(Qt.PlainText)
+            line.addWidget(label, 1)
+            combo = QComboBox(dialog)
+            for value, caption in labels.items():
+                combo.addItem(caption, value)
+                if value == row["declared"]:
+                    break
+            combo.setCurrentIndex(combo.findData(row["scope"]))
+            combo.activated.connect(lambda _, action=key, box=combo: self._change_range(plugin_id, action, box))
+            line.addWidget(combo)
+            layout.addLayout(line)
+        close = QDialogButtonBox(QDialogButtonBox.Close, dialog)
+        close.rejected.connect(dialog.reject)
+        layout.addWidget(close)
+        dialog.exec_()
+
+    def _change_range(self, plugin_id: str, key: str, combo: QComboBox) -> None:
+        try:
+            self._backend.set_action_range(plugin_id, key, combo.currentData())
+        except Exception as exc:
+            self.hint.setText(f"权限未更新。{exc}")
+        row = self._backend.action_ranges(plugin_id).get(key)
+        combo.setCurrentIndex(combo.findData(row["scope"]) if row else -1)
+        combo.setEnabled(bool(row))
+
+    def _handoff_selected(self) -> None:
+        row = self.projects_table.currentRow()
+        if not 0 <= row < len(self._projects):
+            self.projects_hint.setText("请先选中要继续修改的作品。")
+            return
+        project = self._projects[row]
+        if not project.digest or not hasattr(self._backend, "handoff_project"):
+            self.projects_hint.setText("无法核对这份工程，请检查完整性并刷新。")
+            return
+        if self._confirm("交给助手", f"将制作目录中的「{project.name}」{project.version} 复制给内置助手？"
+                         "\n原件保留。此操作不会运行插件、上传文件或授予调用权限。"):
+            self._report_receipt("交给助手", self._backend.handoff_project(project))
 
     def _refresh_projects(self) -> None:
         try:
@@ -1349,18 +1452,18 @@ class PluginManagerPage(QWidget):
         self.catalog_table.blockSignals(True)
         self.catalog_table.setRowCount(len(self._catalog_rows))
         for row, entry in enumerate(self._catalog_rows):
-            name_item = QTableWidgetItem(entry.name or entry.plugin_id)
+            name_item = QTableWidgetItem(_plugin_text(entry, "name"))
             name_item.setData(Qt.UserRole, entry.plugin_id)
-            name_item.setToolTip(entry.notes or entry.plugin_id)
+            name_item.setToolTip(_plugin_text(entry, "notes") or entry.plugin_id)
             self.catalog_table.setItem(row, 0, name_item)
             self.catalog_table.setItem(row, 1, QTableWidgetItem(entry.version or "—"))
-            self.catalog_table.setItem(row, 2, QTableWidgetItem(entry.resolved_status()))
+            self.catalog_table.setItem(row, 2, QTableWidgetItem(display_text(entry.resolved_status())))
             source_text = "—"
             if entry.signed:
                 source_text = "官方目录（已签名）"
             elif snapshot.ok or snapshot.entries:
                 source_text = "官方目录"
-            self.catalog_table.setItem(row, 3, QTableWidgetItem(source_text))
+            self.catalog_table.setItem(row, 3, QTableWidgetItem(display_text(source_text)))
         if previous:
             for row, entry in enumerate(self._catalog_rows):
                 if entry.plugin_id == previous:
@@ -1370,9 +1473,30 @@ class PluginManagerPage(QWidget):
         self._update_catalog_status()
         self._update_catalog_details()
 
+    def retranslate_ui(self) -> None:
+        # Update existing rows only. A language change must not fetch a new
+        # catalogue, change the selected plugin, or initiate an installation.
+        for table, records in ((self.table, self._installed), (self.catalog_table, self._catalog_rows)):
+            by_id = {item.plugin_id: item for item in records}
+            for row in range(table.rowCount()):
+                name = table.item(row, 0)
+                info = by_id.get(name.data(Qt.UserRole)) if name else None
+                if info is None:
+                    continue
+                name.setText(_plugin_text(info, "name"))
+                name.setToolTip(_plugin_text(info, "notes") or info.plugin_id)
+                if table.item(row, 2):
+                    table.item(row, 2).setText(display_text(info.resolved_status()))
+                if table is self.catalog_table and table.item(row, 3):
+                    table.item(row, 3).setText(display_text(
+                        "官方目录（已签名）" if info.signed else "官方目录"))
+        self._update_catalog_status()
+        self._update_catalog_details()
+
     def _update_catalog_status(self) -> None:
         snapshot = self.catalog_snapshot
-        source_text = f"；来源 {snapshot.source_label}" if snapshot.source_label else ""
+        source_label = display_text(snapshot.source_label)
+        source_text = f" · {source_label}" if source_label else ""
         if snapshot.entries:
             if snapshot.origin == "network":
                 prefix = "目录已更新"
@@ -1382,16 +1506,16 @@ class PluginManagerPage(QWidget):
                 prefix = "官方目录"
             stamp = f"（{snapshot.verified_at}）" if snapshot.verified_at else ""
             host = f"；目标宿主 {snapshot.host_version}" if snapshot.host_version else ""
-            text = f"{prefix}{stamp}{host}{source_text}。"
+            text = f"{display_text(prefix)}{stamp}{display_text(host)}{source_text}"
             if snapshot.message:
-                text += f" {snapshot.message}"
+                text += f" {display_text(snapshot.message)}"
         elif not snapshot.ok:
-            text = snapshot.message or "无法获取官方目录。"
+            text = display_text(snapshot.message or "无法获取官方目录。")
             if source_text:
-                text += f"（{snapshot.source_label}）"
+                text += f"（{source_label}）" if i18n.current_language() == "zh" else f" ({source_label})"
         else:
             text = "官方目录为空。"
-        self.catalog_status.setText(text)
+        self.catalog_status.setText(display_text(text))
 
     def _selected_catalog_entry(self) -> Optional[CatalogEntryView]:
         plugin_id = self._selected_catalog_plugin_id()
@@ -1417,25 +1541,25 @@ class PluginManagerPage(QWidget):
         if update_button is not None:
             update_button.setEnabled(bool(entry is not None and entry.can_install))
             if entry is not None and entry.status == "update_available":
-                update_button.setText("更新…")
+                update_button.setText(display_text("更新…"))
             else:
-                update_button.setText("安装…")
+                update_button.setText(display_text("安装…"))
         if entry is None:
-            self.catalog_details.setText("选中一个插件查看官方目录说明。")
+            self.catalog_details.setText(display_text("选中一个插件查看官方目录说明。"))
             return
-        lines = [f"{entry.name or entry.plugin_id} {entry.version}".strip()]
+        lines = [f"{_plugin_text(entry, 'name')} {entry.version}".strip()]
         if entry.requires_app:
             lines.append(f"应用范围：{entry.requires_app}")
         if entry.api_version:
             lines.append(f"接口版本：{entry.api_version}")
         lines.append("来源：官方目录（已签名）" if entry.signed else "来源：官方目录")
-        if entry.notes:
-            lines.append(entry.notes)
+        if _plugin_text(entry, "notes"):
+            lines.append(_plugin_text(entry, "notes"))
         if entry.reason:
             lines.append(entry.reason)
         if not entry.can_install:
             lines.append(entry.resolved_status())
-        self.catalog_details.setText("\n".join(lines))
+        self.catalog_details.setText("\n".join(display_text(line) for line in lines))
 
     def _on_tab_changed(self, index: int) -> None:
         if index == self.catalog_tab_index:
@@ -1578,7 +1702,7 @@ class PluginManagerPage(QWidget):
                 impact = self._backend.preview_impact(plugin_id, action="disable") or {}
             except Exception:
                 impact = {}
-        prompt = self.format_impact_confirmation(plugin_id, action, impact) if enabled else f"确定{action}插件「{plugin_id}」？"
+        prompt = self.format_impact_confirmation(plugin_id, action, impact)
         if not self._confirm("停用插件" if enabled else "启用插件", prompt):
             return
         try:
@@ -1636,10 +1760,9 @@ class PluginManagerPage(QWidget):
             if info.plugin_id == entry.plugin_id:
                 current = info.version or "已安装"
                 break
-        text = (
-            f"「{entry.name or entry.plugin_id}」{current} → {entry.version}\n"
-            f"来源：{'官方目录（已签名）' if entry.signed else '官方目录'}"
-        )
+        text = i18n.tr("「{v1}」{v3} → {v5}\n来源：{v7}", scope="builtin.shell",
+                       v1=_plugin_text(entry, "name"), v3=display_text(current),
+                       v5=entry.version, v7=display_text("官方目录（已签名）" if entry.signed else "官方目录"))
         if not self._confirm("从官方目录安装", text):
             return
         try:

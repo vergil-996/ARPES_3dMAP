@@ -81,7 +81,7 @@ class Stage5ToolsUiDocsTests(unittest.TestCase):
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
 
-    def test_four_extension_templates_check_on_206_and_reject_on_205(self):
+    def test_four_extension_templates_and_legacy_206_version_boundary(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             for idx, kind in enumerate(projects_module.EXTENSION_TEMPLATE_KINDS):
@@ -89,6 +89,19 @@ class Stage5ToolsUiDocsTests(unittest.TestCase):
                 proj = projects_module.scaffold_extension_project(
                     root / pid, pid, template_kind=kind, name=f"模板-{kind}"
                 )
+                current = projects_module.check_project_directory(proj)
+                self.assertTrue(current.ok, current.problems)
+                self.assertEqual(current.manifest.action_access_version, 1)
+                self.assertEqual(current.manifest.action_access, {})
+                self.assertEqual(current.manifest.requires_app, ">=2.3.0,<3.0.0")
+                for old in ("2.0.5", "2.0.6", "2.2.2"):
+                    self.assertFalse(projects_module.check_project_directory(proj, app_version=old).ok)
+                # 对照 2.0.6 没有范围声明的旧模板，保留原扩展点最低版本判据。
+                path = proj / "plugin.json"
+                legacy = json.loads(path.read_text(encoding="utf-8"))
+                del legacy["action_access"]
+                legacy["requires_app"] = ">=2.0.6,<3.0.0"
+                path.write_text(json.dumps(legacy), encoding="utf-8")
                 chk206 = projects_module.check_project_directory(proj, app_version="2.0.6")
                 self.assertTrue(chk206.ok, (kind, chk206.problems))
                 self.assertEqual(chk206.manifest.requires_app, ">=2.0.6,<3.0.0")

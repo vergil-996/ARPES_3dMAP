@@ -5,6 +5,26 @@
   "version": "2.0.0",
   "api_version": "2.0",
   "requires_app": ">=2.0.0,<3.0.0",
+  "action_access": {
+    "version": 1,
+    "actions": {
+      "builtin.spectral_analysis:create_edc": "external",
+      "builtin.spectral_analysis:create_slice_dos": "external",
+      "builtin.spectral_analysis:create_energy_dos": "external",
+      "builtin.spectral_analysis:create_second_derivative": "external",
+      "builtin.spectral_analysis:copy_curve": "external",
+      "builtin.spectral_analysis:paste_curve": "external",
+      "builtin.spectral_analysis:log_curve": "external",
+      "builtin.spectral_analysis:compare_curves": "external",
+      "builtin.spectral_analysis:describe_curves": "external",
+      "builtin.spectral_analysis:set_second_derivative_threshold": "external",
+      "builtin.spectral_analysis.discover_external_analyses": "external",
+      "builtin.spectral_analysis.run_external_analysis": "external",
+      "builtin.spectral_analysis.recompute_external_analysis": "external",
+      "builtin.spectral_analysis.get_analysis_task": "external",
+      "builtin.spectral_analysis.cancel_analysis_task": "external"
+    }
+  },
   "entry_point": "entry:SpectralAnalysisPlugin",
   "description": "注册 EDC、切片内强度积分、能级 DOS、二阶导、曲线比较、对数曲线与通用结果页型；贡献 EDC / 切片积分工具入口、右键分析子菜单与曲线剪贴板，以及 Agent 工具。",
   "author": "BandScope",
@@ -77,7 +97,12 @@
       "builtin.spectral_analysis:log_curve",
       "builtin.spectral_analysis:compare_curves",
       "builtin.spectral_analysis:describe_curves",
-      "builtin.spectral_analysis:set_second_derivative_threshold"
+      "builtin.spectral_analysis:set_second_derivative_threshold",
+      "builtin.spectral_analysis.discover_external_analyses",
+      "builtin.spectral_analysis.run_external_analysis",
+      "builtin.spectral_analysis.recompute_external_analysis",
+      "builtin.spectral_analysis.get_analysis_task",
+      "builtin.spectral_analysis.cancel_analysis_task"
     ],
     "settings_pages": [],
     "volume_display_hooks": [],

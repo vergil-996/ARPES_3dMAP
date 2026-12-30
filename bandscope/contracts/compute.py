@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Callable, Optional, Protocol
+from typing import Any, Callable, Optional, Protocol, Tuple
 
 import numpy as np
 
@@ -96,6 +96,10 @@ class TaskHandle(Protocol):
         ...
 
     def state(self) -> TaskState:
+        ...
+
+    def progress(self) -> Tuple[float, str]:
+        """当前进度和说明。进度达到 1 仍应通过 result() 确认成功。"""
         ...
 
     def result(self, *, timeout: Optional[float] = None) -> Any:

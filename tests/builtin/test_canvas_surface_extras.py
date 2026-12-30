@@ -52,6 +52,37 @@ class SurfaceExtrasTests(unittest.TestCase):
         self.addCleanup(surface.dispose)
         return surface
 
+    def test_grid_resize_preserves_plot_labels_and_coordinate_mapping(self):
+        surface = self.make_surface()
+        surface.set_page_context("page-1")
+        surface.canvas.show()
+        for kind in ("map", "curve"):
+            if kind == "map":
+                surface.render_map_snapshot(_map_snapshot())
+            else:
+                surface.render_curve([0., .5, 1.], [1., 0., 1.], x_label="kx (1/A)", y_label="E (eV)")
+            limits = (surface.ax.get_xlim(), surface.ax.get_ylim())
+            for width, height in ((372, 245), (110, 54), (1050, 720), (295, 170)):
+                with self.subTest(kind=kind, size=(width, height)):
+                    surface.canvas.resize(width, height)
+                    self.app.processEvents()
+                    surface.canvas.draw()
+                    self.assertEqual((surface.ax.get_xlim(), surface.ax.get_ylim()), limits)
+                    self.assertTrue(surface.ax.get_xlabel() and surface.ax.get_ylabel())
+                    if height == 54:
+                        self.assertFalse(surface.ax.xaxis.get_visible())
+                        self.assertFalse(surface.ax.yaxis.get_visible())
+                        continue
+                    renderer = surface.canvas.get_renderer()
+                    figure = surface.figure.bbox
+                    for axis in (surface.ax.xaxis, surface.ax.yaxis):
+                        self.assertTrue(axis.get_visible() and axis.label.get_visible())
+                        bounds = axis.get_tightbbox(renderer)
+                        self.assertTrue(figure.contains(bounds.x0, bounds.y0))
+                        self.assertTrue(figure.contains(bounds.x1, bounds.y1))
+                    point = surface.map_data_to_viewport(.5, .5)
+                    np.testing.assert_allclose(surface.map_viewport_to_data(*point), (.5, .5))
+
     def test_coordinate_tooltip_shows_labels_and_values_on_motion(self):
         surface = self.make_surface()
         surface.set_page_context("page-1")

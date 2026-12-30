@@ -54,6 +54,31 @@ def tree_hashes(root: Path) -> Dict[str, str]:
     return result
 
 
+def translation_issues(directory: Path, source: Path) -> list[str]:
+    """Require all three usable tables even if a file was omitted in the source tree."""
+    issues = []
+    keys = None
+    for code in ("zh", "en", "de"):
+        name = f"{code}.json"
+        try:
+            raw = (directory / name).read_bytes()
+            table = json.loads(raw.decode("utf-8-sig"))
+            if not isinstance(table, dict) or not table or not all(
+                isinstance(text, str) and text.strip() for text in table.values()
+            ):
+                issues.append(f"{name}: empty or malformed translations")
+                continue
+            if keys is None:
+                keys = table.keys()
+            elif keys != table.keys():
+                issues.append(f"{name}: translation keys differ")
+            if raw != (source / name).read_bytes():
+                issues.append(f"{name}: content differs from source")
+        except (OSError, ValueError, RecursionError) as exc:
+            issues.append(f"{name}: missing or invalid ({type(exc).__name__})")
+    return issues
+
+
 def dir_size(path: Path) -> int:
     if not path.exists():
         return 0
@@ -95,6 +120,7 @@ def inspect_pyz(exe: Path) -> Dict[str, Any]:
             {
                 "available": True,
                 "entry_count": len(keys),
+                "graphlib": "graphlib" in keys,
                 "builtin_module_count": len(
                     [key for key in keys if key.startswith("bandscope.builtin")]
                 ),
@@ -126,6 +152,23 @@ def main(argv=None) -> int:
         suffix = f" -- {detail}" if detail and not passed else ""
         print(f"[{'PASS' if passed else 'FAIL'}] {name}{suffix}", flush=True)
 
+    # Never descend into user trees or print their contents in the release logs.
+    # Include empty directories because Inno uses createallsubdirs.
+    contamination = [
+        item.relative_to(dist_dir).as_posix()
+        for root in (dist_dir, internal) if root.is_dir()
+        for item in root.iterdir()
+        if item.name.casefold() in ("userdata", "cache")
+        or item.name.casefold().startswith(".bandscope-")
+    ]
+    check("no user data, cache or migration artifacts", not contamination, sorted(contamination))
+    if contamination:
+        if args.json_out is not None:
+            args.json_out.parent.mkdir(parents=True, exist_ok=True)
+            args.json_out.write_text(json.dumps({
+                "dist_dir": str(dist_dir), "flavor": args.flavor, "checks": checks, "passed": False,
+            }, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        return 1
     items = list(dist_dir.rglob("*"))
     files = [item for item in items if item.is_file()]
     total_bytes = sum(item.stat().st_size for item in files)
@@ -138,6 +181,9 @@ def main(argv=None) -> int:
     exe = dist_dir / exe_name
     exe_size = exe.stat().st_size if exe.is_file() else 0
     check(f"期望可执行文件存在：{exe_name}", exe.is_file(), str(exe))
+    optional_wmi = [item.name for item in files if item.name.lower().startswith("_wmi.")
+                    and item.suffix.lower() == ".pyd"]
+    check("启动平台信息采用 Windows 本机回退", not optional_wmi, ", ".join(optional_wmi))
     print(f"exe={exe_name} size={exe_size} bytes")
 
     # ---------------- leakage checks ----------------
@@ -278,15 +324,22 @@ def main(argv=None) -> int:
     )
 
     per_plugin: List[Dict[str, Any]] = []
+    locale_issues = {}
+    shared = translation_issues(internal / "assets/ui/i18n", REPO_ROOT / "assets/ui/i18n")
+    if shared:
+        locale_issues["assets/ui/i18n"] = shared
     for entry in bundled:
         if not isinstance(entry, dict):
             continue
         plugin_id = str(entry.get("id"))
         directory = str(entry.get("directory"))
         repo_dir = repo_builtin_root / directory
-        dist_dir = builtin_dist_root / directory
-        plugin_json = dist_dir / "plugin.json"
-        entry_py = dist_dir / "entry.py"
+        plugin_dir = builtin_dist_root / directory
+        errors = translation_issues(plugin_dir / "i18n", repo_dir / "i18n")
+        if errors:
+            locale_issues[plugin_id] = errors
+        plugin_json = plugin_dir / "plugin.json"
+        entry_py = plugin_dir / "entry.py"
         issues: List[str] = []
         if not plugin_json.is_file():
             issues.append("missing plugin.json")
@@ -302,7 +355,7 @@ def main(argv=None) -> int:
             except Exception as exc:  # noqa: BLE001
                 issues.append(f"plugin.json parse error: {exc}")
         repo_tree = tree_hashes(repo_dir)
-        dist_tree = tree_hashes(dist_dir)
+        dist_tree = tree_hashes(plugin_dir)
         missing = sorted(set(repo_tree) - set(dist_tree))
         extra = sorted(set(dist_tree) - set(repo_tree))
         differs = sorted(
@@ -325,6 +378,8 @@ def main(argv=None) -> int:
             }
         )
     bad_plugins = [item for item in per_plugin if item["issues"]]
+    check("offline zh/en/de translations for the host and 15 bundled plugins",
+          len(per_plugin) == 15 and not locale_issues, locale_issues)
     check(
         "15 bundled plugins each have plugin.json and entry.py",
         len(per_plugin) == 15
@@ -380,14 +435,17 @@ def main(argv=None) -> int:
             if child.name.lower() in ("cupy", "cupyx", "cupy_backends", "nvidia", "cuda"):
                 cuda_top.append(child.name)
                 cuda_sizes[child.name] = round(dir_size(child) / (1024 * 1024), 1)
-    cupy_paths = [p for p in items if "cupy" in p.as_posix().lower()]
+    cupy_paths = [p for p in items if "cupy" in p.relative_to(dist_dir).as_posix().lower()]
     cuda_related = [
         p
         for p in files
         if any(token in p.name.lower() for token in ("cupy", "cudart", "nvrtc", "cublas", "cudnn"))
     ]
-    nvidia_root = internal / "nvidia"
-    nvidia_files = list(nvidia_root.rglob("*")) if nvidia_root.is_dir() else []
+    nvidia_root = internal / "Lib" / "site-packages" / "nvidia"
+    nvidia_files = [p for p in files if nvidia_root in p.parents]
+    if nvidia_root.is_dir():
+        cuda_top.append("Lib/site-packages/nvidia")
+        cuda_sizes["Lib/site-packages/nvidia"] = round(sum(p.stat().st_size for p in nvidia_files)/1024**2, 1)
     if args.flavor == "cpu":
         check(
             "CPU package has zero CUDA runtime (cupy/cupyx/cuda/nvidia)",
@@ -400,7 +458,19 @@ def main(argv=None) -> int:
         )
     else:
         has_cupy = (internal / "cupy").is_dir() or bool(cupy_paths)
-        has_nvidia = (internal / "nvidia").is_dir() or (internal / "cuda").is_dir()
+        nvrtc_dirs = {p.parent for p in nvidia_files
+                      if p.name.lower().startswith("nvrtc64_") and p.suffix.lower() == ".dll"}
+        has_nvidia = bool(nvrtc_dirs)
+        builtin_dirs = {p.parent for p in nvidia_files
+                        if p.name.lower().startswith("nvrtc-builtins64_") and p.suffix.lower() == ".dll"}
+        check("NVRTC has adjacent compiler builtins", has_nvidia and nvrtc_dirs <= builtin_dirs)
+        misplaced = [str(p.relative_to(internal)) for p in files
+                     if (internal / "nvidia") in p.parents and p.suffix.lower() == ".dll"]
+        check("CUDA wheel DLLs use one site-packages layout", not misplaced, misplaced)
+        check("Compiled CuPy dependencies include graphlib", pyz.get("graphlib") is True)
+        backend = internal / "cupy_backends" / "cuda"
+        check("CuPy compiled CUDA loader is present",
+              any(p.is_file() for p in backend.glob("_softlink*.pyd")), str(backend))
         check(
             "NVIDIA package includes CUDA runtime dirs (cupy + nvidia/cuda)",
             has_cupy and has_nvidia,

@@ -40,6 +40,7 @@ from bandscope.builtin.updates.net import (  # noqa: F401  （沿用旧导入位
     ensure_https_download_url,
     normalize_sha256,
     save_stream,
+    valid_filename,
 )
 
 
@@ -291,7 +292,7 @@ class GitHubReleaseClient:
         progress: Callable[[int, int], None] | None = None,
     ) -> tuple[Path, str]:
         _ensure_https_download_url(asset.download_url)
-        if not asset.name.lower().endswith(".exe") or Path(asset.name).name != asset.name:
+        if not asset.name.lower().endswith(".exe") or not valid_filename(asset.name):
             raise ReleaseFormatError(f"安装包文件名无效：{asset.name!r}")
         if asset.size > MAX_INSTALLER_BYTES:
             raise UpdateError("安装包超过 2 GiB 安全上限，已拒绝下载。")
@@ -320,34 +321,6 @@ def update_cache_dir() -> Path:
     base = os.environ.get("LOCALAPPDATA") if sys.platform == "win32" else ""
     root = Path(base) if base else Path(tempfile.gettempdir())
     return root / APP_NAME / "updates"
-
-
-def cleanup_update_cache(current_version: str = APP_VERSION, cache_dir: Path | None = None) -> None:
-    """Remove incomplete files and installers no newer than this application."""
-
-    directory = Path(cache_dir) if cache_dir else update_cache_dir()
-    if not directory.is_dir():
-        return
-    current = SemanticVersion.parse(current_version)
-    pattern = re.compile(
-        rf"^{re.escape(APP_NAME)}-(?P<version>[^-]+)-Windows-x64-(?:CPU|NVIDIA)-Setup\.exe$",
-        re.IGNORECASE,
-    )
-    for path in directory.iterdir():
-        if not path.is_file():
-            continue
-        if path.name.endswith(".part"):
-            path.unlink(missing_ok=True)
-            continue
-        match = pattern.fullmatch(path.name)
-        if match is None:
-            continue
-        try:
-            cached_version = SemanticVersion.parse(match.group("version"))
-        except ReleaseFormatError:
-            continue
-        if cached_version <= current:
-            path.unlink(missing_ok=True)
 
 
 def _powershell_authenticode(path: Path) -> tuple[str, str]:
@@ -407,14 +380,19 @@ def verify_installer(
     return InstallerVerification(actual, signature_status, signer_fingerprint)
 
 
-def launch_installer(path: str | os.PathLike[str]) -> None:
+def launch_installer(path: str | os.PathLike[str], *, download_id: str = "") -> None:
     if sys.platform != "win32":
         raise UpdateError("自动安装目前仅支持 Windows。")
     installer = Path(path).resolve()
     if not installer.is_file():
         raise UpdateError("下载的安装包已经不存在。")
+    args = [str(installer), "/SP-", "/CLOSEAPPLICATIONS", "/RESTARTAPPLICATIONS"]
+    if download_id:
+        if not re.fullmatch("[0-9a-f]{32}", download_id):
+            raise UpdateError("安装包下载编号无效。")
+        args.append(f"/BandScopeUpdate={download_id}")
     subprocess.Popen(
-        [str(installer), "/SP-", "/CLOSEAPPLICATIONS", "/RESTARTAPPLICATIONS"],
+        args,
         cwd=str(installer.parent),
         close_fds=True,
         creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),

@@ -63,12 +63,16 @@ class PackagingAndLegacyTests(unittest.TestCase):
                     self.assertEqual(first.version, plugin_version(plugin_id))
                     files = set(first.files)
                     self.assertTrue(
-                        {"plugin.json", "entry.py", "numeric_selftest.py", "tests/selftest.json", "tests/ui_selftest.py"}
+                        {"plugin.json", "entry.py", "numeric_selftest.py", "tests/selftest.json", "tests/ui_selftest.py",
+                         "i18n/zh.json", "i18n/en.json", "i18n/de.json"}
                         <= files,
                         msg=sorted(files),
                     )
                     self.assertFalse(any(name.startswith("tests/") and name not in ("tests/selftest.json", "tests/ui_selftest.py") for name in files), sorted(files))
-                    verified = packaging.verify_archive(first.path, app_version="2.0.0")
+                    for older_host in ("2.0.0", "2.2.2"):
+                        with self.assertRaises(packaging.PackagingError):
+                            packaging.verify_archive(first.path, app_version=older_host)
+                    verified = packaging.verify_archive(first.path)
                     self.assertEqual(verified.manifest.id, plugin_id)
                     self.assertEqual(verified.manifest.selftest.numeric, "tests/selftest.json")
                     self.assertEqual(verified.manifest.selftest.interaction, "tests/ui_selftest.py")
@@ -165,7 +169,7 @@ class CleanEnvironmentInstallTests(unittest.TestCase):
             plugins_root = base / "plugins"
             for plugin_id in PLUGIN_IDS:
                 built = build_plugin_package(plugin_id, base / "dist")
-                packaging.extract_archive(built.path, plugins_root / plugin_id, app_version="2.0.0")
+                packaging.extract_archive(built.path, plugins_root / plugin_id)
             runtime, receipt = boot_runtime(base, external_roots=[plugins_root])
             try:
                 self.assertTrue(receipt.ok, receipt.to_dict())
@@ -231,7 +235,7 @@ class EdcWaterfallPlaceholderFlowTests(unittest.TestCase):
             base = Path(tmp)
             built = build_plugin_package("edc_waterfall", base / "dist")
             extracted = base / "plugins" / "edc_waterfall"
-            packaging.extract_archive(built.path, extracted, app_version="2.0.0")
+            packaging.extract_archive(built.path, extracted)
             synth = write_synthetic_4d(base / "synthetic_4d.npz")
 
             # ---- 第一次运行：插件在场，创建瀑布图页并保存配方 ----

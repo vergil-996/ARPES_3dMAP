@@ -88,6 +88,7 @@ class _PendingSourceLoad:
     dispatch: Callable[[Callable[[], None]], None]
     on_done: Optional[Callable[[OpenSourceOutcome], None]]
     handle: SourceLoadHandle
+    reader_options: Dict[str, Any] = field(default_factory=dict)
     cancelled: bool = False
 
 
@@ -165,6 +166,18 @@ def choose_open_path(parent: Any = None, *, file_filter: Optional[str] = None) -
         str(file_filter or OPEN_FILE_FILTER),
     )
     return str(path or "")
+
+
+def choose_reader(readers, parent=None) -> Optional[str]:
+    """只在界面线程请求用户选择；同名读取器同时展示注册标识。"""
+    from PyQt5.QtWidgets import QApplication, QInputDialog
+
+    if QApplication.instance() is None:
+        return None
+    labels = [f'{r["display_name"]}（{r["reader_id"]}）' for r in readers]
+    selected, ok = QInputDialog.getItem(parent, "选择数据读取器", "多个读取器可以打开这个文件，请选择一个。",
+                                        labels, 0, False)
+    return readers[labels.index(selected)]["reader_id"] if ok and selected in labels else None
 
 
 def _assignment_matches(updated: Any, automatic: Any) -> bool:
@@ -358,9 +371,9 @@ class DataUiController:
 
         * 标题对齐工作区去重后的源名（``SourceRecord.display_name``）；
         * 4D 扫描数据主页参数 ``{"frame_index": 0}``，静态 3D 不带 ``frame_index``；
-        * 用 ``open_view=False, activate=True`` 复用/切换已有视图（已有视图显示该页时
-          直接复用），不叠加新视图；无视图时才由工作区建立首个视图；
-        * 检查 :class:`WorkspaceReceipt`，失败（含 6 视图 ``view_limit``）必须提示。
+        * 工作区已在激活新数据源时收起旧源网格。用 ``open_view=False`` 激活主页，
+          在新源网格里建立首格；重复通知时复用已有主页；
+        * 检查 :class:`WorkspaceReceipt`，失败（含资源不足 ``view_limit``）必须提示。
         """
         if self._closed:
             return None
@@ -417,7 +430,7 @@ class DataUiController:
                 self.notify(
                     "warning",
                     message
-                    or "当前已有 6 个视图，已达到最多 6 个视图上限，数据源主页已登记到页面树但未显示。",
+                    or "当前资源不足，数据源主页已登记到页面树。释放资源后可从页面树打开。",
                 )
             else:
                 self.notify("error", f"无法自动打开数据源主页：{message or code or '未知错误'}")
@@ -706,6 +719,9 @@ class DataUiController:
         display_name: Optional[str] = None,
         activate: bool = True,
         auto_open: bool = True,
+        reader_id: Optional[str] = None,
+        dataset_keys=None,
+        reader_params=None,
     ) -> SourceReceipt:
         if self._closed:
             return SourceReceipt(False, "stale_instance", "数据插件界面层已停用。")
@@ -721,6 +737,12 @@ class DataUiController:
         }
         if display_name is not None:
             kwargs["display_name"] = display_name
+        if reader_id is not None:
+            kwargs["reader_id"] = reader_id
+        if dataset_keys is not None:
+            kwargs["dataset_keys"] = dataset_keys
+        if reader_params is not None:
+            kwargs["reader_params"] = reader_params
         try:
             receipt = shell.execute_command(COMMAND_LOAD_SOURCE, **kwargs)
         except Exception as exc:
@@ -748,7 +770,7 @@ class DataUiController:
             )
         else:
             return SourceReceipt(False, "invalid_result", "加载命令未返回数据源回执。")
-        if outcome.ok:
+        if outcome.ok or getattr(outcome, "partial", False):
             self.notify_sources_changed()
             if bool(auto_open):
                 self.complete_pending_auto_open(outcome.source_id)
@@ -796,6 +818,9 @@ class DataUiController:
         display_name: Optional[str] = None,
         activate: bool = True,
         auto_open: bool = True,
+        reader_id: Optional[str] = None,
+        dataset_keys=None,
+        reader_params=None,
         dispatch: Optional[Callable[[Callable[[], None]], None]] = None,
         on_done: Optional[Callable[[OpenSourceOutcome], None]] = None,
     ) -> SourceLoadHandle:
@@ -834,8 +859,13 @@ class DataUiController:
             self._complete_handle(handle, outcome)
             self._invoke_done(on_done, outcome)
             return handle
+        reader_options = {
+            "reader_id": reader_id, "dataset_keys": copy.deepcopy(dataset_keys),
+            "reader_params": copy.deepcopy(reader_params),
+        }
         if dispatch is None:
-            outcome = self.open_source_file(None, text, display_name=display_name, activate=activate)
+            outcome = self.open_source_file(None, text, display_name=display_name, activate=activate,
+                                            auto_open=auto_open, **reader_options)
             handle = SourceLoadHandle(token=token, path=text)
             self._complete_handle(handle, outcome)
             self._invoke_done(on_done, outcome)
@@ -849,9 +879,14 @@ class DataUiController:
             dispatch=dispatch,
             on_done=on_done,
             handle=handle,
+            reader_options=reader_options,
         )
         with self._load_lock:
             self._pending_load = request
+        self._start_source_worker(request)
+        return handle
+
+    def _start_source_worker(self, request: _PendingSourceLoad) -> None:
         worker = threading.Thread(
             target=self._run_source_load,
             args=(request,),
@@ -868,11 +903,10 @@ class DataUiController:
             message = f"无法加载数据源：{exc}"
             self.notify("error", message)
             outcome = OpenSourceOutcome(
-                cancelled=False, path=text, receipt=receipt, message=message
+                cancelled=False, path=request.path, receipt=receipt, message=message
             )
-            self._complete_handle(handle, outcome)
-            self._invoke_done(on_done, outcome)
-        return handle
+            self._complete_handle(request.handle, outcome)
+            self._invoke_done(request.on_done, outcome)
 
     def _run_source_load(self, request: _PendingSourceLoad) -> None:
         """工作线程主体：只做可独立计算的读盘/解析，不触碰 Qt 与注册状态。"""
@@ -883,7 +917,7 @@ class DataUiController:
             if data is None:
                 error = SourceReceipt(False, "stale_instance", "数据服务已停用。")
             else:
-                prepared, error = data.prepare_source(request.path)
+                prepared, error = data.prepare_source(request.path, cancel=request, **request.reader_options)
         except Exception as exc:
             prepared = None
             error = SourceReceipt(False, "input_unavailable", f"加载数据文件失败：{exc}")
@@ -932,6 +966,7 @@ class DataUiController:
         data: Any = None,
     ) -> None:
         """界面线程续体：校验请求仍然有效后登记数据源并发布加载事件。"""
+        readers = getattr(error, "readers", ())
         with self._load_lock:
             current = self._pending_load is request
             stale = (
@@ -940,10 +975,28 @@ class DataUiController:
                 or self._closed
                 or request.handle.stale
             )
-            if current:
+            if current and not readers:
                 self._pending_load = None
         if stale:
             self._discard_source_load(request, prepared, data if data is not None else self._data)
+            return
+        if readers:
+            reader_id = choose_reader(readers)
+            # 模态选择期间可能已切换文件或停用插件；此处不能重新激活过期任务。
+            with self._load_lock:
+                stale = self._pending_load is not request or request.cancelled or self._closed
+                if not stale and not reader_id:
+                    self._pending_load = None
+            if stale:
+                self._discard_source_load(request, prepared, data)
+            elif not reader_id:
+                request.handle.cancelled = True
+                outcome = OpenSourceOutcome(True, request.path, message="已取消选择数据读取器。")
+                self._complete_handle(request.handle, outcome)
+                self._invoke_done(request.on_done, outcome)
+            else:
+                request.reader_options["reader_id"] = reader_id
+                self._start_source_worker(request)
             return
         if data is None:
             data = self._data
@@ -967,9 +1020,9 @@ class DataUiController:
                 except Exception:
                     pass
                 receipt = SourceReceipt(False, "invalid_result", f"登记数据源失败：{exc}")
-        if bool(getattr(receipt, "ok", False)):
+        if receipt.ok or getattr(receipt, "partial", False):
             message = receipt.message or "数据源已加载。"
-            self.notify("info", message)
+            self.notify("info" if receipt.ok else "warning", message)
             self.notify_sources_changed()
             if bool(request.auto_open) and receipt.source_id:
                 self.complete_pending_auto_open(receipt.source_id)
@@ -989,6 +1042,10 @@ class DataUiController:
         *,
         display_name: Optional[str] = None,
         activate: bool = True,
+        auto_open: bool = True,
+        reader_id: Optional[str] = None,
+        dataset_keys=None,
+        reader_params=None,
     ) -> OpenSourceOutcome:
         text = str(path or "").strip()
         if not text:
@@ -998,11 +1055,20 @@ class DataUiController:
         if is_recipe_path(text):
             return self._open_recipe_file(text)
         receipt = self.load_source_via_command(
-            text, display_name=display_name, activate=activate
+            text, display_name=display_name, activate=activate, auto_open=auto_open,
+            reader_id=reader_id, dataset_keys=dataset_keys, reader_params=reader_params,
         )
-        if receipt.ok:
+        if getattr(receipt, "readers", ()):
+            selected = choose_reader(receipt.readers, _parent)
+            if not selected:
+                return OpenSourceOutcome(True, text, message="已取消选择数据读取器。")
+            receipt = self.load_source_via_command(
+                text, display_name=display_name, activate=activate, auto_open=auto_open,
+                reader_id=selected, dataset_keys=dataset_keys, reader_params=reader_params,
+            )
+        if receipt.ok or getattr(receipt, "partial", False):
             message = receipt.message or "数据源已加载。"
-            self.notify("info", message)
+            self.notify("info" if receipt.ok else "warning", message)
         else:
             message = f"无法加载数据源：{receipt.message or receipt.code}"
             self.notify("error", message)

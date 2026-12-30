@@ -50,6 +50,11 @@
       "service_id": "core.export",
       "version": ">=2.0,<3.0",
       "optional": true
+    },
+    {
+      "service_id": "builtin.display_controls.state",
+      "version": ">=2.0,<3.0",
+      "optional": true
     }
   ],
   "contributes": {

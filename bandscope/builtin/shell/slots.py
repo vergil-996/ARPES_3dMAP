@@ -465,6 +465,8 @@ def create_contribution_widget(
                     )
                 if parent is not None and widget.parentWidget() is None:
                     widget.setParent(parent)
+                if not widget.property("i18nScope"):
+                    widget.setProperty("i18nScope", getattr(ctx, "plugin_id", ""))
                 return _normalize_floating_toolbar_widget(widget, contribution)
             result = contribution.action_factory(ctx)
             widget = _widget_from_action(result, contribution)

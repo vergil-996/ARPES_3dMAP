@@ -67,11 +67,13 @@ class Skill:
         return data
 
 
-def default_root() -> Path:
+def default_root(*, storage=None) -> Path:
     """Where user Skills live for the current user."""
     override = os.environ.get("BANDSCOPE_AGENT_HOME", "").strip()
     if override:
         return Path(override).expanduser() / "skills"
+    if storage is not None:
+        return Path(storage.path("skills"))
     base = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
     if not base:
         base = str(Path.home() / "AppData" / "Local")
@@ -245,8 +247,17 @@ def _write_atomic(path, text):
 class SkillStore:
     """User-level Skill folder store; one stable internal ID per Skill."""
 
-    def __init__(self, root=None):
-        self.root = Path(root) if root is not None else default_root()
+    def __init__(self, root=None, *, storage=None):
+        self.root = Path(root) if root is not None else default_root(storage=storage)
+        managed = root is None and not os.environ.get("BANDSCOPE_AGENT_HOME", "").strip()
+        self._check_data = getattr(storage, "check_data", None) if managed else None
+
+    def _check_write_location(self):
+        if self._check_data:
+            try:
+                self._check_data()
+            except (OSError, ValueError) as exc:
+                raise SkillError("write_failed", "Skill 所在的用户数据目录不可用，请重新定位。") from exc
 
     def _skill_dir(self, skill_id):
         if not isinstance(skill_id, str) or not _SKILL_ID.fullmatch(skill_id):
@@ -328,6 +339,7 @@ class SkillStore:
         return broken
 
     def save(self, name, summary, body, skill_id=None, replace=False):
+        self._check_write_location()
         name = _valid_name(name)
         summary = _one_line(summary, "summary", SUMMARY_MAX)
         if not isinstance(body, str) or not body.strip():
@@ -384,6 +396,7 @@ class SkillStore:
         return loaded
 
     def rename(self, skill_id, name):
+        self._check_write_location()
         directory = self._skill_dir(skill_id)
         skill = self.get(skill_id)
         if skill is None:
@@ -409,6 +422,7 @@ class SkillStore:
         return renamed
 
     def delete(self, skill_id):
+        self._check_write_location()
         directory = self._skill_dir(skill_id)
         if not directory.is_dir():
             return False

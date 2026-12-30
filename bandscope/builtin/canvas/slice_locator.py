@@ -26,8 +26,8 @@ class SliceLocatorWidget(QWidget):
     滚轮推拉距离；中键 / Shift+左键的平移不提供。
 
     右下角的图标收起小图，收起后左上角留一个展开按钮。收起状态只属于当前页：
-    换页、关页或渲染面换主（``bind_page``）时自动恢复展开；场景只是被隐藏
-    （同一页切到别的视图再切回来）时保持收起。
+    小画布默认收起，手动选择优先。换页、关页或渲染面换主（``bind_page``）
+    时重置偏好，同一页切到别的视图再切回来时保留。
     """
 
     #: 拖动或滚轮中：相机变了，宿主据此节流重渲染。
@@ -63,6 +63,7 @@ class SliceLocatorWidget(QWidget):
         self._axis = None
         self._active = False
         self._collapsed = False
+        self._manual_size = False
         #: 收起状态所属的页面标识：页变了就恢复展开（见 ``bind_page``）。
         self._page_key = ""
         #: 鼠标悬停的按钮：None / "collapse" / "expand"。
@@ -215,6 +216,7 @@ class SliceLocatorWidget(QWidget):
         if key == self._page_key:
             return
         self._page_key = key
+        self._manual_size = False
         if self._collapsed:
             self._collapsed = False
             self._hover = None
@@ -245,7 +247,10 @@ class SliceLocatorWidget(QWidget):
     def set_collapsed(self, collapsed: bool):
         """收起 / 展开。收起时只留左上角的展开按钮，相机状态原样保留。"""
 
-        collapsed = bool(collapsed)
+        self._manual_size = True
+        self._apply_collapsed(bool(collapsed))
+
+    def _apply_collapsed(self, collapsed: bool):
         if collapsed == self._collapsed:
             return
         self._collapsed = collapsed
@@ -275,6 +280,18 @@ class SliceLocatorWidget(QWidget):
         parent = self.parentWidget()
         if parent is None or not self._active:
             return
+        if not self._manual_size:
+            # During layout the parent may briefly be smaller than the panel.
+            # Wait for usable geometry instead of latching that transient size.
+            extent = self.IMAGE_SIZE + 2 * self.PADDING
+            w, h = parent.width() - 2 * self.MARGIN, parent.height() - 2 * self.MARGIN
+            if min(w, h) < extent:
+                self.hide()
+                return
+            compact = w * h < 4 * extent ** 2
+            if compact != self._collapsed:
+                self._apply_collapsed(compact)
+                return
         if (parent.width() < self.width() + 2 * self.MARGIN
                 or parent.height() < self.height() + 2 * self.MARGIN):
             # 画布太小：宁可不给标记，也不要盖住整幅图。

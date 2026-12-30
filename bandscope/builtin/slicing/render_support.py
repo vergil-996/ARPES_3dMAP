@@ -110,6 +110,8 @@ def enhancement_fields(
         pass
     try:
         locked_background = _range_pair(state.get("background_locked_range"))
+        if locked_background is not None:
+            ctx["background_locked_range"] = locked_background
         return resolve_display(ctx, state, background_locked_range=locked_background)
     except Exception:
         return None

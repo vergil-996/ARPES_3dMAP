@@ -365,7 +365,8 @@ class LevelsEditor(_HandleEditor):
                                             max(1.0, right - left + 0.2), height))
             elif thresholds.size == 0:
                 painter.setPen(QColor(theme.TEXT_3))
-                painter.drawText(histogram_rect, Qt.AlignCenter, "无有效强度")
+                from bandscope.ui.i18n import display_text
+                painter.drawText(histogram_rect, Qt.AlignCenter, display_text("无有效强度"))
         painter.setPen(QPen(QColor(theme.BORDER_HEX), 1.0))
         painter.drawLine(histogram_rect.bottomLeft(), histogram_rect.bottomRight())
         track = self._track_rect()

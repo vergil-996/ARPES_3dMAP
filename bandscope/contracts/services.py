@@ -298,6 +298,19 @@ OFFICIAL_EXTENSION_POINT_OWNERS: Mapping[str, str] = {
 # --------------------------------------------------------------------------- 事件主题
 
 EVENT_SHELL_THEME_CHANGED = "shell.theme_changed"
+EVENT_SHELL_LANGUAGE_CHANGED = "shell.language_changed"
+KERNEL_I18N_SERVICE = "kernel.i18n"
+
+
+class ILanguageService(Protocol):
+    """Read-only plugin view of the active UI and publication languages."""
+
+    def current_language(self) -> str: ...
+    def publication_language(self) -> str: ...
+    def tr(self, source: str, *, scope: str = "", language: Optional[str] = None,
+           **values: Any) -> str: ...
+
+
 EVENT_WORKSPACE_SOURCE_CHANGED = "workspace.source_changed"
 EVENT_WORKSPACE_PAGE_CREATED = "workspace.page_created"
 EVENT_WORKSPACE_PAGE_UPDATED = "workspace.page_updated"
@@ -333,7 +346,7 @@ EVENT_KERNEL_EXTENSIONS_CHANGED = "kernel.extensions_changed"
 EVENT_KERNEL_PLUGIN_SUSPENDED = "kernel.plugin_suspended"
 EVENT_KERNEL_PLUGIN_RESUMED = "kernel.plugin_resumed"
 
-#: 视图槽位硬上限。
+#: 旧版 2.x 插件的布局参考值。宿主按资源余量决定是否接受新视图。
 MAX_VIEWS = 6
 
 
@@ -378,7 +391,7 @@ class ViewState(str, Enum):
 
 @dataclass(frozen=True)
 class ViewRecord:
-    """六格视图网格里的一个视口。"""
+    """动态视图网格里的一个视口。"""
 
     view_id: str
     slot_index: int
@@ -427,7 +440,8 @@ class WorkspaceReceipt:
 class IWorkspaceService(Protocol):
     """``core.workspace``：数据源会话、页面树、视图网格与两级空白视图。
 
-    硬约束：``MAX_VIEWS = 6``；``close_view`` 只关视口不删页面；
+    自 2.3.0 起按需扩容。调用方依据操作回执判断结果，不按 ``MAX_VIEWS`` 预判。
+    ``close_view`` 只关视口不删页面。
     ``delete_page`` 级联删除子页、保护主页并清理对应打开视图。
     严禁出现按业务 ``page_kind`` 硬编码的分支。
     """
@@ -435,7 +449,7 @@ class IWorkspaceService(Protocol):
     def open_empty_view(self, *, activate: bool = True) -> WorkspaceReceipt:
         """Level 1：新增未绑定页面的空视图槽。
 
-        不向页面树插入节点，不参与配方保存与导出；已满 6 格时返回
+        不向页面树插入节点，不参与配方保存与导出。资源不足时返回
         ``view_limit`` 且绝不覆盖已有视图。
         """
 
@@ -454,8 +468,8 @@ class IWorkspaceService(Protocol):
         """复制出独立页面（独立参数与显示状态，共享只读原始数据体）。
 
         省略 ``page_id`` 时取当前聚焦视口绑定的页面；聚焦视口为空槽或无页面时
-        返回 ``no_source_page``。``open_view=True`` 且满 6 格时，默认仍保留已登记
-        副本并返回 ``page_registered=True, view_opened=False, code="view_limit"``；
+        返回 ``no_source_page``。``open_view=True`` 且资源不足时，默认仍保留已登记
+        副本并返回 ``page_registered=True, view_opened=False, code="view_limit"``。
         ``fail_on_view_limit=True`` 时改为预检拒绝。
         """
 
@@ -491,6 +505,9 @@ class IWorkspaceService(Protocol):
     def get_page(self, page_id: str) -> Optional[PageRecord]:
         ...
 
+    def describe_page_semantics(self, page_id: str) -> Optional[Dict[str, Any]]:
+        """页型、轴语义及可用能力。目标不存在时返回 None。"""
+
     def rename_page(self, page_id: str, title: str) -> WorkspaceReceipt:
         ...
 
@@ -500,11 +517,13 @@ class IWorkspaceService(Protocol):
         params: Mapping[str, Any],
         *,
         recompute: bool = True,
+        expected_params_revision: Optional[int] = None,
     ) -> WorkspaceReceipt:
         """合并更新页面参数（写入 ``PageRecord.provenance["params"]``）并发布 ``workspace.page_updated``。
 
         插件用它把自己的页面状态（显示态、区间、裁剪链、局部增强状态等）写回页面记录；
         ``recompute=True`` 时画布按 ``workspace.page_updated`` 重算渲染模型。
+        提交前可核对 provenance.get("params_revision", 0)，冲突零写入。
         缺页返回 ``page_not_found``，实例已停用返回 ``stale_instance``。
         """
 
@@ -563,6 +582,27 @@ class IDataService(Protocol):
     def unload_source(self, source_id: str) -> "SourceReceipt":
         """卸载数据源并回收其会话状态（仅供工作区提供者经服务代理调用）。"""
 
+    def file_dialog_filters(self) -> str: ...
+
+    def probe_file(self, path: str) -> List[Dict[str, Any]]: ...
+
+    def list_datasets(self, path: str, *, reader_id: Optional[str] = None) -> Dict[str, Any]: ...
+
+    def load_datasets(
+        self, path: str, *, reader_id: Optional[str] = None,
+        dataset_keys: Optional[Sequence[str]] = None,
+        reader_params: Optional[Mapping[str, Any]] = None,
+        activate_first: bool = True, auto_open: bool = False, cancel: Any = None,
+    ) -> Dict[str, Any]:
+        """登记成功的数据集并逐组报告结果。"""
+
+    def source_provenance(self, source_id: Optional[str] = None) -> Optional[Dict[str, Any]]: ...
+
+    def reopen_source_from_provenance(
+        self, provenance: Mapping[str, Any], *, activate: bool = False, auto_open: bool = False,
+    ) -> "SourceReceipt":
+        """只在来源身份和读取条件一致时复用。"""
+
     def capture_view_data(
         self,
         view_id: Optional[str] = None,
@@ -576,7 +616,9 @@ class IDataService(Protocol):
         数据服务在返回前按注册顺序应用 ``ext.source_transforms`` 贡献的源级共享变换
         （如去噪），并把已应用的变换 ID 记入快照元数据。
 
-        ``include_source_transforms=False`` 时跳过源级变换，返回未变换的原始体：
+        整源请求 ``scope="source_raw", include_source_transforms=False`` 跳过源级变换。
+        页面请求按页型读取派生值，不能用整源或当前焦点替代。
+        ``metadata["array_axis_order"]`` 按数组维给出对应的 axes 下标。
         源级变换自身的计算输入必须取原始体，否则「改参数后重新应用」会把上一次
         已提交结果当输入，造成二次变换（§8 第 33 条）。
         """
@@ -622,6 +664,11 @@ class IComputeService(Protocol):
         heavy: bool = False,
         on_finished: Optional[Any] = None,
     ) -> "TaskHandle":
+        """以自身插件 ID 提交。params['__involved_plugins__'] 可列参与插件 ID
+        或已解析的受控贡献句柄，后者将结果有效性绑定到具体实例。
+        无源页可在 params['__sourceless_page_id__'] 指定与 inputs['snapshot']
+        一致的非空页 ID，来源必须为空且两处代次均为 0。提交前仍须核对页修订。
+        """
         ...
 
     def active_backend(self) -> str:
@@ -688,6 +735,9 @@ class ICanvasService(Protocol):
 
     def active_tool(self, view_id: str) -> Optional["CanvasTool"]:
         ...
+
+    def viewport_snapshot(self, view_id: str) -> Optional[Dict[str, Any]]:
+        """指定视图的只读视口信息。此操作不授予控制其他页面倍率的权限。"""
 
     def attach_view(self, view_id: str, page: "PageRecord", parent_widget: Any) -> "PageViewController":
         """为视图挂载渲染面：按 ``ext.page_types`` 解析页型并宿主其视图控制器。
@@ -779,6 +829,10 @@ class IPersistenceService(Protocol):
     def load_recipe(self, source_path: str) -> "PersistenceReceipt":
         ...
 
+    def restored_publication(self, page_id: Optional[str] = None) -> Dict[str, Any]:
+        """Read the publication options associated with a restored page."""
+        ...
+
     def capture_page_state(self, page_id: str) -> "PageStateEnvelope":
         ...
 
@@ -809,6 +863,12 @@ class IExportService(Protocol):
     def list_formats(self, page_id: str) -> Sequence[str]:
         ...
 
+    def describe_formats(self, page_id: str) -> Sequence[Mapping[str, Any]]: ...
+
+    def pre_export_summary(
+        self, page_id: str, format_id: str, *, scope: Optional[str] = None,
+    ) -> Dict[str, Any]: ...
+
     def export_page(
         self,
         page_id: str,
@@ -816,6 +876,8 @@ class IExportService(Protocol):
         target_path: str,
         *,
         overwrite: bool = False,
+        scope: Optional[str] = None,
+        allow_skip_missing: bool = False,
     ) -> "ExportReceipt":
         """不支持的格式返回 ``unsupported_format``，零静默降级。"""
 

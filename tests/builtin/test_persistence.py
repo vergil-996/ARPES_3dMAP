@@ -8,6 +8,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 from typing import Mapping
 
@@ -766,6 +767,191 @@ class PersistencePluginRuntimeTests(unittest.TestCase):
         saved = json.loads(recipe_path.read_text(encoding="utf-8"))
         self.assertEqual(saved["pages"], [])
         self.assertEqual(saved["views"], [])
+
+    def _layout_recipe(self, *, count=9, holes=(1, 6), focus=7, zoom=8):
+        pages, views = [], []
+        for slot in range(count):
+            if slot in holes:
+                continue
+            pid = f"layout-{slot}"
+            pages.append({
+                "page_id": pid, "parent_page_id": pages[-1]["page_id"] if pages else None,
+                "page_kind": "probe:layout", "owner_plugin_id": "probe.layout",
+                "plugin_version": "1.0.0", "plugin_schema_version": 1, "title": f"图 {slot}",
+                "display_state": {}, "payload": {"slot": slot}, "provenance": {},
+            })
+            views.append({
+                "view_id": f"view-{slot}", "slot_index": slot, "view_state": "bound",
+                "page_id": pid, "source_id": None, "is_focused": slot == focus, "is_zoomed": slot == zoom,
+            })
+        return {"format": "bandscope.view", "schema_version": 8, "app_version": "2.2.2",
+                "pages": pages, "sources": [], "views": list(reversed(views)),
+                "extra": {"target_page_id": pages[-1]["page_id"]}}
+
+    def _layout_runtime(self, name):
+        runtime = self._boot(data_name=name)
+        runtime.activate_plugin_object(ProbePagePlugin("probe:layout", owner_id="probe.layout"),
+                                       plugin_id="probe.layout", version="1.0.0")
+        return runtime.services.lookup(CORE_WORKSPACE), runtime.services.lookup(CORE_PERSISTENCE)
+
+    def test_more_than_six_bound_views_append_and_roundtrip_with_distinct_focus_and_zoom(self):
+        workspace, persistence = self._layout_runtime("many")
+        previous = workspace.create_page("probe:layout", title="已有页", params={"slot": -1}, open_view=True)
+        self.assertTrue(previous.ok, previous)
+        old_empty = workspace.open_empty_view(activate=False)
+        self.assertTrue(old_empty.ok)
+        first = self.tmp_root / "layout-old.bsview.json"
+        first.write_text(json.dumps(self._layout_recipe()), encoding="utf-8")
+        loaded = persistence.load_recipe(str(first))
+        self.assertTrue(loaded.ok, loaded)
+        existing = list(workspace.list_views())
+        self.assertEqual(len(existing), 11)
+        self.assertEqual([v.view_id for v in existing[:2]], [previous.view_id, old_empty.view_id])
+        self.assertEqual(existing[0].page_id, previous.page_id)
+        self.assertIsNone(existing[1].page_id)
+        for slot, view in enumerate(existing[2:]):
+            self.assertEqual(view.slot_index, 2 + slot)
+            if slot in (1, 6):
+                self.assertIsNone(view.page_id)
+            else:
+                self.assertEqual(workspace.get_page(view.page_id).provenance["params"]["slot"], slot)
+        self.assertTrue(existing[9].is_focused)
+        self.assertTrue(existing[10].is_zoomed)
+        # 追加最后一个空槽，验证末尾空槽和空槽焦点不依赖另一个已绑定视图。
+        trailing = workspace.open_empty_view(activate=True)
+        self.assertTrue(trailing.ok)
+        second = self.tmp_root / "layout-new.bsview.json"
+        saved = persistence.save_recipe(str(second), page_id=existing[-1].page_id)
+        self.assertTrue(saved.ok, saved)
+        doc = json.loads(second.read_text(encoding="utf-8"))
+        self.assertEqual(len(doc["views"]), 7)
+        self.assertTrue(all(v["view_state"] == "bound" for v in doc["views"]))
+        self.runtime.shutdown()
+        self.runtime = None
+        ws2, p2 = self._layout_runtime("many-clean")
+        loaded = p2.load_recipe(str(second))
+        self.assertTrue(loaded.ok, loaded)
+        views = list(ws2.list_views())
+        self.assertEqual(sum(v.page_id is not None for v in views), 7)
+        self.assertIsNone(views[-1].page_id)
+        self.assertTrue(views[-1].is_focused)
+        self.assertTrue(views[-2].is_zoomed)
+        self.assertEqual([ws2.get_page(v.page_id).provenance["params"]["slot"]
+                          if v.page_id else None for v in views[-10:]],
+                         [0, None, 2, 3, 4, 5, None, 7, 8, None])
+
+    def test_capacity_failure_does_not_retry_overwrite_or_leave_partial_layout(self):
+        workspace, persistence = self._layout_runtime("pressure")
+        original = workspace.create_page("probe:layout", title="原页", open_view=True, activate=True)
+        self.assertTrue(original.ok)
+        self.assertTrue(workspace.open_empty_view(activate=False).ok)
+        self.assertTrue(workspace.set_view_zoomed(original.view_id, True).ok)
+        before = list(workspace.list_views())
+        document = self._layout_recipe(count=4, holes=(1,), focus=2, zoom=3)
+        path = self.tmp_root / "pressure.bsview.json"
+        path.write_text(json.dumps(document), encoding="utf-8")
+        for admit, expected in (
+            (0, ["open_page"]),
+            (1, ["open_page", "open_empty"]),
+            (2, ["open_page", "open_empty", "open_page"]),
+        ):
+            with self.subTest(admit=admit), patch.object(
+                workspace, "_view_admission", side_effect=lambda request: request["view_count"] < len(before) + admit
+            ) as admission:
+                result = persistence.load_recipe(str(path))
+                self.assertFalse(result.ok, result)
+                self.assertEqual(result.code, ErrorCode.VIEW_LIMIT.value)
+                self.assertEqual([c.args[0]["operation"] for c in admission.call_args_list], expected)
+                self.assertEqual(list(workspace.list_views()), before)
+                self.assertEqual([p.page_id for p in workspace.list_pages()], [original.page_id])
+        self.assertTrue(persistence.load_recipe(str(path)).ok)
+        self.assertEqual(len(workspace.list_views()), len(before) + 4)
+
+    def test_spectral_result_after_six_slots_reopens_with_trailing_empty_focus(self):
+        runtime = self._boot(data_name="spectrum-1")
+        _, source_id = self._load_synthetic(runtime)
+        ws = runtime.services.lookup(CORE_WORKSPACE)
+        shell = runtime.services.lookup(CORE_SHELL)
+        home = ws.create_page("builtin:home", source_id=source_id, params={"frame_index": 0},
+                              open_view=True, activate=True)
+        self.assertTrue(home.ok, home)
+        for _ in range(5):
+            self.assertTrue(ws.open_empty_view(activate=False).ok)
+        command = "builtin.spectral_analysis:create_energy_dos"
+        reply = shell.execute_command(command, page_id=home.page_id)
+        self.assertTrue(reply.ok, reply)
+        self.assertTrue(reply.result.ok and reply.result.view_opened, reply.result)
+        pid = reply.result.page_id
+        self.assertEqual(ws.list_views()[6].page_id, pid)
+        before = {p.page_id for p in ws.list_pages()}
+        with patch.object(ws, "_view_admission", return_value=False) as admission:
+            denied = shell.execute_command(command, page_id=home.page_id).result
+            admission.assert_called_once()
+            self.assertFalse(denied.ok)
+            self.assertTrue(denied.page_registered)
+            self.assertFalse(denied.view_opened)
+            self.assertEqual({p.page_id for p in ws.list_pages()} - before, {denied.page_id})
+        self.assertTrue(ws.open_empty_view(activate=True).ok)
+        path = self.tmp_root / "spectral.bsview.json"
+        saved = runtime.services.lookup(CORE_PERSISTENCE).save_recipe(str(path), page_id=pid)
+        self.assertTrue(saved.ok, saved)
+        runtime.shutdown()
+        self.runtime = None
+        restored = self._boot(data_name="spectrum-2")
+        other = self.tmp_root / "other.npz"
+        np.savez(other, data=np.ones((3, 4, 5)))
+        loaded = restored.services.lookup(CORE_SHELL).execute_command(
+            "builtin.data.load_source", path=str(other), activate=True, auto_open=False
+        ).result
+        self.assertTrue(loaded.ok, loaded)
+        ws2 = restored.services.lookup(CORE_WORKSPACE)
+        old = ws2.create_page("builtin:home", source_id=loaded.source_id, open_view=True, activate=True)
+        self.assertTrue(old.ok, old)
+        receipt = restored.services.lookup(CORE_PERSISTENCE).load_recipe(str(path))
+        self.assertTrue(receipt.ok, receipt)
+        views = list(ws2.list_views())
+        self.assertEqual(len(views), 9)
+        self.assertEqual(views[0].page_id, old.page_id)
+        self.assertEqual(ws2.get_page(views[7].page_id).page_kind, "builtin:energy_dos")
+        self.assertEqual(views[7].source_id, ws2.active_source_id())
+        self.assertIsNone(views[8].page_id)
+        self.assertTrue(views[8].is_focused)
+
+    def test_layout_without_view_records_opens_only_target_once_and_never_replaces_focus(self):
+        workspace, persistence = self._layout_runtime("old-no-views")
+        existing = workspace.create_page("probe:layout", title="原页", open_view=True, activate=True)
+        document = self._layout_recipe(count=2, holes=())
+        document.pop("views")
+        path = self.tmp_root / "no-views.bsview.json"
+        path.write_text(json.dumps(document), encoding="utf-8")
+        with patch.object(workspace, "_view_admission", return_value=False) as admission:
+            blocked = persistence.load_recipe(str(path))
+            self.assertFalse(blocked.ok)
+            self.assertEqual(blocked.code, ErrorCode.VIEW_LIMIT.value)
+            admission.assert_called_once()
+            self.assertEqual(workspace.active_page().page_id, existing.page_id)
+            self.assertEqual(len(workspace.list_views()), 1)
+        with patch.object(workspace, "_view_admission", return_value=True) as admission:
+            restored = persistence.load_recipe(str(path))
+            self.assertTrue(restored.ok, restored)
+            admission.assert_called_once()
+            self.assertEqual(workspace.active_page().provenance["params"]["slot"], 1)
+            self.assertEqual(workspace.list_views()[0].page_id, existing.page_id)
+            self.assertEqual(len(workspace.list_views()), 2)
+
+    def test_sparse_and_conflicting_slots_rejected_before_workspace_changes(self):
+        workspace, persistence = self._layout_runtime("sparse")
+        path = self.tmp_root / "sparse.bsview.json"
+        for invalid in (10**15, -1, True, 0.5, 0):
+            with self.subTest(index=invalid):
+                doc = self._layout_recipe(count=2, holes=())
+                doc["views"][0]["slot_index"] = invalid
+                path.write_text(json.dumps(doc), encoding="utf-8")
+                receipt = persistence.load_recipe(str(path))
+                self.assertFalse(receipt.ok)
+                self.assertEqual(receipt.code, ErrorCode.RECIPE_INVALID.value)
+                self.assertFalse(workspace.list_views())
+                self.assertFalse(workspace.list_pages())
 
     def test_load_recipe_checks_source_receipt_failure(self):
         runtime = self._boot()

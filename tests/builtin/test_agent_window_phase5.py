@@ -82,6 +82,75 @@ class Phase5AgentCase(Parity2Case):
 
 
 class WindowLayoutSessionTests(Phase5AgentCase):
+    def test_language_switch_relabels_agent_settings_without_reloading_draft(self):
+        from bandscope.builtin.agent.settings import AgentSettingsPage
+        from bandscope.core import i18n
+        from bandscope.ui.i18n import refresh_windows
+
+        page = AgentSettingsPage(runtime=self.ar)
+        self.addCleanup(page.deleteLater)
+        page.key_edit.setText("synthetic-draft")
+        page.cap_tool_calling.toggle()
+        checked = page.cap_tool_calling.isChecked()
+        initial = i18n.language_preference()
+        self.assertTrue(page._cap_dirty)
+        try:
+            for code in ("en", "de", "zh"):
+                i18n.set_language(code)
+                refresh_windows()
+                for label in (page.cap_toggle, page.provider_details, page.cap_summary_label):
+                    if code == "zh":
+                        self.assertRegex(label.text(), "[一-龥]")
+                    else:
+                        self.assertNotRegex(label.text(), "[一-龥]")
+                self.assertIn("api.deepseek.com", page.provider_details.text())
+                self.assertEqual(page.key_edit.text(), "synthetic-draft")
+                self.assertEqual(page.cap_tool_calling.isChecked(), checked)
+                self.assertTrue(page._cap_dirty)
+        finally:
+            i18n.set_language(initial)
+            refresh_windows()
+
+    def test_language_switch_keeps_chat_input_answer_options_and_task_identity(self):
+        from bandscope.core import i18n
+        from bandscope.ui.i18n import refresh_windows
+
+        initial = i18n.language_preference()
+        self.addCleanup(i18n.set_language, initial)
+        ctrl, requests = self.controller([{"calls": [("q", "ask_user", {
+            "questions": [{"id": "q1", "prompt": "导出", "context": "保存",
+                           "selection": "single", "allow_text": True,
+                           "options": [{"id": "a", "label": "暂停", "reason": "终止", "recommended": True},
+                                       {"id": "b", "label": "停止", "reason": "取消", "recommended": False}]}]
+        })]}])
+        ctrl.send("保存")
+        self.assertEqual(ctrl.wait_idle(5), "waiting_question")
+        task_id = ctrl.task.id
+        dialog = self.make_dialog()
+        dialog.prompt.setPlainText("确认")
+        option = dialog.findChild(QtWidgets.QRadioButton, "agent_option_q1_a")
+        self.assertIsNotNone(option)
+        option.setChecked(True)
+        try:
+            for code, button, mode in (("en", "New chat", "Analysis ▾"),
+                                       ("de", "Neuer Chat", "Analyse ▾"),
+                                       ("zh", "新建会话", "处理分析 ▾")):
+                i18n.set_language(code)
+                refresh_windows()
+                self.app.processEvents()
+                self.assertEqual(dialog.fresh.text(), button)
+                self.assertEqual(dialog.work_bubble.text(), mode)
+                self.assertEqual(dialog.prompt.toPlainText(), "确认")
+                self.assertEqual(dialog.findChild(QtWidgets.QLabel, "agent_message_user").text(), "保存")
+                self.assertEqual(option.text(), "暂停")
+                self.assertTrue(option.isChecked())
+                self.assertEqual(ctrl.task.id, task_id)
+                self.assertEqual(ctrl.state, "waiting_question")
+                self.assertEqual(len(requests), 1)
+        finally:
+            i18n.set_language(initial)
+            refresh_windows()
+
     def test_g6_001_005_layout_three_panes_and_no_delete_or_duplicate_new(self):
         dialog = self.make_dialog()
         sidebar = dialog.findChild(QtWidgets.QWidget, "agentSidebar")
@@ -1743,6 +1812,74 @@ class ReferenceDialogTests(Phase5AgentCase):
         self.assertFalse(dialog.model.model().item(0).isSelectable())
         dialog._apply_models(provider.id, "http://obsolete", ["stale"])
         self.assertEqual(dialog.model.findText("stale"), -1)
+
+    def test_model_width_tracks_current_text_and_popup_tracks_the_catalog(self):
+        dialog = self.make_dialog()
+        dialog.resize(1280, 760)
+        combo = dialog.model
+        editor = combo.lineEdit()
+        provider = dialog.config.current()
+        name = "provider/" + "W" * 20
+        combo.setCurrentText("tiny")
+        dialog._apply_models(provider.id, provider.endpoint, ["tiny", name])
+        self.app.processEvents()
+        short_width = combo.width()
+
+        combo.showPopup()
+        try:
+            self.app.processEvents()
+            view = combo.view()
+            self.assertGreater(view.width(), short_width)
+            self.assertGreaterEqual(view.viewport().width(), view.fontMetrics().horizontalAdvance(name))
+        finally:
+            combo.hidePopup()
+
+        combo.setCurrentIndex(combo.findText(name))
+        self.app.processEvents()
+        self.assertGreater(combo.width(), short_width)
+        self.assertGreaterEqual(editor.width(), editor.fontMetrics().horizontalAdvance(name))
+        self.assertEqual(combo.toolTip(), name)
+
+        dialog.resize(800, 720)
+        editor.setText(name * 8)
+        self.app.processEvents()
+        self.assertEqual(dialog.width(), 800)
+        self.assertEqual(combo.currentText(), name * 8)
+        self.assertLess(combo.geometry().right(), dialog.effort.x())
+        self.assertGreaterEqual(dialog.effort.width(), dialog.effort.sizeHint().width())
+        self.assertLess(dialog.go.geometry().right(), dialog.composer.width())
+
+        combo.setCurrentText("tiny")
+        self.app.sendEvent(combo, QtCore.QEvent(QtCore.QEvent.StyleChange))
+        self.app.processEvents()
+        self.assertEqual(combo.width(), short_width)
+        dialog._apply_models(provider.id, provider.endpoint, ["tiny"])
+        self.app.processEvents()
+        combo.showPopup()
+        try:
+            self.assertEqual(combo.view().minimumWidth(), 260)
+        finally:
+            combo.hidePopup()
+
+    def test_short_query_still_shows_full_model_suggestion(self):
+        dialog = self.make_dialog()
+        provider = dialog.config.current()
+        name = "vendor/" + "W" * 20
+        dialog._apply_models(provider.id, provider.endpoint, [name, "tiny"])
+        self.app.processEvents()
+        editor = dialog.model.lineEdit()
+        editor.setText("ven")
+        completer = editor.completer()
+        completer.setCompletionPrefix(editor.text())
+        completer.complete()
+        popup = completer.popup()
+        try:
+            self.app.processEvents()
+            self.assertTrue(popup.isVisible())
+            self.assertEqual(completer.completionCount(), 1)
+            self.assertGreaterEqual(popup.viewport().width(), popup.fontMetrics().horizontalAdvance(name))
+        finally:
+            popup.hide()
 
     def test_stream_batch_and_session_boundary(self):
         dialog = self.make_dialog()

@@ -127,9 +127,9 @@ class Plugin2Tests(unittest.TestCase):
         )
         self.assertEqual(manifest["manifest_version"], 2)
         self.assertEqual(manifest["id"], "flat_band_opacity")
-        self.assertEqual(manifest["version"], "2.0.0")
+        self.assertEqual(manifest["version"], "2.0.2")
         self.assertEqual(manifest["api_version"], "2.0")
-        self.assertEqual(manifest["requires_app"], ">=2.0.0,<3.0.0")
+        self.assertEqual(manifest["requires_app"], ">=2.3.0,<3.0.0")
         self.assertEqual(manifest["contributes"]["ui_slots"], ["flat_band_opacity:card"])
         self.assertEqual(
             manifest["contributes"]["volume_display_hooks"], ["flat_band_opacity.energy_opacity"]

@@ -12,12 +12,14 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from itertools import product
 from typing import Any, Optional, Tuple
 
 import numpy as np
 
-from bandscope.contracts.canvas import RaySegment3D
-from bandscope.contracts.data import DataKind
+from bandscope.contracts.canvas import RayProfile3D, RaySegment3D
+from bandscope.contracts.data import DataKind, DataScope
+from bandscope.contracts.errors import ContractError, ErrorCode
 from bandscope.builtin.canvas.geometry2d import (
     axis_fraction_from_value,
     axis_value_from_fraction,
@@ -124,6 +126,39 @@ class Camera3D:
         )
 
 
+def sample_display_profile(
+    geometry: Any, view_id: str, ray: RaySegment3D, *, samples: int, scope: str
+) -> RayProfile3D:
+    """正式视图和离屏面都只持有当前显示体，不能将其标为页面或源原值。"""
+    try:
+        data_scope = DataScope(scope)
+    except ValueError:
+        raise ContractError(ErrorCode.INVALID_PARAMS, f"未知数据口径：{scope!r}") from None
+    if data_scope is not DataScope.DISPLAYED_CURRENT:
+        raise ContractError(
+            ErrorCode.INPUT_UNAVAILABLE,
+            f"当前画布只支持 displayed_current 射线采样，无法提供 {data_scope.value}。",
+            details={"view_id": view_id, "scope": data_scope.value},
+        )
+    world, voxel, data, intensity = geometry.sample_along_ray(ray, samples=samples)
+    return RayProfile3D(
+        view_id=view_id,
+        sample_count=int(intensity.shape[0]),
+        world_xyz=world,
+        voxel_ijk=voxel,
+        data_xyz=data,
+        intensity=intensity,
+        scope=data_scope,
+        frame_index=getattr(geometry, "frame_index", None),
+        time_interval=getattr(geometry, "time_interval", None),
+    )
+
+
+def _lerp(a: np.ndarray, b: np.ndarray, weight: np.ndarray) -> np.ndarray:
+    # 在体素中心，零权重的缺测邻点不能污染当前点。中间位置不跨越缺口插值。
+    return np.where(weight == 0., a, np.where(weight == 1., b, a * (1. - weight) + b * weight))
+
+
 def trilinear_sample(volume: np.ndarray, voxel_ijk: np.ndarray) -> np.ndarray:
     """在体数据上按连续体素坐标做三线性插值，返回一维 float64 数组。"""
     data = np.asarray(volume, dtype=np.float64)
@@ -153,13 +188,28 @@ def trilinear_sample(volume: np.ndarray, voxel_ijk: np.ndarray) -> np.ndarray:
     c101 = data[x1, y0, z1]
     c011 = data[x0, y1, z1]
     c111 = data[x1, y1, z1]
-    c00 = c000 * (1.0 - tx) + c100 * tx
-    c10 = c010 * (1.0 - tx) + c110 * tx
-    c01 = c001 * (1.0 - tx) + c101 * tx
-    c11 = c011 * (1.0 - tx) + c111 * tx
-    c0 = c00 * (1.0 - ty) + c10 * ty
-    c1 = c01 * (1.0 - ty) + c11 * ty
-    return np.ascontiguousarray(c0 * (1.0 - tz) + c1 * tz, dtype=np.float64)
+    c00 = _lerp(c000, c100, tx)
+    c10 = _lerp(c010, c110, tx)
+    c01 = _lerp(c001, c101, tx)
+    c11 = _lerp(c011, c111, tx)
+    c0 = _lerp(c00, c10, ty)
+    c1 = _lerp(c01, c11, ty)
+    return np.ascontiguousarray(_lerp(c0, c1, tz), dtype=np.float64)
+
+
+def _display_volume(array: np.ndarray, mask: Optional[np.ndarray]) -> np.ndarray:
+    """单帧保留缺口，多帧只累加对应帧的有效体素，整段无样本时仍为缺测。"""
+    valid = np.isfinite(array)
+    if mask is not None:
+        valid &= mask
+    if array.ndim == 4:
+        volume = np.sum(array, axis=3, where=valid, dtype=np.float64)
+        volume[~np.any(valid, axis=3)] = np.nan
+    else:
+        volume = np.ascontiguousarray(array, dtype=np.float64)
+        if not valid.all():
+            volume = np.where(valid, volume, np.nan)
+    return np.ascontiguousarray(volume)
 
 
 class VolumeGeometry:
@@ -216,8 +266,20 @@ class VolumeGeometry:
             raise ValueError(f"未知的 3D 显示口径：{display_scope!r}")
         kind = getattr(snapshot, "kind", None)
         array = np.asarray(snapshot.array)
-        if kind not in (DataKind.VOLUME_3D, DataKind.VOLUME_4D) or array.ndim not in (3, 4):
+        if (kind, array.ndim) not in ((DataKind.VOLUME_3D, 3), (DataKind.VOLUME_4D, 4)):
             raise ValueError("3D 几何需要 VOLUME_3D 或 VOLUME_4D 快照")
+        order = (getattr(snapshot, "metadata", None) or {}).get("array_axis_order")
+        if order is not None and (
+            not isinstance(order, (tuple, list))
+            or any(type(i) is not int for i in order)
+            or tuple(order) != tuple(range(array.ndim))
+        ):
+            raise ValueError("体数据必须按轴顺序排列，扫描轴在最后一维")
+        valid = getattr(snapshot, "mask", None)
+        if valid is not None:
+            valid = np.asarray(valid, dtype=bool)
+            if valid.shape != array.shape:
+                raise ValueError("体数据掩膜形状必须与数组一致")
         axes = tuple(getattr(snapshot, "axes", ()) or ())
         if len(axes) < 3:
             raise ValueError("三维快照需要 x / y / E 三条轴")
@@ -225,8 +287,10 @@ class VolumeGeometry:
             np.asarray(axes[index].values, dtype=np.float64).reshape(-1) for index in range(3)
         )
         nx, ny, ne = int(array.shape[0]), int(array.shape[1]), int(array.shape[2])
-        if (axis_values[0].size, axis_values[1].size, axis_values[2].size) != (nx, ny, ne):
+        if not array.size or tuple(axis.size for axis in axis_values) != (nx, ny, ne):
             raise ValueError("轴值长度必须与体数据形状 (nx, ny, nE) 一致")
+        if not all(np.isfinite(axis).all() for axis in axis_values):
+            raise ValueError("体数据坐标必须为有限值")
 
         resolved_scope = "static_3d"
         resolved_frame: Optional[int] = None
@@ -234,7 +298,13 @@ class VolumeGeometry:
         if array.ndim == 3:
             if display_scope != "static_3d":
                 raise ValueError("三维体数据只支持 static_3d 显示口径")
-            volume = np.ascontiguousarray(array, dtype=np.float64)
+            # 数据服务可能已从扫描源提取一帧或合成区间，回执必须保留该来源。
+            resolved_frame = getattr(snapshot, "frame_index", None)
+            resolved_interval = getattr(snapshot, "time_interval", None)
+            if ((frame_index is not None and frame_index != resolved_frame)
+                    or (time_interval is not None and time_interval != resolved_interval)):
+                raise ValueError("三维快照已确定帧或区间，无法从当前体重新选帧")
+            volume = _display_volume(array, valid)
         else:
             scan = getattr(snapshot, "scan", None)
             frame_count = int(array.shape[3])
@@ -242,61 +312,40 @@ class VolumeGeometry:
                 scan_values = np.asarray(scan.values, dtype=np.float64).reshape(-1)
                 if scan_values.size != frame_count:
                     raise ValueError("扫描轴值长度必须与帧数一致")
+                if not np.isfinite(scan_values).all():
+                    raise ValueError("扫描轴值必须为有限值")
             else:
                 scan_values = np.arange(frame_count, dtype=np.float64)
 
-            if display_scope == "single_frame":
-                if frame_index is None:
-                    raise ValueError("single_frame 口径需要 frame_index")
+            if frame_index is not None and time_interval is not None:
+                raise ValueError("不能同时指定单帧和时间区间")
+            if display_scope == "single_frame" and frame_index is None:
+                raise ValueError("single_frame 口径需要 frame_index")
+            if display_scope == "time_interval_sum" and time_interval is None:
+                raise ValueError("time_interval_sum 口径需要 (lo, hi) 时间区间")
+            if frame_index is not None:
                 if isinstance(frame_index, bool) or not isinstance(frame_index, (int, np.integer)):
                     raise ValueError("frame_index 必须是整数")
                 index = int(frame_index)
                 if index < 0 or index >= frame_count:
                     raise ValueError("frame_index 超出帧范围")
-                volume = np.ascontiguousarray(array[..., index], dtype=np.float64)
+                volume = _display_volume(array[..., index], None if valid is None else valid[..., index])
                 resolved_scope = "single_frame"
                 resolved_frame = index
-            elif display_scope == "time_interval_sum":
-                if time_interval is None or len(tuple(time_interval)) != 2:
+            elif time_interval is not None:
+                if len(time_interval) != 2:
                     raise ValueError("time_interval_sum 口径需要 (lo, hi) 时间区间")
                 low, high = float(time_interval[0]), float(time_interval[1])
                 if not (math.isfinite(low) and math.isfinite(high)) or low > high:
                     raise ValueError("时间区间必须满足 lo <= hi")
-                mask = (scan_values >= low) & (scan_values <= high)
-                if not bool(mask.any()):
+                frames = (scan_values >= low) & (scan_values <= high)
+                if not bool(frames.any()):
                     raise ValueError("时间区间不包含任何扫描帧")
-                volume = np.ascontiguousarray(
-                    np.asarray(array[..., mask], dtype=np.float64).sum(axis=3)
-                )
+                volume = _display_volume(array[..., frames], None if valid is None else valid[..., frames])
                 resolved_scope = "time_interval_sum"
                 resolved_interval = (low, high)
-            else:  # static_3d
-                if frame_index is not None:
-                    if isinstance(frame_index, bool) or not isinstance(frame_index, (int, np.integer)):
-                        raise ValueError("frame_index 必须是整数")
-                    index = int(frame_index)
-                    if index < 0 or index >= frame_count:
-                        raise ValueError("frame_index 超出帧范围")
-                    volume = np.ascontiguousarray(array[..., index], dtype=np.float64)
-                    resolved_scope = "single_frame"
-                    resolved_frame = index
-                elif time_interval is not None:
-                    low, high = float(time_interval[0]), float(time_interval[1])
-                    if not (math.isfinite(low) and math.isfinite(high)) or low > high:
-                        raise ValueError("时间区间必须满足 lo <= hi")
-                    mask = (scan_values >= low) & (scan_values <= high)
-                    if not bool(mask.any()):
-                        raise ValueError("时间区间不包含任何扫描帧")
-                    volume = np.ascontiguousarray(
-                        np.asarray(array[..., mask], dtype=np.float64).sum(axis=3)
-                    )
-                    resolved_scope = "time_interval_sum"
-                    resolved_interval = (low, high)
-                else:
-                    volume = np.ascontiguousarray(
-                        np.asarray(array, dtype=np.float64).sum(axis=3)
-                    )
-                    resolved_scope = "static_3d"
+            else:
+                volume = _display_volume(array, valid)
 
         self.volume = volume
         self.axes_values = axis_values
@@ -316,6 +365,34 @@ class VolumeGeometry:
         return tuple(
             (float(np.min(values)), float(np.max(values))) for values in self.axes_values
         )  # type: ignore[return-value]
+
+    def plane_boundary(self, origin, normal) -> np.ndarray:
+        """物理坐标平面与数据盒的有序交点，映射到与拾取射线相同的单位立方体。"""
+        bounds = self.volume_bounds_data()
+        if bounds is None:
+            return np.empty((0, 3))
+        center = np.asarray(origin, dtype=float)
+        direction = _normalize(np.asarray(normal, dtype=float))
+        vertices = []
+        # 每次固定两轴端点，求平面在第三轴上的截距，去掉经过顶点时的重复解。
+        for axis in range(3):
+            if abs(direction[axis]) <= 1e-14:
+                continue
+            other = [i for i in range(3) if i != axis]
+            for pair in product(*(bounds[i] for i in other)):
+                point = center.copy()
+                point[other] = pair
+                point[axis] -= np.dot(direction, point - center) / direction[axis]
+                world = self.map_data_to_world(tuple(point))
+                if world is not None and not any(np.allclose(world, v, atol=1e-10, rtol=0) for v in vertices):
+                    vertices.append(world)
+        if len(vertices) < 3:
+            return np.empty((0, 3))
+        world = np.asarray(vertices)
+        # 略去法向分量最大的轴，沿截面边缘排序。降序坐标轴也按映射后的位置处理。
+        projected = np.delete(world, np.argmax(np.abs(direction)), axis=1)
+        u, v = (projected - projected.mean(axis=0)).T
+        return world[np.argsort(np.arctan2(v, u))]
 
     @property
     def energy_values(self) -> Optional[np.ndarray]:
@@ -611,5 +688,6 @@ class VolumeGeometry:
 __all__ = [
     "Camera3D",
     "VolumeGeometry",
+    "sample_display_profile",
     "trilinear_sample",
 ]

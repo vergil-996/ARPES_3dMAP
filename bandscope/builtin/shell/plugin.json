@@ -32,7 +32,9 @@
       "top_toolbar.right"
     ],
     "settings_pages": [
+      "builtin.shell:language",
       "builtin.shell:plugins",
+      "builtin.shell:storage",
       "builtin.shell:providers"
     ]
   },

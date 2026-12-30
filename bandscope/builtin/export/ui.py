@@ -42,7 +42,7 @@ def _formats_for(ctx: Any, page_id: str) -> List[str]:
         return []
 
 
-_DATA_FORMAT_ORDER = ("mat", "npz", "txt", "csv")
+_DATA_FORMAT_ORDER = ("mat", "npz", "txt", "csv", "json", "png")
 _DATA_FILTER_LABELS = {
     "mat": "MATLAB Files (*.mat)",
     "npz": "NumPy Files (*.npz)",
@@ -106,7 +106,7 @@ def _dialog_spec(ctx: Any, page_id: str) -> Dict[str, Any]:
             spec = None
     formats = _formats_for(ctx, page_id)
     if isinstance(spec, Mapping) and spec.get("ok", True):
-        data_formats = _data_formats(spec.get("data_formats") or formats)
+        data_formats = _data_formats(spec.get("data_formats", formats))
         return {
             "ok": True,
             "title": str(spec.get("title") or "导出数据"),
@@ -225,8 +225,7 @@ def _toast(ctx: Any, level: str, message: str) -> None:
 def _fill_export_menu(menu: Any, ctx: Any) -> None:
     menu.clear()
     page_id = _active_page_id(ctx)
-    formats = _formats_for(ctx, page_id)
-    data_formats = _data_formats(formats)
+    data_formats = _dialog_spec(ctx, page_id)["data_formats"]
     if not data_formats:
         action = menu.addAction("当前页面不支持数据导出")
         action.setEnabled(False)

@@ -13,6 +13,7 @@ from PyQt5.QtCore import QSettings
 from PyQt5.QtWidgets import QApplication
 from bandscope.builtin.agent.credentials import Provider
 from bandscope.builtin.agent.controller import _DEFERRED_TOOLS
+from bandscope.builtin.agent.mcp import Protocol, wire_name
 from bandscope.builtin.agent.tools import toolset
 from bandscope.kernel.lifecycle import KernelRuntime
 from bandscope.kernel.manifest import load_manifest_dir
@@ -20,38 +21,132 @@ from bandscope.kernel.manifest import load_manifest_dir
 ROOT = Path(__file__).resolve().parents[2]
 OUTPUT = ROOT / ".local/outputs"
 
+# Reviewed against the 2.2.2 (7bcb6527) catalog. Adding a native tool does not
+# implicitly make it part of the external API. Keep this independent of TOOLS.
+MCP_NATIVE = frozenset({
+    "get_workspace", "describe_page", "observe_plot", "measure", "preview", "commit_result",
+    "inspect_controls", "operate_control", "run_selection_edc", "manage_view", "create_result",
+    "export_1d", "export_map", "list_page_types", "list_plugin_actions", "describe_plugin_action",
+    "run_plugin_action", "inspect_plugin_contracts", "query_plugin_api", "list_projects",
+    "find_project", "read_project_file", "write_project_file", "delete_project_file", "diff_project",
+    "check_project", "test_project", "test_plugin_interaction", "load_project", "reload_project",
+    "rollback_project", "request_install_project", "run_oneshot_code", "task_status", "task_stop",
+    "ask_user", "present_plan", "update_goal", "propose_skill",
+})
+LEGACY_OFFICIAL = {
+    "flat_band_opacity": {"flat_band_opacity:set_state", "flat_band_opacity:clear"},
+    "integral_demo": {"integral_demo:analyze", "integral_demo:cancel"},
+    "edc_waterfall": {"edc_waterfall:create"},
+    "voxel_swarm_intro": {"voxel_swarm_intro:set_params", "voxel_swarm_intro:clear_overlays"},
+}
+# All seven 2.2.2 commands accepted an empty object. These three also
+# accepted named options, which must remain usable after a provider upgrade.
+LEGACY_ARGUMENTS = {
+    "flat_band_opacity:set_state": ({"state": {"enabled": False}},),
+    "integral_demo:analyze": ({"axis": "x"}, {"axis": "y"}),
+    "voxel_swarm_intro:set_params": ({"params": {}},),
+}
+
+
+def _expected_scopes(manifest):
+    """Read author declarations, never the runtime's visibility decision."""
+    owner = manifest["id"]
+    actions = manifest.get("contributes", {}).get("agent_tools", [])
+    policy = manifest.get("action_access")
+    if policy is None:
+        assert owner.startswith("builtin."), f"{owner}: missing versioned scope declaration"
+        return {name: "external" for name in actions}
+    assert policy["version"] == 1, owner
+    scopes = {name: policy["actions"].get(name, "manual") for name in actions}
+    for name in LEGACY_OFFICIAL.get(owner, ()):
+        assert scopes.get(name) == "external", f"{owner}: lost legacy action {name}"
+    return scopes
+
+
+def _check_projection(agent, expected, label):
+    mcp = agent.catalog_for_mcp()
+    assert set(mcp) == expected, (label, "missing", expected - set(mcp), "unexpected", set(mcp) - expected)
+    assert "search_project_files" not in mcp and "edit_project_file" not in mcp
+    read = mcp["read_project_file"]["inputSchema"]
+    assert set(read["properties"]) == {"project_id", "path"}
+    assert read["required"] == ["project_id", "path"] and read["additionalProperties"] is False
+    return mcp
+
+
+def _check_protocol(agent, expected):
+    """Compare both name alphabets through a synthetic locally approved connection."""
+    for version in ("2025-06-18", "2025-11-25"):
+        protocol = Protocol(agent.pair_mcp_session, lambda *_: None)
+        try:
+            init = protocol.receive({
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {"clientInfo": {"name": "offline-audit", "version": "1"},
+                           "protocolVersion": version, "capabilities": {}},
+            })
+            assert init["result"]["protocolVersion"] == version
+            protocol.receive({"jsonrpc": "2.0", "method": "notifications/initialized"})
+            response = protocol.receive({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+            items = response["result"]["tools"]
+            projected = {item["name"]: item["inputSchema"] for item in items}
+            names = {wire_name(name) if version == "2025-11-25" else name: name for name in expected}
+            assert len(items) == len(projected) == len(names) == len(expected)
+            assert set(names) == set(projected), (version, set(projected) ^ set(names))
+            for visible, name in names.items():
+                assert projected[visible] == expected[name]["inputSchema"], (version, name)
+        finally:
+            if protocol.session:
+                protocol.session.revoke()
+
 
 def audit(kernel, agent):
     modes = {f"{mode}/{skill or 'default'}": toolset(mode, skill, oneshot=True)
              for mode in ("analysis", "authoring") for skill in (None, "plan", "goal")}
     manifests = {}
+    scopes = {}
+    profiles = {}
     external = {}
     for root in (ROOT / "bandscope/builtin", ROOT / "plugins"):
         for path in sorted(root.glob("*/plugin.json")):
             raw = json.loads(path.read_text(encoding="utf-8"))
             if root.name == "plugins":
-                if path.parent.name not in {"flat_band_opacity", "edc_waterfall", "integral_demo", "voxel_swarm_intro"}:
+                if path.parent.name not in LEGACY_OFFICIAL:
                     continue
                 manifest = load_manifest_dir(path.parent).manifest
                 kernel.activate_manifest(manifest, path.parent)
                 external[manifest.id] = (manifest, path.parent)
             manifests[raw["id"]] = raw.get("contributes", {}).get("agent_tools", [])
+            scopes.update(_expected_scopes(raw))
+        expected = MCP_NATIVE | {name for name, scope in scopes.items() if scope == "external"}
+        mcp = _check_projection(agent, expected, root.name)
+        _check_protocol(agent, mcp)
+        profiles[root.name] = {"plugins": sorted(manifests), "expected_mcp": sorted(expected)}
+    assert set(external) == set(LEGACY_OFFICIAL)
     catalog = agent.catalog()
-    mcp = agent.catalog_for_mcp()
     rows = {}
     declared = Counter(tool for ids in manifests.values() for tool in ids)
     if any(n != 1 for n in declared.values()):
         raise ValueError("Duplicate tool IDs")
     providers = {tool: owner for owner, ids in manifests.items() for tool in ids}
+    registrations = list(kernel.extensions.records("agent.tools"))
+    registered = {record.item.tool_id: record.owner_plugin_id for record in registrations}
+    assert len(registered) == len(registrations), "Duplicate active tool IDs"
+    assert registered == providers, (registered.items() ^ providers.items())
+    for owner, ids in LEGACY_OFFICIAL.items():
+        for name in ids:
+            assert providers[name] == owner and catalog[name]["contribution"].command_id == name
+            assert catalog[name]["op_class"].value == "project_edit", name
+            for payload in ({}, *LEGACY_ARGUMENTS.get(name, ())):
+                catalog[name]["tool"].validate(payload)
     for owner, (manifest, folder) in external.items():
         assert kernel.deactivate_plugin(owner)
         assert set(agent.catalog()).isdisjoint(manifests[owner])
+        _check_projection(agent, expected - set(manifests[owner]), owner + " disabled")
         kernel.activate_manifest(manifest, folder)
         assert set(agent.catalog()) == set(catalog)
-    mcp_excluded = {"search_project_files", "edit_project_file"}
-    assert set(catalog) - set(mcp) == mcp_excluded, (set(catalog) - set(mcp), set(mcp) - set(catalog))
-    assert not (set(mcp) - set(catalog))
-    assert set(declared) == {name for name, item in catalog.items() if item["contribution"]}
+        _check_projection(agent, expected, owner + " reloaded")
+    internal = {name for name, scope in scopes.items() if scope in ("internal", "external")}
+    assert internal == {name for name, item in catalog.items() if item["contribution"]}
+    assert expected <= set(catalog)
     assert len(manifests) == 19
     for name, item in catalog.items():
         plugin = item["contribution"]
@@ -61,7 +156,7 @@ def audit(kernel, agent):
             assert mcp[name]["inputSchema"]["properties"] == legacy_props
             assert mcp[name]["inputSchema"]["required"] == ["project_id", "path"]
             assert mcp[name]["inputSchema"]["additionalProperties"] is False
-        elif name not in mcp_excluded:
+        elif name in expected:
             assert mcp[name]["inputSchema"] == spec.schema()
         if not plugin and not spec.interaction and name != "run_plugin_action":
             assert callable(getattr(agent, "_tool_" + name, None)), name
@@ -76,15 +171,17 @@ def audit(kernel, agent):
         rows[name] = dict(source=item["source"], provider=providers.get(name, "builtin.agent"),
                           authorization=item["op_class"].value,
                           modes=[k for k, v in modes.items() if (("run_plugin_action" if plugin else name) in v)],
-                          mcp=name in mcp, schema=spec.schema(), description=spec.description,
+                          mcp=name in mcp, mcp_name=wire_name(name) if name in mcp else None,
+                          schema=spec.schema(), description=spec.description,
                           contribution=plugin.to_dict() if plugin else None,
                           dispatch=(plugin.command_id or "handler") if plugin else
                           ("interaction" if spec.interaction else "runtime"),
-                          request_id=("wrapper" if plugin else "request_id" in spec.properties),
+                          request_id=("wrapper or MCP _meta.bandscope/request_id" if plugin
+                                      else "request_id" in spec.properties),
                           execution="background" if name in _DEFERRED_TOOLS else "caller",
                           verification="registration, MCP schema, unexpected field rejection")
-    report = dict(manifests=manifests, tools=rows,
-                  missing=sorted({t for ids in manifests.values() for t in ids} - set(rows)))
+    report = dict(manifests=manifests, profiles=profiles, declared_scopes=scopes, tools=rows,
+                  missing=sorted(set(declared) - set(registered)))
     (OUTPUT / "agent-catalog.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     print(len(manifests), "plugins,", len(rows), "tools, missing:", report["missing"])
 
@@ -114,7 +211,7 @@ def check_wse2(agent, root, app):
     agent.config.set_unsaved(Provider("0" * 16, "offline", "http://localhost", "deepseek-flash", ""))
     ctrl = agent.controller()
 
-    def call(name, **params):
+    def call(name, *, expect_error=None, **params):
         # Pass through admission, jobs, authorization, receipt compression and actual chat history.
         replies = []
         call_id = "offline-" + str(len(ctrl.session.messages))
@@ -138,10 +235,18 @@ def check_wse2(agent, root, app):
         if ctrl.wait_idle(30) != "idle" or len(replies) != 1:
             raise RuntimeError((name, ctrl.last_error))
         receipt = replies[0]
-        if not receipt["ok"]:
+        if expect_error is not None:
+            assert not receipt["ok"] and receipt.get("error_code") == expect_error, (name, receipt.get("error_code"))
+        elif not receipt["ok"]:
             raise RuntimeError((name, receipt.get("error_code"), receipt.get("message")))
         return receipt
 
+    # Model the user's source selection separately from tool authorization.
+    agent.toggle_source(ctrl.session_id, source_id, False)
+    denied = call("inspect_controls", page_id=page.page_id, section="main", expect_error="not_authorized")
+    assert not denied.get("controls")
+    agent.toggle_source(ctrl.session_id, source_id, True)
+    call("inspect_controls", source_id=source_id, page_id=page.page_id, section="main")
     call("get_workspace")
     call("describe_page", page_id=page.page_id)
     call("measure", page_id=page.page_id, operation="profile", axis="E")
@@ -176,6 +281,7 @@ def check_wse2(agent, root, app):
     assert [e["selection_id"] for e in entries] == write["result"]["selection_ids"]
     np.testing.assert_allclose([e["selection"]["bounds"] for e in entries], boxes)
     (OUTPUT / "agent-wse2.json").write_text(json.dumps(dict(frame=frame, reference_matches=matches,
+        controls_before=denied["error_code"], controls_after="ok",
         peaks=result["measured"]["peaks"][:6], entries=entries), indent=2), encoding="utf-8")
     # Plot the coordinates read back from the plugin, not the requested rectangles.
     from matplotlib.figure import Figure
@@ -196,6 +302,9 @@ def check_wse2(agent, root, app):
 
 
 def main():
+    os.environ["BANDSCOPE_SMOKE"] = "1"
+    from tests.support.environment import isolate_runtime
+    isolate_runtime()
     parser = argparse.ArgumentParser()
     parser.add_argument("--wse2", action="store_true")
     args = parser.parse_args()

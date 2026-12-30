@@ -96,7 +96,16 @@ class CanvasPlugin(BandScopePlugin):
             ),
         )
         # 曲线页缩放倍率工具：只在 1D 曲线页与自定义页出现，排在「显示坐标」之后、
-        # 切片定标（order=50）之前；焦点视图不具备缩放能力时控件自行禁用。
+        # 切片定标（order=50）之前。槽位从隐藏切换到可见时也须按实际能力启用。
+        def zoom_enabled(action: str) -> VisibilityPredicate:
+            def supports_action(context: Any) -> bool:
+                view_id = context.view_id
+                if not view_id or view_id != service.focused_view_id():
+                    return False
+                return bool((service.curve_zoom_snapshot(view_id) or {}).get(action))
+
+            return VisibilityPredicate(view_kinds=("1d", "custom"), predicate=supports_action)
+
         ctx.contribute(
             EXT_UI_SLOTS,
             SlotContribution(
@@ -105,7 +114,7 @@ class CanvasPlugin(BandScopePlugin):
                 anchor=AnchorSpec(relative_to="anchor:tool.axes", position="after"),
                 order=40.0,
                 when=VisibilityPredicate(view_kinds=("1d", "custom")),
-                enabled_when=VisibilityPredicate(view_kinds=("1d", "custom")),
+                enabled_when=zoom_enabled("can_set_ratio"),
                 widget_factory=create_curve_zoom_tool,
             ),
         )
@@ -118,7 +127,7 @@ class CanvasPlugin(BandScopePlugin):
                 anchor=AnchorSpec(relative_to="anchor:tool.reset", position="after"),
                 order=10.0,
                 when=VisibilityPredicate(view_kinds=("1d", "custom")),
-                enabled_when=VisibilityPredicate(view_kinds=("1d", "custom")),
+                enabled_when=zoom_enabled("can_reset"),
                 widget_factory=create_curve_zoom_reset_button,
             ),
         )

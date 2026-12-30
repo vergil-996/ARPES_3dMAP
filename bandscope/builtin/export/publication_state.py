@@ -18,6 +18,7 @@ from bandscope.contracts.data import DataKind, DataSnapshot
 from bandscope.contracts.errors import ContractError, ErrorCode
 from bandscope.contracts.services import CORE_CANVAS, EXT_VOLUME_DISPLAY_HOOKS
 from bandscope.core.result_1d import curve_mirror_offset
+from bandscope.rendering.rotation_grid import rotation_grid, volume_clip
 
 DEFAULT_LEVELS = (10.0, 50.0, 90.0)
 _DEFAULT_FOCAL_POINT = (100.0, 100.0, 100.0)
@@ -701,7 +702,7 @@ def _level_info(
     display = state["display"]
     background_style = display.get("background_style")
     cached = display.get("background_level_info")
-    if isinstance(cached, Mapping) and not is_independent(background_style):
+    if isinstance(cached, Mapping) and (state.get("native_grid") or not is_independent(background_style)):
         return copy.deepcopy(dict(cached))
     try:
         return compute_level_info(
@@ -930,9 +931,9 @@ def _path_slice_publication_snapshot(
     xlabel = str(metadata.get("xlabel") or _axis_label_text(x_axis, "k"))
     ylabel = str(metadata.get("ylabel") or _axis_label_text(y_axis, "E"))
     custom = overrides.get("2d") or {}
-    if custom.get("x"):
+    if "x" in custom:
         xlabel = str(custom["x"])
-    if custom.get("y"):
+    if "y" in custom:
         ylabel = str(custom["y"])
 
     source_id = getattr(page, "source_id", None) or data.source_id
@@ -969,6 +970,7 @@ def _path_slice_publication_snapshot(
         "ylabel": ylabel,
         "path_colorbar": colorbar_payload,
         "level_info": colorbar_payload["level_info"] if colorbar_payload else first_info,
+        "automatic_labels": ("intensity_label",),
         "intensity_label": (
             f"Intensity · {model.segment_name(model.selected[0])}"
             if len(model.selected) == 1 and model.nodes else intensity_label_for()
@@ -1021,6 +1023,14 @@ def publication_snapshot_from_data(
     page_id = str(getattr(page, "page_id", "") or "") or str(getattr(data, "page_id", "") or "")
     coords, coord_sources, coord_units = _collect_coords(data_service, page_id, data, metadata)
     state = _display_state(ctx, page, metadata)
+    grid = rotation_grid(metadata)
+    if grid is not None:
+        fields = grid.display_fields(state["enhancement"])
+        state["enhancement"] = fields
+        if fields is not None:
+            state["native_grid"] = True
+            state["display"]["background_level_info"] = fields["background_level_info"]
+            state["display"]["resolved_range"] = fields["background_range"]
     overrides = _axis_title_overrides(ctx, page_id)
     source_session = source_session_id or str(getattr(data, "source_id", "") or "") or None
     revision = (page_id, str(getattr(data, "data_generation", 0) or 0))
@@ -1051,6 +1061,7 @@ def publication_snapshot_from_data(
         snapshot.source_page_title = title or snapshot.source_page_title
         snapshot.payload = {
             "curve": {"x": x_values, "y": array, "label": title},
+            "automatic_labels": ("ylabel",) if y_axis is None and not metadata.get("ylabel") else (),
             "title": title,
             "xlabel": xlabel,
             "ylabel": ylabel,
@@ -1127,9 +1138,9 @@ def publication_snapshot_from_data(
         xlabel = str(metadata.get("xlabel") or _axis_label_text(x_axis, ""))
         ylabel = str(metadata.get("ylabel") or _axis_label_text(y_axis, ""))
         custom = overrides.get("2d") or {}
-        if custom.get("x"):
+        if "x" in custom:
             xlabel = str(custom["x"])
-        if custom.get("y"):
+        if "y" in custom:
             ylabel = str(custom["y"])
         value_label = str(metadata.get("value_label") or "").strip()
         value_unit = str(metadata.get("value_unit") or "").strip()
@@ -1137,7 +1148,9 @@ def publication_snapshot_from_data(
             f"{value_label} ({value_unit})" if value_label and value_unit
             else value_label or "Intensity (a.u.)"
         )
-        enhancement = _freeze_2d_enhancement(state["enhancement"], image, metadata)
+        enhancement = state["enhancement"] if grid is not None else _freeze_2d_enhancement(
+            state["enhancement"], image, metadata
+        )
         aspect = map_aspect(data_service, getattr(page, "source_id", None) or data.source_id, axes)
         snapshot.payload = {
             "image": image,
@@ -1146,16 +1159,23 @@ def publication_snapshot_from_data(
             "title": title,
             "xlabel": xlabel,
             "ylabel": ylabel,
-            "level_info": _level_info(image, state, include_zero=False),
+            "level_info": _level_info(grid.samples if grid is not None else image, state),
             "intensity_label": intensity_label,
+            "automatic_labels": ("intensity_label",) if not value_label else (),
             "display": copy.deepcopy(state["display"]),
             "render_quality": copy.deepcopy(state["render_quality"]),
             "display_smoothing": state["display_smoothing"],
         }
+        if grid is not None:
+            snapshot.payload["rotation_grid"] = grid
+            if e_flipped:
+                snapshot.payload["flip_grid_y"] = True
+                snapshot.payload["extent"] = (*extent[:2], extent[3], extent[2])
         if enhancement is not None:
             snapshot.payload["enhancement"] = enhancement
             if enhancement.get("active"):
                 snapshot.payload["intensity_label"] = "Background intensity (a.u.)"
+                snapshot.payload["automatic_labels"] = ("intensity_label",)
         snapshot.source_page_title = title or snapshot.source_page_title
         return snapshot
 
@@ -1230,9 +1250,7 @@ def publication_snapshot_from_data(
     )
     spacing = _resolve_3d_spacing(data_service, spacing_source_id, full_shape)
     enhancement = state["enhancement"]
-    if enhancement is not None and enhancement.get("common"):
-        pass
-    level_info = _level_info(volume, state, include_zero=False)
+    level_info = _level_info(grid.samples if grid is not None else volume, state)
     axis_titles = []
     snapshot_axes = tuple(getattr(data, "axes", ()) or ())
     for index, key in enumerate(("X", "Y", "E")):
@@ -1243,8 +1261,8 @@ def publication_snapshot_from_data(
         axis_titles.append(default_title)
     custom_3d = overrides.get("3d") or {}
     for index, key in enumerate(("X", "Y", "E")):
-        override = custom_3d.get(key) or custom_3d.get(key.lower())
-        if override:
+        override = custom_3d.get(key, custom_3d.get(key.lower()))
+        if override is not None:
             axis_titles[index] = str(override)
     camera = _camera_for_page(ctx, workspace, page, params, metadata)
     opacity_multiplier = volume_opacity_multiplier_for_page(ctx, workspace, page_id, data)
@@ -1292,6 +1310,7 @@ def publication_snapshot_from_data(
         "viewport_aspect": 1.0,
         "level_info": level_info,
         "intensity_label": "Background intensity (a.u.)" if enhancement is not None and enhancement.get("active") else "Intensity (a.u.)",
+        "automatic_labels": ("intensity_label",),
         "axis_titles": axis_titles,
         "enhancement": copy.deepcopy(enhancement) if enhancement is not None else None,
         "display": copy.deepcopy(state["display"]),
@@ -1304,6 +1323,9 @@ def publication_snapshot_from_data(
         "rotation_deg": float(metadata.get("rotation_deg", data.rotation_deg) or 0.0),
         "e_flipped": bool(metadata.get("e_flipped", data.e_flipped)),
     }
+    if grid is not None:
+        payload["rotation_grid"] = grid
+        payload["clip_render_bounds"] = volume_clip(data_bounds, spacing)
     snapshot.payload = payload
     return snapshot
 

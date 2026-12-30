@@ -116,9 +116,14 @@ class Provider:
     endpoint: str
     model: str
     key: str = field(repr=False, default="")
+    api: str = "openai-completions"
+    preset_id: str = ""
 
     def settings(self):
-        return Settings(self.key, self.endpoint, self.model)
+        if not isinstance(self.preset_id, str) or (self.preset_id and (
+                not self.preset_id.isprintable() or len(self.preset_id) > 128)):
+            raise Rejected("invalid_provider")
+        return Settings(self.key, self.endpoint, self.model, api=self.api)
 
 
 def _validate(provider):
@@ -135,17 +140,24 @@ def _validate(provider):
 
 
 def _provider(data, provider_id):
-    if (set(data) != {"name", "endpoint", "model", "key"} or not _ID.fullmatch(provider_id)
+    # Old records remain custom Chat Completions connections. Never infer a new
+    # protocol or destination for an existing key from the provider name.
+    required = {"name", "endpoint", "model", "key"}
+    if (set(data) not in (required, required | {"api", "preset_id"}) or not _ID.fullmatch(provider_id)
             or not all(isinstance(value, str) for value in data.values())):
         raise ValueError()
-    provider = Provider(provider_id, data["name"].strip(), data["endpoint"], data["model"], data["key"])
+    provider = Provider(provider_id, data["name"].strip(), data["endpoint"], data["model"], data["key"],
+                        data.get("api", "openai-completions"), data.get("preset_id", ""))
     provider.settings().url()
     return provider
 
 
 def _record(provider):
-    return {"name": provider.name.strip(), "endpoint": provider.endpoint,
-            "model": provider.model, "key": provider.key}
+    record = {"name": provider.name.strip(), "endpoint": provider.endpoint,
+              "model": provider.model, "key": provider.key}
+    if provider.preset_id or provider.api != "openai-completions":
+        record.update(api=provider.api, preset_id=provider.preset_id)
+    return record
 
 
 def default_name(endpoint):

@@ -454,6 +454,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
 
     # Qt 属性与插件路径必须在 QApplication 创建之前配置。
+    from bandscope.kernel.platform_info import warm_platform_info
+
+    warm_platform_info()
     configure_qt_high_dpi()
     configure_qt_plugin_path()
 
@@ -472,9 +475,41 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     offscreen = _is_offscreen()
     headless = bool(options.get("smoke") or offscreen)
 
-    data_root = options.get("data_root")
+    from contextlib import ExitStack
+    from tempfile import TemporaryDirectory
+    from bandscope.kernel.storage_paths import StoragePaths, old_root
+    from bandscope.kernel.storage_startup import installed_paths
+    from bandscope.kernel.language_startup import initialize_language
+
+    with ExitStack() as resources:
+        language_store = None
+        if options.get("data_root"):
+            paths = StoragePaths(Path(options["data_root"]))
+        elif headless or os.environ.get("BANDSCOPE_SELFTEST") == "1":
+            paths = StoragePaths(Path(resources.enter_context(TemporaryDirectory(prefix="bandscope-smoke-"))))
+        elif getattr(sys, "frozen", False):
+            language_store = initialize_language(app, None, installed=True)
+            paths = installed_paths()
+            if paths is None:
+                return 1
+            resources.callback(paths.account.close)
+        else:
+            paths = StoragePaths(old_root())
+        if not headless:
+            if language_store is None:
+                language_store = initialize_language(app, paths.data, installed=False)
+            if language_store.get("language") is None:
+                from bandscope.core.i18n import language_preference
+                language_store.set("language", language_preference())
+        return _run_application(app, options, paths, headless, load_external)
+
+
+def _run_application(app, options, paths, headless, load_external):
+    from PyQt5 import QtCore, QtWidgets
+
     runtime = lifecycle_module.KernelRuntime(
-        data_root=Path(data_root) if data_root else None,
+        data_root=paths.data,
+        storage_paths=paths,
         app_version=APP_VERSION,
         product_manifest_path=Path(options["product_manifest"]) if options.get("product_manifest") else None,
         builtin_root=Path(options["bundled_root"]) if options.get("bundled_root") else None,
@@ -574,12 +609,47 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     # 延后清除启动哨兵：确保主窗口构建与首帧事件循环平稳度过后再解除硬崩溃保护。
     sentinel_timer = QtCore.QTimer()
     sentinel_timer.setSingleShot(True)
-    sentinel_timer.timeout.connect(runtime.recovery.clear_boot_sentinel)
+    def on_started():
+        runtime.recovery.clear_boot_sentinel()
+        if paths.account and load_external and receipt.ok and receipt.healthy:
+            from bandscope.kernel.storage_startup import confirm_migration
+            if confirm_migration(runtime):
+                runtime.events.publish("kernel.storage_ready", {})
+
+    def check_location():
+        try:
+            paths.account.check_active()
+        except (ValueError, OSError) as exc:
+            monitor.stop()
+            while True:
+                answer = QtWidgets.QMessageBox.warning(
+                    None, "用户数据位置已断开", f"{exc}\n请接回原磁盘后重试。退出后可在下次启动重新定位。",
+                    QtWidgets.QMessageBox.Retry | QtWidgets.QMessageBox.Close,
+                    QtWidgets.QMessageBox.Retry,
+                )
+                if answer != QtWidgets.QMessageBox.Retry:
+                    app.closeAllWindows()
+                    break
+                try:
+                    paths.account.verify()
+                    for store in runtime._settings.values():
+                        store._loaded = False
+                    break
+                except (ValueError, OSError):
+                    continue
+            monitor.start()
+
+    monitor = QtCore.QTimer()
+    if paths.account:
+        monitor.timeout.connect(check_location)
+        monitor.start(5000)
+    sentinel_timer.timeout.connect(on_started)
     sentinel_timer.start(2000)
     close_subscription = _bind_main_window_exit(app, runtime)
     try:
         return int(app.exec_())
     finally:
+        monitor.stop()
         sentinel_timer.stop()
         if close_subscription is not None:
             try:

@@ -4,7 +4,7 @@
 两条下载路径接受的文件完全不同——更新服务只收 ``.exe`` 安装器，插件目录要收
 JSON 目录和 ``.bsplugin`` 包——所以这里**只**抽真正共用的部分：HTTPS + 主机
 白名单、超时、分块读取、进度回调、取消判定、大小与 SHA-256 校验、以及“先写
-``.part`` 再原子替换”的落盘方式。接受什么文件、多大上限，由调用方决定。
+独立临时件再无覆盖交付”的落盘方式。接受什么文件、多大上限，由调用方决定。
 
 本模块不导入 Qt，也不导入 ``update_service``；错误类型自成一层，调用方按需
 包装成自己的用户可读异常。
@@ -14,8 +14,10 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import stat
 import urllib.error
 import urllib.request
+import uuid
 from pathlib import Path
 from typing import Callable, Optional, Tuple
 from urllib.parse import urlparse
@@ -104,6 +106,47 @@ def open_stream(
         raise NetworkError(f"无法连接下载服务：{reason}") from exc
 
 
+def valid_filename(name: str) -> bool:
+    """拒绝目录、Windows 备用数据流、设备名与别名。"""
+    return bool(
+        name and name == name.rstrip(". ") and Path(name).name == name
+        and not re.search(r'[\\/:*?"<>|\x00-\x1f]', name)
+        and not re.fullmatch(r"(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?", name, re.I)
+    )
+
+
+def check_directory(path: Path) -> None:
+    """缓存树的任何既有路径分量都不能是链接或重解析点。"""
+    folder = path.absolute()
+    if ".." in folder.parts:
+        raise ValueError("下载目录不能包含上级目录。")
+    for node in (*reversed(folder.parents), folder):
+        try:
+            info = node.lstat()
+        except FileNotFoundError:
+            break
+        if (not stat.S_ISDIR(info.st_mode)
+                or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+            raise OSError(f"下载目录存在链接或类型不符：{node}")
+
+
+def file_identity(path: Path, *, single_link: bool = False) -> tuple[int, int]:
+    info = path.lstat()
+    if (not stat.S_ISREG(info.st_mode) or not info.st_ino or (single_link and info.st_nlink != 1)
+            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        raise OSError(f"无法确认下载文件身份：{path}")
+    return info.st_dev, info.st_ino
+
+
+def discard_created(path: Path, identity: tuple[int, int]) -> None:
+    """只能撤回本次创建且未被替换的文件。"""
+    try:
+        if file_identity(path) == identity:
+            path.unlink()
+    except OSError:
+        pass
+
+
 def save_stream(
     stream,
     target: Path,
@@ -117,19 +160,21 @@ def save_stream(
 ) -> Tuple[Path, str]:
     """把响应流写入 ``target``，校验通过后才落盘；返回 ``(路径, 实际摘要)``。
 
-    过程中先写 ``<target>.part``；任何失败（含取消）都会删掉半截文件，绝不留下
-    一个看起来完整、实际截断的产物。
+    每次独占临时文件。发布时再次以文件系统的无覆盖操作排除同名竞争。
     """
     target = Path(target)
     target.parent.mkdir(parents=True, exist_ok=True)
-    partial = target.with_suffix(target.suffix + ".part")
-    partial.unlink(missing_ok=True)
+    if not valid_filename(target.name) or os.path.lexists(target):
+        raise FileExistsError(f"下载目标已存在或无效，未覆盖：{target}")
+    partial = target.parent / f".bandscope-{uuid.uuid4().hex}.part"
     expected_digest = normalize_sha256(expected_sha256)
 
     received = 0
     digest = hashlib.sha256()
+    identity = None
     try:
-        with partial.open("wb") as output:
+        with partial.open("xb") as output:
+            identity = file_identity(partial)
             while True:
                 if cancelled is not None and cancelled():
                     raise NetworkError("下载已取消。")
@@ -150,8 +195,15 @@ def save_stream(
             )
         if expected_digest and actual != expected_digest:
             raise DownloadIntegrityError("SHA-256 校验失败，文件可能损坏或已被篡改。")
-        os.replace(partial, target)
-    except BaseException:
-        partial.unlink(missing_ok=True)
-        raise
+        if cancelled is not None and cancelled():
+            raise NetworkError("下载已取消。")
+        if file_identity(partial) != identity:
+            raise OSError("下载临时文件已被替换。")
+        if os.name == "nt":
+            os.rename(partial, target)  # Windows 上不替换已存在的目标。
+        else:
+            os.link(partial, target)
+    finally:
+        if identity is not None:
+            discard_created(partial, identity)
     return target, actual

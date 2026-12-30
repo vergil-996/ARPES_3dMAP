@@ -646,6 +646,7 @@ class OverlayEngine:
         data_to_world: Optional[Callable[[Tuple[float, float, float]], Optional[Tuple[float, float, float]]]] = None,
         world_to_display: Callable[[Tuple[float, float, float]], Optional[Tuple[float, float]]],
         data_to_display: Optional[Callable[[Tuple[float, float, float]], Optional[Tuple[float, float]]]] = None,
+        plane_boundary: Optional[Callable[..., np.ndarray]] = None,
         handle_radius_px: Optional[Callable[[Handle3D], float]] = None,
         point_depth: Optional[Callable[[Tuple[float, float, float]], Optional[float]]] = None,
         slack_px: float = 0.0,
@@ -728,7 +729,7 @@ class OverlayEngine:
             box_body_hits: List[Tuple[float, float, int, Box3D, Tuple[float, float, float]]] = []
             for index, item in indexed:
                 style = item.style
-                if not style.visible:
+                if not style.visible or style.alpha <= 0:
                     continue
                 if isinstance(item, Handle3D):
                     projected = project_point(item.data_xyz)
@@ -795,6 +796,31 @@ class OverlayEngine:
                         if distance <= 8.0 + float(slack_px):
                             world = data_to_world(item.data_xyz) if data_to_world else None
                             return item.id, None, world
+                elif isinstance(item, Plane3D) and plane_boundary is not None:
+                    vertices = plane_boundary(item.origin, item.normal)
+                    if len(vertices) < 3:
+                        continue
+                    if item.style.fill:
+                        # 用与渲染网格相同的三角扇测试射线，返回单位立方体中的交点。
+                        origin = np.asarray(ray.origin_world)
+                        direction = np.asarray(ray.direction_world)
+                        first = vertices[0]
+                        for a, b in zip(vertices[1:-1], vertices[2:]):
+                            matrix = np.column_stack((a - first, b - first, -direction))
+                            try:
+                                u, v, t = np.linalg.solve(matrix, origin - first)
+                            except np.linalg.LinAlgError:
+                                continue
+                            if min(u, v, t) >= -1e-10 and u + v <= 1. + 1e-10:
+                                return item.id, None, tuple(float(x) for x in origin + direction * t)
+                    else:
+                        # 线框只拾取边缘，内部点击留给下层对象。
+                        for a, b in zip(vertices, np.roll(vertices, -1, axis=0)):
+                            start, end = world_to_display(tuple(a)), world_to_display(tuple(b))
+                            if start is None or end is None:
+                                continue
+                            if self._distance_point_segment(vp, start, end) <= 4. + float(slack_px):
+                                return item.id, None, None
                 elif isinstance(item, Polyline3D):
                     projected_points: List[Tuple[float, float]] = []
                     for point in item.points:

@@ -23,6 +23,7 @@ from bandscope.builtin.data import ui_bridge
 from bandscope.builtin.data import widgets as data_widgets
 from bandscope.builtin.data.widgets import OpenDataButton
 from bandscope.contracts.services import (
+    CORE_CANVAS,
     CORE_DATA,
     CORE_SHELL,
     CORE_WORKSPACE,
@@ -215,7 +216,7 @@ class DataPhase3Tests(unittest.TestCase):
         self.assertEqual(self.workspace.active_view().view_id, views[0].view_id)
         self.assertEqual(self.workspace.active_page().page_id, home.page_id)
 
-    def test_4d_button_auto_open_second_load_dedupes_title_and_reuses_view(self):
+    def test_4d_button_auto_open_second_load_dedupes_title_and_switches_grid(self):
         self.boot(show_window=True)
         fixture = write_synthetic_4d(
             self.tmp_root / "same.npz", shape=(4, 3, 5, 4)
@@ -234,7 +235,8 @@ class DataPhase3Tests(unittest.TestCase):
         self.assertEqual(len(list(self.workspace.list_views())), 1)
         self.assertEqual(self.workspace.active_page().page_id, first_home.page_id)
 
-        # 重名文件再加载：源名去重为 same_2，主页标题跟随，视图复用/切换而非叠加。
+        first_view = self.workspace.active_view()
+        # 重名文件再加载：源名去重为 same_2，主页在自己的网格中打开。
         self.open_via_button(fixture["path"])
         records = list(self.workspace.list_sources())
         self.assertEqual([str(item.display_name) for item in records], ["same", "same_2"])
@@ -255,7 +257,71 @@ class DataPhase3Tests(unittest.TestCase):
         self.assertEqual(len(views), 1)
         self.assertEqual(views[0].page_id, second_home.page_id)
         self.assertEqual(views[0].source_id, second_id)
+        self.assertNotEqual(views[0].view_id, first_view.view_id)
         self.assertEqual(self.workspace.active_page().page_id, second_home.page_id)
+
+    def test_open_button_and_source_switcher_restore_each_sources_tree_and_grid(self):
+        self.boot(show_window=True)
+        ws = self.workspace
+        canvas = self.runtime.services.lookup(CORE_CANVAS)
+        service = self.runtime.active_instance("builtin.workspace").plugin.service
+        tree = service._left_panel.page_tree
+        grid = service._view_grid
+        switcher = service._source_switcher_group.switcher
+
+        def select_source(source_id):
+            index = switcher.findData(source_id)
+            self.assertGreaterEqual(index, 0)
+            switcher.setCurrentIndex(index)
+
+        def assert_layout(source_id, tree_pages, grid_pages, focused, *, zoomed):
+            process_events(self.app)
+            self.assertEqual(switcher.current_session_id(), source_id)
+            self.assertEqual(self.data.active_source_id(), source_id)
+            self.assertEqual(tree.visible_page_ids(), tree_pages)
+            views = list(ws.list_views())
+            self.assertEqual([view.page_id for view in views], grid_pages)
+            self.assertEqual(grid.view_ids(), [view.view_id for view in views])
+            self.assertEqual(set(canvas.attached_views()), set(grid.view_ids()))
+            for view in views:
+                snapshot = canvas.capture_view_snapshot(view.view_id)
+                self.assertIsNotNone(snapshot)
+                np.testing.assert_allclose(snapshot.array, expected[view.page_id])
+            self.assertEqual(ws.active_page().page_id, focused)
+            self.assertEqual(grid.active_view_id, ws.active_view().view_id)
+            self.assertEqual(grid.is_zoomed(), zoomed)
+            self.assertEqual(
+                grid.visible_view_ids(), [grid.active_view_id] if zoomed else grid.view_ids()
+            )
+
+        fixture_a = write_synthetic_4d(self.tmp_root / "A.npz")
+        fixture_b = write_synthetic_4d(self.tmp_root / "B.npz", shape=(3, 6, 4, 5))
+        source_a = self.open_via_button(fixture_a["path"]).receipt.source_id
+        home_a = ws.active_view()
+        copy_a = ws.duplicate_page(home_a.page_id, activate=False)
+        self.assertTrue(copy_a.ok, copy_a)
+        self.assertTrue(ws.swap_views(home_a.view_id, copy_a.view_id).ok)
+        self.assertTrue(ws.activate_view(copy_a.view_id).ok)
+        self.assertTrue(ws.update_page_params(copy_a.page_id, {"frame_index": 2}).ok)
+        self.assertTrue(ws.set_view_zoomed(copy_a.view_id, True).ok)
+        expected = {home_a.page_id: fixture_a["data"][..., 0], copy_a.page_id: fixture_a["data"][..., 2]}
+        pages_a = [home_a.page_id, copy_a.page_id]
+        assert_layout(source_a, pages_a, pages_a[::-1], copy_a.page_id, zoomed=True)
+
+        source_b = self.open_via_button(fixture_b["path"]).receipt.source_id
+        (home_b,) = ws.list_pages(source_b)
+        expected[home_b.page_id] = fixture_b["data"][..., 0]
+        assert_layout(source_b, [home_b.page_id], [home_b.page_id], home_b.page_id, zoomed=False)
+        copy_b = ws.duplicate_page(home_b.page_id)
+        self.assertTrue(copy_b.ok, copy_b)
+        expected[copy_b.page_id] = expected[home_b.page_id]
+        pages_b = [home_b.page_id, copy_b.page_id]
+        assert_layout(source_b, pages_b, pages_b, copy_b.page_id, zoomed=False)
+
+        select_source(source_a)
+        assert_layout(source_a, pages_a, pages_a[::-1], copy_a.page_id, zoomed=True)
+        select_source(source_b)
+        assert_layout(source_b, pages_b, pages_b, copy_b.page_id, zoomed=False)
 
     def test_recipe_auto_open_false_creates_no_page_or_view(self):
         self.boot()

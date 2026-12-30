@@ -217,6 +217,50 @@ class _MiniRuntime:
 class ChatCompletionsProtocolTests(unittest.TestCase):
     """G1-G5: wire payloads, SSE/JSON parity, tool/vision gating, and image_role encoding."""
 
+    def test_m4_max_survives_tool_pairing_and_summary_without_prior_chain(self):
+        for host in ("api.minimax.cn", "api.minimax.io"):
+            settings = Settings("synthetic", f"https://{host}/v1/", "MiniMax-M4")
+            caps = settings.resolved_capabilities()
+            self.assertTrue(caps.vision)
+            self.assertEqual(caps.image_role, "user")
+            self.assertEqual(caps.resolve_effort("max"), "max")
+            self.assertIsNone(caps.resolve_effort("off"))
+            captured = []
+            def transport(s, body, timeout, on_delta=None):
+                captured.append(prepare_transport_body(s, body))
+                if len(captured) == 1:
+                    return {"choices":[{"finish_reason":"tool_calls", "message":{
+                        "role":"assistant", "content":"", "reasoning_content":"active-marker",
+                        "tool_calls":[{"type":"function", "id":"m4-call",
+                                       "function":{"name":"get_workspace", "arguments":"{}"}}]}}]}
+                return {"choices":[{"finish_reason":"stop",
+                                    "message":{"role":"assistant","content":"done"}}]}
+            turn = Turn(settings, {"get_workspace":TOOLS["get_workspace"]}, "检查工作区", effort="max",
+                        history=[{"role":"assistant","content":"first","reasoning_content":"prior-marker"}])
+            self.assertIsNone(turn.receive(turn.request(transport=transport)))
+            turn.execute_next(_FakeImageSession({}))
+            self.assertEqual(turn.receive(turn.request(transport=transport)), "done")
+            turn._summarize(turn.messages[1:], transport)
+            self.assertEqual(len(captured), 3)
+            for body in captured:
+                self.assertEqual(body["model"], "MiniMax-M4")
+                self.assertEqual(body["reasoning_effort"], "max")
+                self.assertNotIn("thinking", body)
+                self.assertNotIn("prior-marker", json.dumps(body))
+            self.assertIn("active-marker", json.dumps(captured[1]))
+            self.assertNotIn("active-marker", json.dumps(captured[2]))
+            self.assertNotIn("tools", captured[2])
+
+    def test_m4_automatic_profile_is_limited_to_known_models_and_hosts(self):
+        for endpoint, model in (("https://api.minimax.cn.example.com/v1", "MiniMax-M4"),
+                                ("https://api.minimax.cn/v1", "different-model"),
+                                ("https://api.minimax.cn/other", "MiniMax-M4")):
+            caps = resolve_capabilities("fixture", endpoint, model)
+            self.assertEqual(caps.reasoning_format, "omit")
+        explicit = resolve_capabilities("fixture", "https://api.minimax.cn/v1", "MiniMax-M4",
+                                        {"preset":"generic"})
+        self.assertEqual(explicit.reasoning_format, "omit")
+
     def test_g1_official_deepseek_six_levels_and_reasoning_chain(self):
         caps = resolve_capabilities("p1", "https://api.deepseek.com", "deepseek-flash")
         self.assertTrue(caps.vision)

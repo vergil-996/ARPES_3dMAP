@@ -78,7 +78,7 @@ class CurveThumbnailWidget(QWidget):
 
     面板本身对鼠标透明（缩放 / 平移照常落到画布上）；只有右下角的收起按钮与收起后
     左上角的展开按钮会拦截画布上的按下事件，外观与行为对齐 2D 切片页的缩略图。
-    收起状态只属于当前页：换页或离开曲线页时由控制器恢复展开。
+    收起状态只属于当前页。小画布上默认收起，手动选择优先。
     悬停只做按钮高亮：不改画布光标（宿主工具自己管光标），也不弹提示。
     """
 
@@ -100,6 +100,7 @@ class CurveThumbnailWidget(QWidget):
         self._window: Optional[Tuple[float, float, float, float]] = None
         self._active = False
         self._collapsed = False
+        self._manual_size = False
         #: 鼠标悬停的按钮：None / "collapse" / "expand"。
         self._hover: Optional[str] = None
         if parent is not None:
@@ -134,6 +135,7 @@ class CurveThumbnailWidget(QWidget):
 
     def clear(self) -> None:
         self._active = False
+        self._manual_size = False
         self._series = []
         self._baseline = None
         self._window = None
@@ -159,6 +161,18 @@ class CurveThumbnailWidget(QWidget):
         parent = self.parentWidget()
         if parent is None or not self._active:
             return
+        if not self._manual_size:
+            # Keep the existing, tighter limit for overlapping traces. For a
+            # single trace, reserve at least three quarters of the inner area.
+            extent = self.IMAGE_SIZE + 2 * self.PADDING
+            w, h = parent.width() - 2 * self.MARGIN, parent.height() - 2 * self.MARGIN
+            compact = (min(parent.width(), parent.height()) < 3 * extent if len(self._series) > 1
+                       else min(w, h) >= extent and w * h < 4 * extent ** 2)
+            if compact != self._collapsed:
+                self._collapsed = compact
+                self._hover = None
+                self.setFixedSize(self.sizeHint())
+                self.update()
         if (
             parent.width() < self.width() + 2 * self.MARGIN
             or parent.height() < self.height() + 2 * self.MARGIN
@@ -289,6 +303,7 @@ class CurveThumbnailWidget(QWidget):
 
     def set_collapsed(self, collapsed: bool) -> None:
         """收起 / 展开。收起时只留左上角的展开按钮，曲线与窗口状态原样保留。"""
+        self._manual_size = True
         collapsed = bool(collapsed)
         if collapsed == self._collapsed:
             return
@@ -297,6 +312,10 @@ class CurveThumbnailWidget(QWidget):
         self.setFixedSize(self.sizeHint())
         self.reposition()
         self.update()
+
+    def reset_size_preference(self) -> None:
+        """Let the next scene choose its initial overview size from the available space."""
+        self._manual_size = False
 
     def _collapse_button_rect(self) -> QRectF:
         """展开状态下右下角收起按钮的命中区。"""
@@ -457,6 +476,8 @@ class CurveZoomController(QObject):
         宿主须在画完曲线、设置好自动范围之后调用；``new_page`` 为真时复位设定倍率与
         滚轮缩放，否则按同页数据刷新处理（保留倍率与窗口相对位置）。
         """
+        if self._disposed:
+            return False
         if series is not None:
             self.set_series(series)
         try:
@@ -464,27 +485,73 @@ class CurveZoomController(QObject):
             y0, y1 = self._axes.get_ylim()
         except Exception:  # noqa: BLE001
             self._logger.debug("曲线基线采集失败", exc_info=True)
+            self.clear()
             return False
         if not self._state.capture_baseline(x0, x1, y0, y1, new_page=new_page):
-            self._refresh_thumbnail()
+            self.clear()
             return False
         if new_page and self._thumbnail is not None:
-            # 收起状态只属于当前页：换页恢复展开。
-            self._thumbnail.set_collapsed(False)
-        self.apply()
+            self._thumbnail.reset_size_preference()
+        self.apply(notify=True)
         return True
 
     def clear(self) -> None:
         """离开曲线页：清空状态与缩略图（收起状态一并恢复展开）。"""
+        was_available = self._state.available
         self._cancel_pan()
         self._state.on_new_page()
         self._series = []
         if self._thumbnail is not None:
             self._thumbnail.set_collapsed(False)
         self._refresh_thumbnail()
+        if was_available:
+            self._notify()
 
     def snapshot(self) -> Dict[str, Any]:
         return self._state.snapshot()
+
+    def restore_window(self, window: Any, *, requested: Any = None, scale: Any = None) -> bool:
+        """从视图状态或旧配方轴限恢复，先验证整个窗口，再同步缩略图和手势状态。"""
+        if self._disposed or not self._state.available:
+            return False
+        baseline = np.asarray(self._state.baseline, dtype=float)
+        try:
+            wanted = np.asarray(window, dtype=float)
+            if wanted.shape != (4,) or not np.all(np.isfinite(wanted)):
+                return False
+            span = wanted[1::2] - wanted[::2]
+            extent = baseline[1::2] - baseline[::2]
+            if np.any(span == 0) or np.any(np.sign(span) != np.sign(extent)):
+                return False
+            if requested is None:
+                # 新配方会先还原视图状态，再应用一次同样的轴限。保留原设定与滚轮尺度。
+                if np.allclose(wanted, self._state.window(), rtol=1e-12, atol=1e-14):
+                    return True
+                # 旧配方只有可见窗口，以两个有效倍率中较小者恢复共同尺度。
+                effective = extent / span
+                scale = float(min(effective))
+                requested = effective / scale
+            x, y = (float(value) for value in requested)
+            scale = float(scale)
+            if not np.all(np.isfinite([x, y, scale])) or x < 1 or y < 1 or scale <= 0:
+                return False
+        except (TypeError, ValueError, OverflowError):
+            return False
+
+        def restore(state: CurveZoomState) -> None:
+            state.capture_baseline(*baseline, new_page=True)
+            state.set_ratio(x, y)
+            state.wheel(scale)
+            left, _, bottom, _ = state.window()
+            state.pan(wanted[0] - left, wanted[2] - bottom)
+
+        candidate = CurveZoomState()
+        restore(candidate)
+        if not np.allclose(candidate.window(), wanted, rtol=1e-12, atol=1e-14):
+            return False
+        self._cancel_pan()
+        restore(self._state)
+        return self.apply(notify=True)
 
     def set_ratio(self, ratio_x: Any, ratio_y: Any) -> bool:
         """写入用户设定的横 / 纵轴倍率（各夹到 ≥ 1.0）并立即应用。"""
@@ -503,7 +570,9 @@ class CurveZoomController(QObject):
         return bool(changed)
 
     def set_listener(self, listener: Optional[Callable[[Dict[str, Any]], None]]) -> None:
-        self._listener = listener if callable(listener) else None
+        self._listener = listener if not self._disposed and callable(listener) else None
+        if self._listener is not None and self._state.available:
+            self._notify()
 
     def apply(self, *, notify: bool = False) -> bool:
         """把状态里的窗口写回 axes 并刷新缩略图。"""
@@ -545,6 +614,8 @@ class CurveZoomController(QObject):
                 pass
         self._cids = []
         self._listener = None
+        self._state.on_new_page()
+        self._series = []
         thumbnail = self._thumbnail
         self._thumbnail = None
         if thumbnail is not None:

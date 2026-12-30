@@ -118,7 +118,7 @@ class ExportPlugin(BandScopePlugin):
                     "properties": {
                         "page_id": {"type": "string", "description": "目标页面 ID"},
                         "format_id": {"type": "string", "description": "导出格式 ID"},
-                        "target_path": {"type": "string", "description": "输出文件路径"},
+                        "target_path": {"type": "string", "description": "内置对话中只填文件名，目录由用户选择。MCP 使用已获准目录内的绝对路径。"},
                         "overwrite": {"type": "boolean", "description": "是否覆盖已有文件"},
                         "scope": {
                             "type": "string",
@@ -165,7 +165,7 @@ class ExportPlugin(BandScopePlugin):
                     "type": "object",
                     "properties": {
                         "page_id": {"type": "string", "description": "目标页面 ID"},
-                        "target_path": {"type": "string", "description": "输出文件路径"},
+                        "target_path": {"type": "string", "description": "内置对话中只填文件名，目录由用户选择。MCP 使用已获准目录内的绝对路径。"},
                         "overwrite": {"type": "boolean", "description": "是否覆盖已有文件"},
                     },
                     "required": ["page_id", "target_path"],

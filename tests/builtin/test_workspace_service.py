@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from bandscope.contracts.errors import ErrorCode, StalePluginInstanceError
 from bandscope.contracts.plugin import BandScopePlugin, ServiceRole
@@ -137,6 +139,140 @@ class WorkspaceLifecycleTests(WorkspaceFixture):
 
 
 class WorkspaceSourceTests(WorkspaceFixture):
+    def test_new_source_and_unload_restore_slots_and_controller_state(self):
+        self.add_source("A")
+        home = self.make_page(open_view=True, activate=True)
+        empty = self.ws.open_empty_view(activate=False)
+        other = self.make_page(open_view=True, activate=True)
+        self.assertTrue(self.ws.swap_views(empty.view_id, home.view_id).ok)
+        self.assertTrue(self.ws.set_view_zoomed(home.view_id, True).ok)
+        before = tuple(self.ws.list_views())
+        canvas = self.env.canvas
+        old = canvas.attached[home.view_id][1]
+        old.view_state = {"camera": [3, 2, 1]}
+
+        self.add_source("B")
+        self.assertEqual(canvas.attached_views(), ())
+        self.assertEqual(old.disposed, 1)
+        self.assertIsNone(self.ws.active_view())
+        new = self.make_page(source_id="B", activate=True)
+        self.assertEqual([v.page_id for v in self.ws.list_views()], [new.page_id])
+        self.assertTrue(self.ws.open_empty_view().ok)
+        self.assertTrue(self.ws.unregister_source("B").ok)
+        self.assertEqual(tuple(self.ws.list_views()), before)
+        self.assertEqual(self.ws.active_page().page_id, other.page_id)
+        self.assertEqual(set(canvas.attached_views()), {home.view_id, other.view_id})
+        self.assertEqual(canvas.attached[home.view_id][1].view_state, old.view_state)
+        self.assertIsNot(canvas.attached[home.view_id][1], old)
+        self.assertTrue(self.service.health_check())
+
+    def test_switch_grid_failure_leaves_old_grid_and_allows_retry(self):
+        self.add_source("A")
+        first = self.make_page(open_view=True, activate=True)
+        second = self.make_page(open_view=True, activate=True)
+        self.add_source("B")
+        current = self.make_page(source_id="B", activate=True)
+        self.ws.open_empty_view(activate=False)
+        self.ws.set_view_zoomed(current.view_id, True)
+        before = tuple(self.ws.list_views())
+        canvas = self.env.canvas
+        old = canvas.attached[current.view_id][1]
+        attach = canvas.attach_view
+        events = (EVENT_WORKSPACE_VIEW_OPENED, EVENT_WORKSPACE_VIEW_CLOSED,
+                  EVENT_WORKSPACE_FOCUS_CHANGED, EVENT_WORKSPACE_SOURCE_CHANGED)
+        counts = [len(self.kernel.events(topic)) for topic in events]
+
+        def fail_second(vid, page, parent):
+            controller = attach(vid, page, parent)
+            if page.page_id == second.page_id:
+                raise RuntimeError("第二格首帧失败")
+            return controller
+
+        with mock.patch.object(canvas, "attach_view", side_effect=fail_second):
+            result = self.ws.switch_source("A")
+        self.assertFalse(result.ok)
+        self.assertIn("第二格首帧失败", result.message)
+        with mock.patch.object(type(old), "restore_view_state", side_effect=RuntimeError("恢复相机失败")):
+            result = self.ws.switch_source("A")
+        self.assertFalse(result.ok)
+        self.assertIn("恢复相机失败", result.message)
+        self.assertEqual(self.ws.active_source_id(), "B")
+        self.assertEqual(tuple(self.ws.list_views()), before)
+        self.assertEqual(canvas.attached_views(), (current.view_id,))
+        self.assertIs(canvas.attached[current.view_id][1], old)
+        self.assertEqual([len(self.kernel.events(topic)) for topic in events], counts)
+        self.assertTrue(self.ws.switch_source("A").ok)
+        self.assertEqual([v.page_id for v in self.ws.list_views()], [first.page_id, second.page_id])
+        self.assertTrue(self.service.health_check())
+
+    def test_background_deletion_and_closed_last_slot_survive_switch(self):
+        self.add_source("A")
+        root = self.make_page(open_view=True, activate=True)
+        child = self.make_page("test:child", parent_page_id=root.page_id, open_view=True, activate=True)
+        self.ws.set_view_zoomed(child.view_id, True)
+        self.add_source("B")
+        home_b = self.make_page(source_id="B", activate=True)
+        self.assertTrue(self.ws.close_view(home_b.view_id).ok)
+        self.assertTrue(self.ws.delete_page(child.page_id).ok)
+        self.assertTrue(self.ws.switch_source("A").ok)
+        self.assertEqual([v.page_id for v in self.ws.list_views()], [root.page_id])
+        self.assertEqual(self.ws.active_page().page_id, root.page_id)
+        self.assertFalse(self.ws.active_view().is_zoomed)
+        self.assertTrue(self.ws.switch_source("B").ok)
+        self.assertFalse(self.ws.list_views())
+        self.assertEqual(self.service.current_page().page_id, home_b.page_id)
+        self.assertTrue(self.ws.activate_page(home_b.page_id).ok)
+        self.assertEqual(self.ws.active_source_id(), "B")
+
+    def test_cross_source_page_activation_uses_destination_slot_and_latest_params(self):
+        self.add_source("A")
+        root = self.make_page(open_view=True, activate=True)
+        self.make_page(open_view=True, activate=True)
+        child = self.make_page("test:child", parent_page_id=root.page_id)
+        self.env.canvas.attached[root.view_id][1].view_state = {"frame": 1}
+        self.add_source("B")
+        self.make_page(source_id="B", activate=True)
+        self.ws.open_empty_view()
+        before_b = tuple(self.ws.list_views())
+        self.assertTrue(self.ws.update_page_params(root.page_id, {"frame": 2}).ok)
+        self.assertTrue(self.ws.activate_page(child.page_id).ok)
+        self.assertEqual(self.ws.active_source_id(), "A")
+        self.assertEqual([v.page_id for v in self.ws.list_views()], [root.page_id, child.page_id])
+        self.assertEqual(self.ws.active_page().page_id, child.page_id)
+        page, controller = self.env.canvas.attached[root.view_id]
+        self.assertEqual(page.provenance["params"]["frame"], 2)
+        self.assertNotIn("frame", controller.view_state)
+        self.assertTrue(self.ws.switch_source("B").ok)
+        self.assertEqual(tuple(self.ws.list_views()), before_b)
+
+    def test_unload_with_insufficient_memory_preserves_grid_for_retry(self):
+        self.add_source("A")
+        self.make_page(open_view=True, activate=True)
+        self.ws.open_empty_view()
+        before = tuple(self.ws.list_views())
+        self.add_source("B")
+        self.make_page(source_id="B", activate=True)
+        with mock.patch.object(self.service, "_view_admission", return_value=False):
+            self.assertTrue(self.ws.unregister_source("B").ok)
+        self.assertEqual(self.ws.active_source_id(), "A")
+        self.assertFalse(self.ws.list_views())
+        self.assertTrue(self.ws.switch_source("A").ok)
+        self.assertEqual(tuple(self.ws.list_views()), before)
+
+    def test_reloading_inactive_page_provider_waits_for_its_grid(self):
+        self.add_source("A")
+        page = self.make_page(open_view=True, activate=True)
+        plugin = self.ws.get_page(page.page_id).owner_plugin_id
+        self.service._unload_plugin_views(plugin, reason="replaced")
+        self.assertFalse(self.ws.list_views())
+        self.add_source("B")
+        current = self.make_page(source_id="B", activate=True)
+        self.service._restore_pending_views(plugin, reload_complete=True)
+        self.assertEqual(self.env.canvas.attached_views(), (current.view_id,))
+        self.assertTrue(self.ws.switch_source("A").ok)
+        self.assertEqual(self.env.canvas.attached_views(), (page.view_id,))
+        self.assertEqual(self.ws.active_page().page_id, page.page_id)
+
     def test_register_and_switch_two_sources(self):
         self.add_source("A", display_name="甲", file_path=r"C:\data\alpha.npz", shape=(4, 5), dims=("x", "y"))
         self.add_source("B", display_name="乙", file_path=r"C:\data\beta.mat")
@@ -503,7 +639,7 @@ class WorkspacePageTests(WorkspaceFixture):
 
 
 class WorkspaceViewTests(WorkspaceFixture):
-    def test_open_empty_view_level1_and_fill_to_six_limit(self):
+    def test_open_empty_view_grows_past_old_default_until_resource_denial(self):
         first = self.ws.open_empty_view(activate=True)
         self.assertTrue(first.ok)
         self.assertFalse(first.page_registered)
@@ -519,20 +655,24 @@ class WorkspaceViewTests(WorkspaceFixture):
         self.assertTrue(record.is_focused)
         self.assertEqual(self.kernel.events(EVENT_WORKSPACE_VIEW_OPENED)[-1][1]["view_state"], "empty")
 
-        while len(self.ws.list_views()) < MAX_VIEWS:
+        count = MAX_VIEWS * 3 + 1
+        while len(self.ws.list_views()) < count:
             opened = self.ws.open_empty_view(activate=len(self.ws.list_views()) % 2 == 0)
             self.assertTrue(opened.ok, opened.message)
             self.assertTrue(opened.view_opened)
         views = self.ws.list_views()
-        self.assertEqual(len(views), MAX_VIEWS)
-        self.assertEqual([v.slot_index for v in views], list(range(MAX_VIEWS)))
-        self.assertEqual(len({v.view_id for v in views}), MAX_VIEWS)
+        self.assertEqual(len(views), count)
+        self.assertEqual([v.slot_index for v in views], list(range(count)))
+        self.assertEqual(len({v.view_id for v in views}), count)
+        self.assertTrue(self.service.health_check())
 
         before = [(v.view_id, v.page_id, v.source_id) for v in views]
-        overflow = self.ws.open_empty_view(activate=True)
+        with mock.patch.object(self.service, "_view_admission", return_value=False) as check:
+            overflow = self.ws.open_empty_view(activate=True)
+        self.assertEqual(check.call_args.args[0]["operation"], "open_empty")
         self.assertFalse(overflow.ok)
         self.assertEqual(overflow.code, ErrorCode.VIEW_LIMIT.value)
-        self.assertEqual(overflow.message, "当前已有 6 个视图，无法继续新增空白视图。")
+        self.assertIn("内存不足", overflow.message)
         self.assertFalse(overflow.view_opened)
         self.assertFalse(overflow.focused)
         after = [(v.view_id, v.page_id, v.source_id) for v in self.ws.list_views()]
@@ -601,13 +741,14 @@ class WorkspaceViewTests(WorkspaceFixture):
         self.assertEqual(self.ws.active_page().page_id, duplicated.page_id)
         self.assertEqual(len(self.ws.list_views()), 2)
 
-    def test_duplicate_page_full_grid_default_keeps_copy_and_precheck_rejects(self):
+    def test_duplicate_page_resource_denial_keeps_copy_and_precheck_rejects(self):
         self.add_source("A")
         page = self.make_page("test:source", title="原页", open_view=True, activate=True)
         while len(self.ws.list_views()) < MAX_VIEWS:
             self.assertTrue(self.ws.open_empty_view(activate=False).ok)
         pages_before = len(self.ws.list_pages())
-        full = self.ws.duplicate_page(page.page_id)
+        with mock.patch.object(self.service, "_view_admission", return_value=False):
+            full = self.ws.duplicate_page(page.page_id)
         self.assertFalse(full.ok)
         self.assertEqual(full.code, ErrorCode.VIEW_LIMIT.value)
         self.assertTrue(full.page_registered)
@@ -619,7 +760,8 @@ class WorkspaceViewTests(WorkspaceFixture):
         self.assertEqual(self.ws.active_page().page_id, page.page_id)
 
         pages_after_default = len(self.ws.list_pages())
-        rejected = self.ws.duplicate_page(page.page_id, fail_on_view_limit=True)
+        with mock.patch.object(self.service, "_view_admission", return_value=False):
+            rejected = self.ws.duplicate_page(page.page_id, fail_on_view_limit=True)
         self.assertFalse(rejected.ok)
         self.assertEqual(rejected.code, ErrorCode.VIEW_LIMIT.value)
         self.assertFalse(rejected.page_registered)
@@ -689,7 +831,8 @@ class WorkspaceViewTests(WorkspaceFixture):
         while len(self.ws.list_views()) < MAX_VIEWS:
             self.assertTrue(self.ws.open_empty_view(activate=False).ok)
         overflow_page = self.make_page("test:child", source_id="A", parent_page_id=a1.page_id, title="越界")
-        overflow = self.ws.open_page_in_new_view(overflow_page.page_id, activate=True)
+        with mock.patch.object(self.service, "_view_admission", return_value=False):
+            overflow = self.ws.open_page_in_new_view(overflow_page.page_id, activate=True)
         self.assertFalse(overflow.ok)
         self.assertEqual(overflow.code, ErrorCode.VIEW_LIMIT.value)
         self.assertFalse(overflow.view_opened)
@@ -821,6 +964,217 @@ class WorkspaceViewTests(WorkspaceFixture):
         self.assertIn(EVENT_WORKSPACE_PAGE_DELETED, topics)
 
 
+class WorkspaceAdmissionTests(WorkspaceFixture):
+    def test_retracting_unfocused_background_pages_preserves_no_focus(self):
+        self.add_source("A")
+        self.make_page(open_view=True, activate=False)
+        self.assertTrue(self.ws.open_empty_view(activate=False).ok)
+        before = tuple(self.ws.list_views())
+        self.assertFalse(any(v.is_focused for v in before))
+        during = self.make_page("test:child", open_view=True, activate=False)
+        with mock.patch.object(self.service, "_view_admission", return_value=False):
+            failed = self.ws.create_page("test:child", source_id="A", open_view=True, activate=False)
+        self.assertEqual(failed.code, "view_limit")
+        self.assertTrue(failed.page_registered)
+        self.assertTrue(self.ws.close_view(during.view_id).ok)
+        for pid in (failed.page_id, during.page_id):
+            receipt = self.ws.delete_page(pid)
+            self.assertTrue(receipt.ok, receipt.message)
+            self.assertFalse(receipt.focused)
+            self.assertEqual(tuple(self.ws.list_views()), before)
+        for activate in (False, True):
+            self.add_source("temporary", activate=activate)
+            self.assertTrue(self.ws.unregister_source("temporary").ok)
+            self.assertEqual(tuple(self.ws.list_views()), before)
+        self.assertIsNone(self.ws.active_page())
+        self.assertIsNone(self.service.current_page())
+        self.assertFalse(self.kernel.events(EVENT_WORKSPACE_FOCUS_CHANGED))
+
+    @unittest.skipUnless(os.name == "nt", "Windows GlobalMemoryStatusEx")
+    def test_memory_query_isolated_from_shared_ctypes_signature(self):
+        import ctypes
+        from bandscope.builtin.workspace import admission
+
+        # 独立加载器模拟另一模块给同名函数设置了自身的结构体指针签名。
+        loader = ctypes.LibraryLoader(ctypes.WinDLL)
+        shared = loader.kernel32.GlobalMemoryStatusEx
+        shared.argtypes = [ctypes.POINTER(ctypes.c_ubyte)]
+        with mock.patch.object(ctypes, "windll", loader):
+            available = admission._available_memory_bytes()
+        self.assertIsInstance(available, int)
+        self.assertGreaterEqual(available, 0)
+        self.assertEqual(shared.argtypes, [ctypes.POINTER(ctypes.c_ubyte)])
+
+    def test_memory_render_load_and_surface_cost_change_admission(self):
+        from bandscope.builtin.workspace import admission
+
+        self.add_source("A")
+        page = self.make_page()
+        with mock.patch.object(admission, "_available_memory_bytes", return_value=0) as memory:
+            self.assertEqual(self.ws.open_empty_view().code, "view_limit")
+            memory.return_value = 192 * 1024 ** 2
+            blank = self.ws.open_empty_view()
+            self.assertTrue(blank.ok, blank.message)
+            with mock.patch.object(self.src, "surface_kind", "3d"):
+                self.assertEqual(self.ws.activate_page(page.page_id).code, "view_limit")
+            self.assertIsNone(self.ws.list_views()[0].page_id)
+            first = self.ws.activate_page(page.page_id)
+            self.assertTrue(first.ok, first.message)
+            self.assertEqual(first.view_id, blank.view_id)
+            for _ in range(5):
+                copy = self.ws.duplicate_page(page.page_id)
+                self.assertTrue(copy.ok, copy.message)
+            denied = self.ws.duplicate_page(page.page_id, fail_on_view_limit=True)
+            self.assertEqual(denied.code, "view_limit")
+            self.assertFalse(denied.page_registered)
+            memory.return_value = 2 * 1024 ** 3
+            self.assertTrue(self.ws.duplicate_page(page.page_id, fail_on_view_limit=True).ok)
+            self.assertGreater(len(self.ws.list_views()), MAX_VIEWS)
+            memory.return_value = 0
+            self.assertTrue(self.ws.activate_view(first.view_id).ok)
+            self.assertTrue(self.ws.close_view(first.view_id).ok)
+
+    def test_denied_bind_and_switch_do_not_replace_active_view_or_source(self):
+        self.add_source("A")
+        self.add_source("B")
+        first = self.make_page(source_id="A", open_view=True, activate=True)
+        other = self.make_page(source_id="B")
+        empty = self.ws.open_empty_view(activate=False)
+        before = tuple(self.ws.list_views())
+        canvas = self.env.canvas
+        original = canvas.attached[first.view_id][1]
+        with mock.patch.object(self.service, "_view_admission", return_value=False) as guard:
+            for receipt in (
+                self.ws.attach_page_to_view(empty.view_id, other.page_id),
+                self.ws.activate_page(other.page_id),
+                self.ws.switch_source("B"),
+                self.ws.duplicate_page(first.page_id, open_view=False, activate=True, fail_on_view_limit=True),
+            ):
+                self.assertFalse(receipt.ok)
+                self.assertEqual(receipt.code, "view_limit")
+                self.assertFalse(receipt.page_registered or receipt.focused or receipt.view_opened)
+            for target in (empty.view_id, first.view_id):
+                created = self.ws.create_page("test:source", source_id="A", target_view_id=target, activate=True)
+                self.assertEqual(created.code, "view_limit")
+                self.assertTrue(created.page_registered)
+                self.assertIsNotNone(self.ws.get_page(created.page_id))
+            self.assertEqual(guard.call_count, 6)
+            self.assertEqual(guard.call_args_list[0].args[0]["view_id"], empty.view_id)
+            self.assertTrue(all(c.args[0]["operation"] == "bind_page" for c in guard.call_args_list))
+            guard.reset_mock()
+            self.assertTrue(self.ws.open_page_in_new_view(first.page_id).ok)
+            self.assertTrue(self.ws.attach_page_to_view(empty.view_id, first.page_id).ok)
+            guard.assert_not_called()
+        self.assertEqual(self.ws.active_source_id(), "A")
+        self.assertEqual(self.ws.active_page().page_id, first.page_id)
+        self.assertEqual(tuple(self.ws.list_views()), before)
+        self.assertIs(canvas.attached[first.view_id][1], original)
+        self.assertEqual(canvas.detach_calls, [])
+
+    def test_activating_without_focus_never_evicts_the_first_slot(self):
+        self.add_source("A")
+        for _ in range(MAX_VIEWS + 2):
+            self.assertTrue(self.ws.open_empty_view(activate=False).ok)
+        page = self.make_page()
+        before = tuple(self.ws.list_views())
+        with mock.patch.object(self.service, "_view_admission", return_value=False):
+            self.assertEqual(self.ws.activate_page(page.page_id).code, "view_limit")
+        self.assertEqual(tuple(self.ws.list_views()), before)
+        activated = self.ws.activate_page(page.page_id)
+        self.assertTrue(activated.view_opened, activated.message)
+        self.assertEqual(tuple(self.ws.list_views())[:-1], before)
+
+    def test_partial_mounts_are_detached_without_open_or_focus_events(self):
+        self.add_source("A")
+        first = self.make_page(open_view=True, activate=True)
+        canvas = self.env.canvas
+        attach = canvas.attach_view
+
+        def no_controller(*args):
+            attach(*args)
+            return None
+
+        cases = (
+            mock.patch.object(canvas, "attach_view", side_effect=no_controller),
+            mock.patch.object(canvas, "attached_views", return_value=(first.view_id,)),
+            mock.patch.object(self.service, "_resolve_canvas", return_value=None),
+        )
+        for context in cases:
+            with context:
+                failed = self.ws.duplicate_page(first.page_id)
+            self.assertFalse(failed.ok)
+            self.assertEqual(failed.code, "surface_unavailable")
+            self.assertTrue(failed.page_registered)
+            self.assertFalse(failed.view_opened or failed.focused)
+            self.assertIsNone(failed.view_id)
+            self.assertEqual(canvas.attached_views(), (first.view_id,))
+            self.assertEqual(len(self.ws.list_views()), 1)
+            self.assertEqual(self.ws.active_page().page_id, first.page_id)
+            self.assertEqual(len(self.kernel.events(EVENT_WORKSPACE_VIEW_OPENED)), 1)
+            self.assertEqual(len(self.kernel.events(EVENT_WORKSPACE_FOCUS_CHANGED)), 1)
+            self.assertTrue(self.service.health_check())
+
+    def test_memory_exhaustion_after_precheck_keeps_registered_page(self):
+        self.add_source("A")
+        first = self.make_page(open_view=True, activate=True)
+        with mock.patch.object(self.service, "_view_admission", return_value=True) as guard, mock.patch.object(
+            self.env.canvas, "attach_view", side_effect=MemoryError("合成缓冲分配失败")
+        ):
+            receipt = self.ws.duplicate_page(first.page_id, fail_on_view_limit=True)
+        guard.assert_called_once()
+        self.assertEqual(guard.call_args.args[0]["page_id"], first.page_id)
+        self.assertFalse(receipt.ok)
+        self.assertEqual(receipt.code, "view_limit")
+        self.assertTrue(receipt.page_registered)
+        self.assertFalse(receipt.view_opened)
+        self.assertIsNotNone(self.ws.get_page(receipt.page_id))
+        self.assertEqual(self.env.canvas.attached_views(), (first.view_id,))
+        self.assertTrue(self.ws.open_page_in_new_view(receipt.page_id).ok)
+
+    def test_failed_rebind_rolls_back_view_state_and_empty_slot(self):
+        self.add_source("A")
+        first = self.make_page(open_view=True, activate=True)
+        empty = self.ws.open_empty_view(activate=False)
+        other = self.make_page()
+        before = tuple(self.ws.list_views())
+        canvas = self.env.canvas
+        canvas.attached[first.view_id][1].view_state = {"camera": [1, 2, 3]}
+        attach = canvas.attach_view
+
+        def fail_after_registration(view_id, page, parent):
+            ctrl = attach(view_id, page, parent)
+            if page.page_id == other.page_id:
+                raise RuntimeError("合成首帧故障")
+            return ctrl
+
+        with mock.patch.object(canvas, "attach_view", side_effect=fail_after_registration):
+            for vid in (first.view_id, empty.view_id):
+                rejected = self.ws.attach_page_to_view(vid, other.page_id)
+                self.assertFalse(rejected.ok)
+                self.assertIn("合成首帧故障", rejected.message)
+                self.assertEqual(rejected.code, "surface_unavailable")
+                self.assertEqual(tuple(self.ws.list_views()), before)
+                self.assertEqual(canvas.attached_views(), (first.view_id,))
+                self.assertEqual(canvas.attached[first.view_id][0].page_id, first.page_id)
+                self.assertEqual(canvas.attached[first.view_id][1].view_state, {"camera": [1, 2, 3]})
+        self.assertTrue(self.ws.attach_page_to_view(empty.view_id, other.page_id).ok)
+        self.assertTrue(self.service.health_check())
+
+    def test_reactivate_lost_canvas_requires_admission_and_real_remount(self):
+        self.add_source("A")
+        first = self.make_page(open_view=True, activate=True)
+        self.env.canvas.detach_view(first.view_id, reason="render_failed")
+        with mock.patch.object(self.service, "_view_admission", return_value=False):
+            denied = self.ws.activate_view(first.view_id)
+        self.assertEqual(denied.code, "view_limit")
+        self.assertFalse(self.env.canvas.attached_views())
+        retry = self.ws.open_page_in_new_view(first.page_id)
+        self.assertTrue(retry.ok, retry.message)
+        self.assertFalse(retry.view_opened)
+        self.assertEqual(self.env.canvas.attached_views(), (first.view_id,))
+        self.assertEqual(len(self.ws.list_views()), 1)
+
+
 class WorkspaceAutoTitleTests(WorkspaceFixture):
     def test_create_duplicate_and_group_copy_register_auto_titles(self):
         self.add_source("A")
@@ -918,7 +1272,7 @@ class WorkspaceMountReentrancyTests(WorkspaceFixture):
                 else:
                     self.surfaces[str(view_id)] = widget
 
-            def set_zoomed(self, zoomed):
+            def set_zoomed(self, zoomed, *, view_id=None):
                 pass
 
             def update(self):
@@ -935,6 +1289,7 @@ class WorkspaceMountReentrancyTests(WorkspaceFixture):
             def attach_view(self, view_id, page, parent_widget):
                 attach_calls.append(str(view_id))
                 ctrl = super().attach_view(view_id, page, parent_widget)
+                ctrl._widget = mock.Mock()
                 if len(attach_calls) == 1:
                     self._ws_service.update_page_params(
                         page.page_id, {"crop_rect": {"x_low": 1, "x_up": 4}}, recompute=False

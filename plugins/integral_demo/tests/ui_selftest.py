@@ -117,7 +117,8 @@ def run(driver):
     params = result_page.provenance.get("params") or {}
     base = params.get("base_curve") or {}
     assert base.get("x_data") and base.get("y_data") and len(base["x_data"]) == len(base["y_data"]), base
-    assert "积分" in str(result_page.title), result_page.title
+    assert (params.get("plugin_analysis") or {}).get("plugin_id") == PLUGIN_ID
+    assert "integrated along" in base["label"], base["label"]
     assert workspace.active_page().page_id == active_before, "登记结果页抢走了焦点"
     assert len(workspace.list_views()) == views_before, "登记结果页不应打开新视图"
 

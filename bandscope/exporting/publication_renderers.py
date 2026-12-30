@@ -37,8 +37,10 @@ from matplotlib.ticker import MaxNLocator, ScalarFormatter
 from matplotlib.transforms import Affine2D
 import numpy as np
 
-from bandscope.rendering.render_core import VisualEngine, VolumeRenderSession
+from bandscope.rendering.render_core import VisualEngine, VolumeRenderSession, set_volume_rotation
+from bandscope.rendering.rotation_grid import rotation_grid
 from bandscope.rendering.path_slice import axis_edges, display_cmap
+from bandscope.exporting.publication_text import figure_snapshot, label as figure_label, resolve_language
 from bandscope.exporting.publication_models import (
     DRAGGABLE_TEXT_IDS,
     PUB_CURVE_PALETTE,
@@ -701,6 +703,7 @@ def _draw_colorbar(
     title: str,
     style_params: Mapping[str, Any],
     mappable=None,
+    language="en",
 ):
     """在指定 cbar_ax 绘制色条；刻度与冻结的 LUT/norm 严格一致。"""
     ink = style_params.get("ink_color", "#000000")
@@ -736,7 +739,8 @@ def _draw_colorbar(
 
     if tick_mode == "lowhigh":
         ends = [low, high] if high > low else [low]
-        labels = ["Min", "Max"] if high > low else [format_tick_labels([low], low, high)[0][0]]
+        labels = ([figure_label(name, language) for name in ("Min", "Max")]
+                  if high > low else [format_tick_labels([low], low, high)[0][0]])
         colorbar.set_ticks(ends)
         colorbar.set_ticklabels(labels)
     elif tick_mode == "none":
@@ -904,6 +908,7 @@ def _initial_margins(style_params) -> Dict[str, float]:
 def render_path_slice_publication(snapshot, style, overrides, options, dpi: int) -> Figure:
     from bandscope.exporting.publication_models import recommended_path_slice_size_mm
 
+    snapshot = figure_snapshot(snapshot, options.effective_language)
     params = _font_style_params(style, overrides)
     family = "2d"
     if options.height_mm is None and snapshot.payload.get("aspect") is not None:
@@ -994,7 +999,8 @@ def render_path_slice_publication(snapshot, style, overrides, options, dpi: int)
             tick_mode=overrides.get("colorbar_tick_mode", "values"),
             target_ticks=int(overrides.get("colorbar_nticks", params.get("colorbar_ticks", 3))),
             outline=bool(overrides.get("colorbar_outline", params.get("colorbar_outline", False))),
-            title=snapshot.payload.get("intensity_label", "Intensity (a.u.)"),
+            title=snapshot.payload.get("intensity_label", figure_label("Intensity (a.u.)", options.effective_language)),
+            language=options.effective_language,
             style_params=params, mappable=mappable,
         )
     margins = _initial_margins(params)
@@ -1013,12 +1019,15 @@ def render_path_slice_publication(snapshot, style, overrides, options, dpi: int)
 def render_2d(snapshot, style, overrides, options, dpi: int) -> Figure:
     if snapshot.view == "path_slice":
         return render_path_slice_publication(snapshot, style, overrides, options, dpi)
+    snapshot = figure_snapshot(snapshot, options.effective_language)
     params = _font_style_params(style, overrides)
     family = "2d"
     width_mm = float(options.width_mm)
     height_mm = options.resolved_height_mm(family)
 
-    img = np.asarray(snapshot.payload["image"], dtype=np.float64)
+    lattice = rotation_grid(snapshot.payload)
+    img = np.asarray(lattice.samples.T if lattice is not None else snapshot.payload["image"],
+                     dtype=np.float64)
     if img.size == 0 or not np.any(np.isfinite(img)):
         raise RenderError("数据为空或全部无效，不能生成图片。")
     ext = [float(v) for v in snapshot.payload["extent"]]
@@ -1035,6 +1044,14 @@ def render_2d(snapshot, style, overrides, options, dpi: int) -> Figure:
     is_vector = str(getattr(options, "fmt", "png") or "png").strip().lower() in ("pdf", "svg", "ai")
     interpolation, resample = smoothing_2d_params(smoothing_mode, vector_export=is_vector)
     frozen_aspect = snapshot.payload.get("aspect")
+    enhancement = snapshot.payload.get("enhancement")
+    if lattice is not None and enhancement is not None:
+        from bandscope.rendering.local_enhancement import display_rgba
+
+        img = display_rgba(enhancement["color"], enhancement["alpha"], snapshot.cmap_name)
+    flipped = bool(snapshot.payload.get("flip_grid_y"))
+    if flipped:
+        img = np.flipud(img)
     image = ax.imshow(
         img,
         cmap=cmap,
@@ -1046,8 +1063,9 @@ def render_2d(snapshot, style, overrides, options, dpi: int) -> Figure:
         vmin=float(level_info["black_value"]),
         vmax=float(level_info["white_value"]),
     )
-    enhancement = snapshot.payload.get("enhancement")
-    if enhancement is not None and enhancement["active"]:
+    if lattice is not None:
+        lattice.transform_image(image, flipped=flipped, cmap=cmap)
+    elif enhancement is not None and enhancement["active"]:
         # 截图只保留增强后的着色通道。区域轮廓、编号/图例与区域色带都是
         # 主视图的交互提示，不能进入出版图片。
         from bandscope.rendering.local_enhancement import draw_region_layers_2d
@@ -1080,7 +1098,8 @@ def render_2d(snapshot, style, overrides, options, dpi: int) -> Figure:
             outline=bool(overrides.get(
                 "colorbar_outline", params.get("colorbar_outline", False)
             )),
-            title=snapshot.payload.get("intensity_label", "Intensity (a.u.)"),
+            title=snapshot.payload.get("intensity_label", figure_label("Intensity (a.u.)", options.effective_language)),
+            language=options.effective_language,
             style_params=params,
         )
 
@@ -1113,7 +1132,7 @@ def _curve_label_is_meaningful(label: Optional[str]) -> bool:
     return bool(label and str(label).strip())
 
 
-def _render_1d_axes_content(ax, snapshot, params):
+def _render_1d_axes_content(ax, snapshot, params, language="en"):
     """返回是否有图例内容。曲线身份颜色按索引确定映射，样式间不重新分配。"""
     view = snapshot.view
     has_legend = False
@@ -1131,9 +1150,9 @@ def _render_1d_axes_content(ax, snapshot, params):
         for idx, curve in enumerate(snapshot.payload["curves"]):
             x = np.asarray(curve["x"], dtype=np.float64)
             y = np.asarray(curve["y"], dtype=np.float64)
-            label = str(curve.get("label") or f"Curve {idx + 1}")
+            label = str(curve.get("label") or f"{figure_label('Curve', language)} {idx + 1}")
             if idx == 0:
-                label = f"基准 - {label}"
+                label = f"{figure_label('Reference', language)} - {label}"
             color, linestyle, linewidth = _pub_curve_style(idx, idx == 0, params)
             ax.plot(x, y, color=color, linestyle=linestyle, linewidth=linewidth, label=label)
         has_legend = len(snapshot.payload["curves"]) > 1
@@ -1164,7 +1183,33 @@ def _render_1d_axes_content(ax, snapshot, params):
     return has_legend
 
 
+def layout_auto_legend(ax, params, margins, title_plan=None):
+    """Fit an automatic legend using the same collision checks as the curve editor."""
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from bandscope.exporting import publication_renderers
+    from bandscope.exporting.curve_presentation import Figure1DPresentation
+    from bandscope.exporting.curve_renderer import _CurveLayout, _legend
+
+    fig = ax.figure
+    if not hasattr(fig.canvas, "get_renderer"):
+        FigureCanvasAgg(fig)
+    dpi = fig.get_dpi()
+    width, height = fig.get_size_inches() * MM_PER_INCH
+    lines, labels = ax.get_legend_handles_labels()
+    handles = [(str(i), line, label, i) for i, (line, label) in enumerate(zip(lines, labels))]
+    try:
+        fig.set_dpi(LAYOUT_DPI)
+        layout = _CurveLayout(ax, width, height, None, margins, title_plan, publication_renderers, dpi)
+        layout.fit_axes()
+        presentation = Figure1DPresentation(figure={"legend_columns": 2 if len(handles) >= 4 else 1})
+        _legend(layout, presentation, params, handles)
+        return layout.margins, layout.overflow
+    finally:
+        fig.set_dpi(dpi)
+
+
 def render_1d(snapshot, style, overrides, options, dpi: int, *, presentation=None) -> Figure:
+    snapshot = figure_snapshot(snapshot, options.effective_language)
     if presentation is None and snapshot.payload.get("curve_view"):
         from bandscope.exporting.curve_presentation import Figure1DPresentation
         presentation = Figure1DPresentation().for_range(snapshot.payload["curve_view"], "current")
@@ -1179,7 +1224,7 @@ def render_1d(snapshot, style, overrides, options, dpi: int, *, presentation=Non
     fig = _new_figure(width_mm, height_mm, dpi, bool(options.transparent))
     ax = fig.add_axes([0.18, 0.18, 0.68, 0.68])
 
-    has_legend = _render_1d_axes_content(ax, snapshot, params)
+    has_legend = _render_1d_axes_content(ax, snapshot, params, options.effective_language)
     ax.margins(x=0.02, y=0.08)
     # E 轴翻转是画面镜像：只反向显示方向，曲线与坐标保持原始排列。
     flip_axis = snapshot.payload.get("flip_axis")
@@ -1201,7 +1246,8 @@ def render_1d(snapshot, style, overrides, options, dpi: int, *, presentation=Non
     _style_axis_labels(ax, params, xlabel, ylabel)
     _add_panel_label(ax, overrides, params)
 
-    if has_legend:
+    automatic_legend = has_legend and params.get("legend_mode", "best") == "best"
+    if has_legend and not automatic_legend:
         ink = params.get("ink_color", "#000000")
         legend_mode = params.get("legend_mode", "best")
         legend_kwargs = dict(
@@ -1223,9 +1269,12 @@ def render_1d(snapshot, style, overrides, options, dpi: int, *, presentation=Non
 
     margins = _initial_margins(params)
     title_plan = plan_title(snapshot, overrides, params, width_mm)
-    margins, overflow = _fit_layout(
-        fig, ax, None, width_mm, height_mm, margins, None, title_plan=title_plan
-    )
+    if automatic_legend:
+        margins, overflow = layout_auto_legend(ax, params, margins, title_plan)
+    else:
+        margins, overflow = _fit_layout(
+            fig, ax, None, width_mm, height_mm, margins, None, title_plan=title_plan
+        )
     place_title(fig, title_plan, width_mm, height_mm, margins, None, overflow)
     apply_manual_annotation_positions(fig, overrides)
     return fig
@@ -1712,12 +1761,15 @@ def _content_bbox(image, pad_px: int):
 def render_3d(snapshot, style, overrides, options, dpi: int) -> Figure:
     import pyvista as pv  # 延迟导入：模块本身保持轻量可测
 
+    snapshot = figure_snapshot(snapshot, options.effective_language)
     params = _font_style_params(style, overrides)
     family = "3d"
     width_mm = float(options.width_mm)
     height_mm = options.resolved_height_mm(family)
 
-    volume = np.asarray(snapshot.payload["volume"], dtype=np.float32)
+    lattice = rotation_grid(snapshot.payload)
+    volume = np.asarray(lattice.samples if lattice is not None else snapshot.payload["volume"],
+                        dtype=np.float32)
     if volume.size == 0 or not np.any(np.isfinite(volume)):
         raise RenderError("数据为空或全部无效，不能生成图片。")
     level_info = snapshot.payload["level_info"]
@@ -1774,12 +1826,11 @@ def render_3d(snapshot, style, overrides, options, dpi: int) -> Figure:
         has_mask = not np.all(np.isfinite(volume))
         # 与主视图同源：掩膜路径必须零基 extent，否则这一页导出时会踩到同一个
         # 驱动崩溃（见 build_volume_grid）。
-        grid = build_volume_grid(
-            volume.shape,
-            tuple(int(v) for v in snapshot.payload["data_bounds"]),
-            tuple(float(v) for v in snapshot.payload["spacing"]),
-            masked=has_mask,
-        )
+        bounds = tuple(int(v) for v in snapshot.payload["data_bounds"])
+        spacing = tuple(float(v) for v in snapshot.payload["spacing"])
+        if lattice is not None:
+            bounds = lattice.source_bounds(bounds)
+        grid = build_volume_grid(volume.shape, bounds, spacing, masked=has_mask)
         buffer = np.asfortranarray(np.nan_to_num(volume) if has_mask else volume)
         grid.point_data["values"] = buffer.ravel(order="F")
         opacity = mapped_opacity_values(snapshot.payload["opacity_mode"], level_info)
@@ -1795,6 +1846,8 @@ def render_3d(snapshot, style, overrides, options, dpi: int) -> Figure:
             render=False,
         )
         configure_volume_mask(volume_actor, grid, volume)
+        if lattice is not None:
+            set_volume_rotation(volume_actor, lattice.angle, bounds, spacing)
         # 扩展效果：快照里带着已对齐到体素的一维倍率时，走与主视图相同的二分量
         # alpha 通道；没有效果就保持原有单分量渲染，导出与屏幕一致。
         opacity_multiplier = snapshot.payload.get("opacity_multiplier")
@@ -1913,7 +1966,8 @@ def render_3d(snapshot, style, overrides, options, dpi: int) -> Figure:
             tick_mode=overrides.get("colorbar_tick_mode", "values"),
             target_ticks=int(overrides.get("colorbar_nticks", params.get("colorbar_ticks", 3))),
             outline=bool(overrides.get("colorbar_outline", params.get("colorbar_outline", False))),
-            title=snapshot.payload.get("intensity_label", "Intensity (a.u.)"),
+            title=snapshot.payload.get("intensity_label", figure_label("Intensity (a.u.)", options.effective_language)),
+            language=options.effective_language,
             style_params=params,
         )
 
@@ -2029,6 +2083,10 @@ _FAMILY_RENDERERS = {"2d": render_2d, "1d": render_1d, "3d": render_3d}
 
 def render_snapshot(snapshot, style, overrides, options, dpi: Optional[int] = None, *, presentation=None) -> Figure:
     """预览与正式导出共用同一 renderer：仅 dpi 不同。"""
+    if options.language is None:
+        options = options.with_updates(language=resolve_language(
+            restored=getattr(snapshot, "restored_publication", None)
+        ))
     renderer = _FAMILY_RENDERERS.get(snapshot.view_family)
     if renderer is None:
         raise RenderError(f"不支持的视图族：{snapshot.view_family}")

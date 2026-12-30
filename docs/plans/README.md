@@ -2,6 +2,7 @@
 
 本索引只列尚待设计或实施的工作；按任务选择对应计划，不批量读取本目录。
 
+- [BandScope 多智能体并行探索与优化计划](bandscope-parallel-exploration.md)（新总指挥会话入口，含九个专项和子智能体分工）
 - [精简 BandScope Agent 的 Harness](agent-harness-simplification.md)（2026-12-23 · 已实施并随 v2.0.7 发布；本机全量回归 3,371 项、严格架构守护 53 项与工具目录审查通过，真实模型复测与桌面人工视觉验收未执行）
 - [BandScope 插件扩展能力改进计划](plugin-extensibility.md) · [六阶段实施任务与验收](plugin-extensibility.md#bandscope-六阶段实施任务与验收) · [15 个随附插件审计与仓库实施入口](bundled-plugin-extensibility-audit.md)（已实施并随 v2.0.7 发布；真实窗口与人工视觉验收待执行）
 - [BandScope 二维切片悬浮定标工具](slice-calibration-tool.md)（已随 v2.0.5 发布；原生窗口人工视觉验收待执行）

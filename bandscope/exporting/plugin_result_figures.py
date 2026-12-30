@@ -13,6 +13,7 @@ from matplotlib.ticker import MaxNLocator
 import numpy as np
 
 from bandscope.rendering.path_slice import axis_edges
+from bandscope.exporting.publication_text import figure_payload, label as figure_label
 
 #: 与页面曲线配色一致的循环；同一索引在不同样式里仍得到同一种身份色。
 CURVE_PALETTE = ("#1f77b4", "#d62728", "#2ca02c", "#9467bd", "#ff7f0e", "#17becf")
@@ -56,6 +57,7 @@ def _png(builder, *, dpi: int) -> bytes:
 
 def render_curve_group_figure(payload, options, dpi=None) -> Figure:
     """曲线组出版图：全部曲线、各自的标签与图例。"""
+    payload = figure_payload(payload, options.effective_language)
     width, height = options.size_inches("1d")
     figure = Figure(
         figsize=(width, height),
@@ -63,13 +65,14 @@ def render_curve_group_figure(payload, options, dpi=None) -> Figure:
         facecolor="white",
     )
     axes = figure.add_axes([0.18, 0.18, 0.68, 0.64 if payload.get("title") else 0.70])
-    x = np.asarray(payload["x"], dtype=np.float64)
+    shared_x = payload.get("x")
     curves = list(payload.get("curves") or ())
     if not curves:
         raise ValueError("曲线组没有可导出的曲线。")
     for index, curve in enumerate(curves):
+        x = np.asarray(curve.get("x", shared_x), dtype=np.float64)
         y = np.asarray(curve["y"], dtype=np.float64)
-        if x.size != y.size:
+        if x.ndim != 1 or y.ndim != 1 or x.size != y.size or not np.isfinite(x).all():
             raise ValueError("曲线组的坐标与数值点数不一致。")
         axes.plot(
             x,
@@ -77,15 +80,10 @@ def render_curve_group_figure(payload, options, dpi=None) -> Figure:
             color=CURVE_PALETTE[index % len(CURVE_PALETTE)],
             linestyle=CURVE_STYLES[(index // len(CURVE_PALETTE)) % len(CURVE_STYLES)],
             linewidth=0.8,
-            label=str(curve.get("label") or f"Curve {index + 1}"),
+            label=str(curve.get("label") or f"{figure_label('Curve', options.effective_language)} {index + 1}"),
         )
     _style_axes(axes, payload.get("xlabel", ""), payload.get("ylabel", ""))
     axes.margins(x=0.02, y=0.08)
-    if len(curves) > 1:
-        legend = axes.legend(frameon=False, fontsize=LEGEND_SIZE)
-        if legend is not None:
-            for text in legend.get_texts():
-                text.set_fontfamily(FONT_FAMILY)
     if payload.get("title"):
         axes.set_title(
             str(payload["title"]),
@@ -93,11 +91,19 @@ def render_curve_group_figure(payload, options, dpi=None) -> Figure:
             fontfamily=FONT_FAMILY,
             pad=TITLE_PAD,
         )
+    if len(curves) > 1:
+        from .publication_renderers import MM_PER_INCH, layout_auto_legend
+
+        bounds = axes.get_position()
+        margins = dict(left=bounds.x0 * width * MM_PER_INCH, right=(1-bounds.x1) * width * MM_PER_INCH,
+                       bottom=bounds.y0 * height * MM_PER_INCH, top=(1-bounds.y1) * height * MM_PER_INCH)
+        layout_auto_legend(axes, dict(font_family=FONT_FAMILY, legend_size=LEGEND_SIZE), margins)
     return figure
 
 
 def render_map_figure(payload, options, dpi=None) -> Figure:
     """二维结果出版图：自己的坐标轴、轴名与色条（物理量及其单位）。"""
+    payload = figure_payload(payload, options.effective_language)
     x = np.asarray(payload["x"], dtype=np.float64)
     y = np.asarray(payload["y"], dtype=np.float64)
     data = np.asarray(payload["data"], dtype=np.float64)

@@ -24,6 +24,8 @@ from PyQt5.QtWidgets import (
 )
 
 import bandscope.ui.theme as theme
+from bandscope.core import i18n
+from bandscope.ui import i18n as language_ui
 from bandscope.builtin.shell.topics import (
     EVENT_DATA_COMPUTE_BACKEND_CHANGED,
     EVENT_SHELL_WINDOW_CLOSING,
@@ -42,6 +44,7 @@ from bandscope.contracts.services import (
     EVENT_KERNEL_PLUGIN_DEACTIVATED,
     EVENT_KERNEL_PLUGIN_RELOADED,
     EVENT_SHELL_THEME_CHANGED,
+    EVENT_SHELL_LANGUAGE_CHANGED,
     EVENT_WORKSPACE_FOCUS_CHANGED,
     EVENT_WORKSPACE_PAGE_CREATED,
     EVENT_WORKSPACE_PAGE_DELETED,
@@ -177,6 +180,7 @@ class ShellService:
         self._commands: Dict[str, _Command] = {}
         self._shortcuts: Dict[str, Any] = {}
         self._theme = self._safe_theme_name()
+        language_ui.install()
         self._context_override: Optional[WorkspaceContext] = None
         self._provider_adapter: Any = None
         self._plugin_admin: Any = None
@@ -422,6 +426,39 @@ class ShellService:
         switch.theme_requested.connect(self.set_theme)
         self._theme_switches.append(switch)
         return switch
+
+    def make_language_button(self, parent):
+        from bandscope.builtin.shell.language import LanguageButton
+        return LanguageButton(parent, self.set_language)
+
+    def make_language_page(self, parent):
+        from bandscope.builtin.shell.language import LanguagePage
+        return LanguagePage(parent, self.set_language, self.set_publication_language)
+
+    def _save_language(self, key, value):
+        store = getattr(QApplication.instance(), "_bs_language_store", None)
+        if store is None:
+            store = self._ctx.settings_store()
+        store.set(key, value)
+
+    def set_language(self, preference):
+        if preference == i18n.language_preference():
+            return
+        previous = i18n.current_language()
+        i18n.set_language(preference)
+        self._save_language("language", preference)
+        language_ui.refresh_windows()
+        if i18n.current_language() != previous:
+            self._publish(EVENT_SHELL_LANGUAGE_CHANGED, {
+                "language": i18n.current_language(), "previous": previous,
+                "preference": preference,
+            })
+
+    def set_publication_language(self, code):
+        if code == i18n.publication_language():
+            return
+        i18n.set_publication_language(code)
+        self._save_language("publication", code)
 
     def make_settings_button(self, parent: Optional[QWidget], _ctx: Any) -> QWidget:
         from PyQt5.QtCore import QSize
@@ -713,6 +750,9 @@ class ShellService:
                 "unknown_command",
                 f"未注册的命令：{command_id}",
             )
+        access = self._get_service("kernel.action_access")
+        if access is not None and not access.allows_command(entry.owner_plugin_id, command_id):
+            return CommandReceipt(False, ErrorCode.NOT_AUTHORIZED.value, "此入口无权执行该命令。")
         if entry.when is not None and not entry.when.matches(self.workspace_context()):
             return CommandReceipt(
                 False,
@@ -1373,7 +1413,7 @@ class ShellService:
     def status_snapshot(self) -> Dict[str, Any]:
         ctx = self.workspace_context()
         self._ensure_status_monitor(ctx)
-        page_title = "未加载数据"
+        page_title = language_ui.display_text("未加载数据")
         workspace = self._get_service(CORE_WORKSPACE)
         page = None
         page_id = str(ctx.page_id or "")
@@ -1392,7 +1432,7 @@ class ShellService:
         source = self._active_source_record(ctx)
         alias = str(getattr(source, "display_name", "") or "").strip() if source is not None else ""
         if alias:
-            parts.append(f"数据源: {alias}")
+            parts.append(i18n.tr("数据源: {name}", name=alias))
         try:
             shape = tuple(int(size) for size in (getattr(source, "shape", ()) or ())) if source is not None else ()
         except Exception:
@@ -1401,7 +1441,7 @@ class ShellService:
             parts.append("×".join(str(size) for size in shape))
         backend = self._current_compute_backend()
         if backend and (parts or ctx.has_source):
-            parts.append(f"{backend}计算")
+            parts.append(i18n.tr("{backend}计算", backend=backend))
         return {
             "view_kind": ctx.view_kind,
             "page_title": page_title,

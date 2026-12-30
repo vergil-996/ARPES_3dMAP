@@ -1660,6 +1660,14 @@ class PluginManager:
         else:
             status_text = "已停用"
         settings_pages = manifest.contributes.settings_pages if manifest is not None else ()
+        localized = {}
+        if manifest is not None and not error:
+            from bandscope.core.i18n import LANGUAGES, read_catalog
+            for code in LANGUAGES:
+                strings = read_catalog(self._store.entry_path(entry) / "i18n", code)
+                if strings:
+                    localized[code] = {"name": strings.get("plugin.name", ""),
+                                       "notes": strings.get("plugin.description", "")}
         source_label = ""
         if entry.source:
             try:
@@ -1676,6 +1684,7 @@ class PluginManager:
             "status_text": status_text,
             "origin": entry.origin,
             "description": manifest.description if manifest is not None else "",
+            "localized": localized,
             "location": str(self._store.entry_path(entry)),
             "settings_page_id": settings_pages[0] if settings_pages else "",
             "error": error,
@@ -1819,6 +1828,8 @@ class PluginManager:
                     "name": info.name,
                     "path": str(info.path),
                     "status": status,
+                    "version": info.version,
+                    "digest": info.digest if info.complete else "",
                 }
             )
         return items
@@ -1841,6 +1852,32 @@ class PluginManager:
                 "digest": imported.digest,
             },
         )
+
+    def handoff_project(self, plugin_id: str, digest: str) -> Dict[str, Any]:
+        """仅从管理器工程根复制已确认的副本，不接受外部目录。"""
+        provider = self._runtime.services.owner_of("core.agent")
+        agent = self._runtime.active_instance(provider) if provider == "builtin.agent" else None
+        if not agent:
+            return failure_receipt(ErrorCode.INPUT_UNAVAILABLE, "内置助手未启用，工程仍在制作目录。")
+        try:
+            source = self._projects.get(plugin_id)
+            if not source.complete or not digest or digest != source.digest:
+                return failure_receipt("conflict", "工程不完整或已改变，请刷新后重新选择。")
+            target = projects_module.ProjectStore(agent.data_dir / "projects", app_version=self.app_version)
+            if target.exists(plugin_id):
+                previous = target.get(plugin_id)
+                if previous.digest != digest:
+                    return failure_receipt("conflict", "助手中有另一份同名工程。已保留两份内容，未覆盖。")
+                return ok_receipt("助手中已有相同的副本。", result={"plugin_id": plugin_id, "digest": digest})
+            copied = target.import_folder(source.path, plugin_id=plugin_id, expected_digest=digest)
+            if copied.digest != digest:
+                return failure_receipt("conflict", "复制后内容已改变，请检查助手中的副本。")
+        except projects_module.ProjectError as exc:
+            return failure_receipt(exc.code, exc.message)
+        except OSError as exc:
+            return failure_receipt(ErrorCode.INPUT_UNAVAILABLE, f"未能交给助手：{exc}")
+        return ok_receipt(f"已复制「{source.name}」到助手。可在对话中说明想做的修改。",
+                          result={"plugin_id": plugin_id, "digest": digest, "version": source.version})
 
     def open_projects_directory(self) -> Dict[str, Any]:
         root = self._projects.root
@@ -2029,6 +2066,12 @@ class KernelPluginAdminService:
     def import_project_folder(self, directory: str) -> Dict[str, Any]:
         self._ensure_authorized()
         return self._manager().import_project_folder(str(directory))
+
+    def handoff_project(self, plugin_id: str, digest: str) -> Dict[str, Any]:
+        self._ensure_authorized()
+        if self._runtime.action_access.channel() != "manual":
+            raise NotAuthorizedError("仅允许从插件管理器手动交给助手。")
+        return self._manager().handoff_project(plugin_id, digest)
 
     def open_projects_directory(self) -> Dict[str, Any]:
         self._ensure_authorized()

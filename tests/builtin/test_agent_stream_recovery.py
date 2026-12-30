@@ -7,7 +7,9 @@ import os
 import tempfile
 import time
 import unittest
+from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("MPLBACKEND", "Agg")
@@ -26,6 +28,7 @@ from bandscope.builtin.agent.deepseek import (
     Turn,
     estimate_tokens,
 )
+from bandscope.builtin.agent.recovery import claims_project_instance
 from bandscope.builtin.agent.skills import SkillStore
 from bandscope.builtin.agent.tools import Rejected, Tool
 from bandscope.kernel.lifecycle import KernelRuntime
@@ -77,6 +80,157 @@ class TurnRecoveryTests(unittest.TestCase):
 
     def exchange(self, turn, transport):
         return turn.receive(turn.request(transport=transport))
+
+    def test_only_affirmative_instance_claims_in_prose(self):
+        for statement in ("当前窗口和已安装版里看到的仍是旧文案。", "当前运行版本仍是原版本。",
+                          "主程序里已安装或正在使用的版本不受影响。",
+                          "主程序里的运行版本不受影响。", "在用版本仍保持原样。",
+                          "所以当前窗口里运行的插件不受影响。", "当前窗口里运行的版本不受影响。",
+                          "所以当前窗口里运行的仍是原来的版本。", "界面上的运行效果不变。"):
+            self.assertTrue(claims_project_instance(statement), statement)
+        for statement in ("未做试用或安装。", "没有已安装版。", "当前窗口没有在运行的版本。",
+                          "若已安装，当前运行版本仍是旧版。", "没有重新加载。", "不影响插件行为。",
+                          "写入了「当前运行版本仍是旧版」。", "示例：```\n当前运行版本仍是旧版\n```",
+                          "无法确认当前窗口里运行的版本是否受影响。", "是否当前使用的版本不受影响？",
+                          "已安装的其他插件不受影响。", "没有运行版本是正常的。"):
+            self.assertFalse(claims_project_instance(statement), statement)
+
+    def _edited_project(self, state, current="draft", *, relaunch=False):
+        tool = Tool("edit_project_file", {"project_id": {"type": "string"}}, ("project_id",))
+        turn = Turn(self.settings, {"edit_project_file": tool, "load_project": self.tool()}, "补说明",
+                    focus={"work_mode": "authoring", "project_id": "original"})
+        session = SimpleNamespace(confirm_no_instance=lambda pid: pid == current)
+        turn.receive(reply(calls=[call("edit", "edit_project_file", {"project_id": "original"})]))
+        turn.settle(*turn.hold_batch()[0], {"ok": True, "project_id": "draft",
+                                           "project_state": state}, session=session)
+        if relaunch:
+            turn.receive(reply(calls=[call("load", "load_project", {"text": "draft"})]))
+            turn.settle(*turn.hold_batch()[0], {"ok": True}, session=session)
+        return turn
+
+    def test_edit_recheck_uses_bound_draft_no_more_tools_or_writes(self):
+        turn = self._edited_project({"installed": False, "trial_active": False})
+        transport, seen = self.script([reply("当前运行版本仍是原版本。"), reply("只编辑了说明。")])
+        self.assertIsNone(self.exchange(turn, transport))
+        self.assertTrue(turn.report()["project_review"])
+        self.assertEqual(self.exchange(turn, transport), "只编辑了说明。")
+        self.assertNotIn("tools", seen[-1])
+        self.assertNotIn("当前运行版本仍是原版本", json.dumps(seen[-1], ensure_ascii=False))
+        self.assertEqual(len([m for m in turn.messages if m["role"] == "tool"]), 1)
+
+    def test_edit_recheck_skips_unknown_loaded_installed_rebound_and_new_trial(self):
+        for state, current, relaunch in (
+            (None, "draft", False), ({"installed": None, "trial_active": False}, "draft", False),
+            ({"installed": False, "trial_active": True}, "draft", False),
+            ({"installed": True, "trial_active": False}, "draft", False),
+            ({"installed": False, "trial_active": False}, "other", False),
+            ({"installed": False, "trial_active": False}, "draft", True),
+        ):
+            turn = self._edited_project(state, current, relaunch=relaunch)
+            text = "当前运行版本仍是原版本。"
+            self.assertEqual(turn.receive(reply(text)), text)
+            self.assertFalse(turn.project_review)
+
+    def test_edit_recheck_cannot_repeat_or_dispatch_another_tool(self):
+        text = "当前窗口里运行的插件不受影响。"
+        for response, code in ((reply(text), "incomplete_response"),
+                               (reply(finish="length"), "incomplete_response"),
+                               (reply(calls=[call("again", "edit_project_file")]), "unexpected_tools")):
+            turn = self._edited_project({"installed": False, "trial_active": False})
+            self.assertIsNone(turn.receive(reply(text)))
+            with self.assertRaises(Rejected) as failure:
+                turn.receive(response)
+            self.assertEqual(failure.exception.code, code)
+            self.assertFalse(turn.pending)
+
+    def test_authoring_empty_length_retries_one_action_with_same_limits_and_history(self):
+        menu = {"write_project_file": self.tool()}
+        caps = Settings(key="", model="deepseek-flash").resolved_capabilities()
+        settings = Settings(key="", endpoint="http://localhost", model="deepseek-flash", capabilities=caps)
+        turn = Turn(settings, menu, "补全已选文件", steps=3, effort="high", instruction="原有限制",
+                    focus={"work_mode":"authoring", "project_id":"existing"})
+        broken = reply(calls=[call("unfinished", "write_project_file", raw='{"text":')], finish="length")
+        blank = reply(finish="length", usage={"prompt_tokens":100, "completion_tokens":8192, "total_tokens":8292})
+        blank["choices"][0]["message"]["reasoning_content"] = "test-marker-not-to-replay"
+        transport, seen = self.script([blank, broken, reply("仅说明，未写入")])
+        for _ in range(2):
+            self.assertIsNone(self.exchange(turn, transport))
+            self.assertFalse(turn.pending)
+            self.assertEqual(turn.messages[1:], [{"role":"user", "content":"补全已选文件"}])
+            self.assertEqual(turn.report()["tools"], list(menu))
+        self.assertEqual(self.exchange(turn, transport), "仅说明，未写入")
+        self.assertNotIn("test-marker-not-to-replay", json.dumps(seen))
+        self.assertIn("第一步单独写完整 plugin.json", seen[1]["messages"][0]["content"])
+        self.assertIn("已有工程不要另建", seen[1]["messages"][0]["content"])
+        self.assertIn("多次达到输出上限", seen[2]["messages"][0]["content"])
+        self.assertTrue(all(b["tools"] == seen[0]["tools"] for b in seen))
+        self.assertTrue(all(b["reasoning_effort"] == "high" for b in seen))
+        self.assertEqual(turn.messages[0], seen[0]["messages"][0])
+        self.assertEqual(turn.report()["authoring_retries"], 2)
+        self.assertGreaterEqual(turn.tokens, 8292)
+        self.assertEqual(turn.remaining, 0)
+
+    def test_m4_max_learns_space_from_real_truncations_only_for_this_authoring_turn(self):
+        settings = Settings(key="", endpoint="https://api.minimax.cn/v1", model="MiniMax-M4")
+        menu = {"write_project_file": self.tool()}
+        focus = {"work_mode": "authoring"}
+        turn = Turn(settings, menu, "补全模块", effort="max", focus=focus, steps=4)
+        transport, seen = self.script([reply(finish="length")] * 3 + [reply("说明")])
+        for _ in range(3):
+            self.assertIsNone(self.exchange(turn, transport))
+            self.assertFalse(turn.pending)
+        self.assertEqual(self.exchange(turn, transport), "说明")
+        self.assertEqual([item["max_tokens"] for item in seen], [8192, 16384, 32768, 32768])
+        self.assertEqual([item["reasoning_effort"] for item in seen], ["max"] * 4)
+        self.assertEqual(turn.remaining, 0)
+        self.assertEqual(turn.turn_continuations, 3)
+        turn.reconfigure("只读", {}, focus={"work_mode": "analysis"})
+        self.assertEqual(turn._output_room(), OUTPUT_TOKENS)
+        other = Turn(settings, menu, "新任务", effort="max", focus=focus)
+        self.assertEqual(other._output_room(), OUTPUT_TOKENS)
+
+    def test_m4_recovery_respects_user_limits_effort_model_and_mode(self):
+        settings = Settings(key="", endpoint="https://api.minimax.io/v1", model="MiniMax-M4")
+        caps = settings.resolved_capabilities()
+        menu = {"write_project_file": self.tool()}
+        for mode, tools, endpoint, effort, cap in (
+            ("authoring", menu, settings.endpoint, "max", 4096),
+            ("authoring", menu, settings.endpoint, "max", 8192),
+            ("authoring", menu, settings.endpoint, "high", None),
+            ("analysis", menu, settings.endpoint, "max", None),
+            ("authoring", {}, settings.endpoint, "max", None),
+            ("authoring", menu, "http://localhost", "max", None),
+        ):
+            with self.subTest(mode=mode, tools=bool(tools), endpoint=endpoint, effort=effort, cap=cap):
+                profile = replace(settings, endpoint=endpoint, capabilities=replace(caps, max_output_tokens=cap))
+                turn = Turn(profile, tools, "编辑", effort=effort, focus={"work_mode": mode})
+                transport, seen = self.script([reply("前半句", finish="length"), reply("后半句")])
+                self.exchange(turn, transport)
+                self.exchange(turn, transport)
+                self.assertEqual([item["max_tokens"] for item in seen], [cap or OUTPUT_TOKENS] * 2)
+        for limits in ({"budget": 12000}, {"context": 12000}):
+            with self.subTest(limits=limits):
+                turn = Turn(settings, menu, "编辑", effort="max", focus={"work_mode": "authoring"}, **limits)
+                transport, seen = self.script([reply(finish="length"), reply("说明")])
+                self.exchange(turn, transport)
+                room = 12000 - turn._size(tools_payload=turn._tools_payload())
+                if "budget" in limits:
+                    room -= turn.tokens
+                self.exchange(turn, transport)
+                self.assertEqual(seen[1]["max_tokens"], room)
+                self.assertLess(room, 16384)
+
+    def test_authoring_truncated_visible_text_and_completed_calls_keep_normal_recovery(self):
+        menu = {"write_project_file": self.tool()}
+        for response in (reply("已列出第一部分", finish="length"),
+                         reply(calls=[call("ok", "write_project_file", {"text":"one"})], finish="length")):
+            turn = Turn(self.settings, menu, "处理工程", focus={"work_mode":"authoring"})
+            self.assertIsNone(turn.receive(response))
+            self.assertEqual(turn.report()["authoring_retries"], 0)
+            if response["choices"][0]["message"].get("tool_calls"):
+                self.assertEqual(len(turn.pending), 1)
+            else:
+                self.assertEqual(turn.messages[-1]["content"], CONTINUATION_PROMPT)
 
     def test_truncated_text_reply_continues_in_same_turn(self):
         turn = Turn(self.settings, {}, "go")
@@ -225,6 +379,8 @@ class TurnRecoveryTests(unittest.TestCase):
         self.assertIn("续写", message)
         self.assertEqual(len(seen), MAX_CONTINUATIONS + 1)
         self.assertEqual(turn.requests[-1]["error"], "incomplete_response")
+        self.assertEqual(turn.requests[-1]["completion_tokens"], 8)
+        self.assertEqual(sum(row["total_tokens"] for row in turn.requests), turn.tokens)
 
     def test_content_filter_is_hard_rejected_without_continuation(self):
         turn = Turn(self.settings, {}, "go")

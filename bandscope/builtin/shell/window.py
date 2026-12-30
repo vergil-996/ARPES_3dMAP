@@ -115,7 +115,7 @@ class ShellWindow(QMainWindow):
         brand_col.setSpacing(0)
         self._brand_title = QLabel(APP_NAME, self.top_toolbar_frame)
         self._brand_title.setObjectName("shell_brand_title")
-        self._brand_caption = QLabel("ANALYSIS WORKSPACE", self.top_toolbar_frame)
+        self._brand_caption = QLabel("分析工作区", self.top_toolbar_frame)
         self._brand_caption.setObjectName("shell_brand_caption")
         brand_col.addWidget(self._brand_title)
         brand_col.addWidget(self._brand_caption)
@@ -218,10 +218,12 @@ class ShellWindow(QMainWindow):
         self.status_lock_label.setObjectName("shell_status_lock")
         self.status_page_label = QLabel("未加载数据", self.status_bar_frame)
         self.status_page_label.setObjectName("shell_status_page")
+        self.status_page_label.setProperty("i18nSkip", True)
         self.status_cursor_label = QLabel("", self.status_bar_frame)
         self.status_cursor_label.setObjectName("shell_status_cursor")
         self.status_info_label = QLabel("", self.status_bar_frame)
         self.status_info_label.setObjectName("shell_status_info")
+        self.status_info_label.setProperty("i18nSkip", True)
         self.status_version_label = QLabel(f"v{APP_VERSION}", self.status_bar_frame)
         self.status_version_label.setObjectName("shell_status_version")
         # 兼容 1.x 状态栏属性名（测试/诊断脚本常按这些名字查询）。
@@ -577,6 +579,10 @@ class ShellWindow(QMainWindow):
     def refresh_status(self) -> None:
         self._sync_status_summary()
 
+    def retranslate_ui(self):
+        self.refresh_status()
+        self.update()
+
     def _sync_status_summary(self) -> None:
         bridge = window_host_bridge(self)
         snapshot: Dict[str, Any] = {}
@@ -590,18 +596,19 @@ class ShellWindow(QMainWindow):
         self._apply_status_snapshot(snapshot)
 
     def _apply_status_snapshot(self, snapshot: Mapping[str, Any]) -> None:
+        from bandscope.ui.i18n import display_text
         page_title = str(snapshot.get("page_title") or "未加载数据")
         self.status_page_label.setText(page_title)
 
         locked = bool(snapshot.get("locked", False))
         if locked:
-            self.status_lock_label.setText("● 区间已锁定")
+            self.status_lock_label.setText(display_text("● 区间已锁定"))
             theme.set_stylesheet_if_changed(
                 self.status_lock_label,
                 f"color: {theme.SUCCESS}; font-size: 10px; background: transparent;",
             )
         else:
-            self.status_lock_label.setText("● 区间未锁定")
+            self.status_lock_label.setText(display_text("● 区间未锁定"))
             theme.set_stylesheet_if_changed(
                 self.status_lock_label,
                 f"color: {theme._qss_color('TEXT_3')}; font-size: 10px; background: transparent;",
@@ -616,7 +623,7 @@ class ShellWindow(QMainWindow):
             "failed": ("● 计算失败", theme.DANGER),
         }
         text, color = state_map.get(phase, (f"● {phase}", theme._qss_color("TEXT_3")))
-        self.status_state_label.setText(text)
+        self.status_state_label.setText(display_text(text))
         theme.set_stylesheet_if_changed(
             self.status_state_label,
             f"color: {color}; font-size: 10px; background: transparent;",

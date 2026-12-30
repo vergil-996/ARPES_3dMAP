@@ -506,7 +506,7 @@ class WaterfallRenderTests(unittest.TestCase):
         # 参数损坏时保留上次成功图并加警示标题
         page.provenance["params"] = {"schema": 1}
         controller.on_page_updated(page)
-        self.assertIn("当前参数无法计算，显示上次成功结果", controller._axes.get_title())
+        self.assertIn("Showing the last valid result.", controller._axes.get_title())
         self.assertIn(title_before, controller._axes.get_title())
         self.assertEqual(len(controller._axes.get_lines()), lines_before)
 

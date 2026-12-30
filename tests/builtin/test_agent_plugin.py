@@ -598,10 +598,12 @@ class AuthorizationAndToolTests(_RuntimeCase):
         self.assertTrue(coordinator.release_session("s1"))
 
     def test_workspace_tools_blank_view_duplicate_and_export_boundaries(self):
+        from unittest.mock import patch
+
         self.agent_runtime.set_authorization_level("auto")
         source_id, page = self.load_synthetic_source()
 
-        # Level 1 空白视图槽：不进页面树，满 6 格返回 view_limit。
+        # Level 1 空白槽不进页面树。越过旧的六格布局不挤占原视图。
         pages_before = len(list(self.agent_runtime.workspace.list_pages()))
         opened = self.agent_runtime.execute_tool("manage_view", {"action": "new_blank"})
         self.assertTrue(opened["ok"], opened)
@@ -609,13 +611,55 @@ class AuthorizationAndToolTests(_RuntimeCase):
         empty = [view for view in views if str(getattr(view.view_state, "value", view.view_state)) == "empty"]
         self.assertEqual(len(empty), 1)
         self.assertEqual(len(list(self.agent_runtime.workspace.list_pages())), pages_before)
-        while len(list(self.agent_runtime.workspace.list_views())) < 6:
-            more = self.agent_runtime.execute_tool("manage_view", {"action": "new_blank"})
+        workspace = self.agent_runtime.workspace
+        call = self.agent_runtime.execute_tool
+        ids = {view.view_id for view in views}
+        for n in range(len(ids), 8):
+            more = call("manage_view", {"action": "new_blank", "activate": False, "request_id": f"blank-{n}"})
             self.assertTrue(more["ok"], more)
-        limit = self.agent_runtime.execute_tool("manage_view", {"action": "new_blank"})
-        self.assertFalse(limit["ok"])
-        self.assertEqual(limit["code"], ErrorCode.VIEW_LIMIT.value)
-        # 关闭一个空视图槽为后续建页腾位
+            self.assertTrue(more["view_opened"])
+            self.assertFalse(more["page_registered"] or more["focused"])
+            self.assertNotIn(more["view_id"], ids)
+            ids.add(more["view_id"])
+        self.assertEqual({v.view_id for v in workspace.list_views()}, ids)
+        self.assertEqual(len(ids), 8)
+        self.assertEqual(len(workspace.list_pages()), pages_before)
+        self.assertEqual(workspace.active_view().view_id, opened["view_id"])
+
+        # 模拟宿主资源保护，调用仍经 Agent 和公开工作区服务。
+        service = self.runtime.active_instance("builtin.workspace").plugin.service
+        copy = {"action": "duplicate", "page_id": page.page_id, "open_view": True, "activate": False}
+        with patch.object(service, "_view_admission", return_value=False):
+            limit = call("manage_view", {"action": "new_blank", "request_id": "deny-blank"})
+            self.assertFalse(limit["ok"])
+            self.assertEqual(limit["code"], ErrorCode.VIEW_LIMIT.value)
+            self.assertFalse(limit["view_opened"] or limit["page_registered"])
+            denied = call("manage_view", dict(copy, request_id="preflight", fail_on_view_limit=True))
+            self.assertEqual(denied["code"], ErrorCode.VIEW_LIMIT.value)
+            self.assertFalse(denied["ok"] or denied["page_registered"] or denied["view_opened"])
+            self.assertEqual(len(workspace.list_pages()), pages_before)
+            partial = call("manage_view", dict(copy, request_id="partial"))
+            self.assertEqual(partial["code"], ErrorCode.VIEW_LIMIT.value)
+            self.assertTrue(partial["page_registered"])
+            self.assertFalse(partial["view_opened"] or partial["focused"])
+            self.assertNotEqual(partial["page_id"], page.page_id)
+            self.assertEqual({v.view_id for v in workspace.list_views()}, ids)
+            self.assertEqual(workspace.active_view().view_id, opened["view_id"])
+            found = call("describe_page", {"page_id": partial["page_id"]})
+            self.assertTrue(found["ok"], found)
+            self.assertEqual(found["page_id"], partial["page_id"])
+            self.assertEqual(found["views"], [])
+
+        # 直接打开已登记的副本，不重建页面、不切焦。
+        retry = call("manage_view", {"action": "open", "page_id": partial["page_id"],
+                                     "request_id": "open-copy", "activate": False})
+        self.assertTrue(retry["ok"] and retry["view_opened"], retry)
+        self.assertFalse(retry["page_registered"] or retry["focused"])
+        self.assertEqual(len(workspace.list_pages()), pages_before + 1)
+        reopened = call("describe_page", {"page_id": partial["page_id"]})
+        self.assertTrue(reopened["ok"], reopened)
+        self.assertEqual([v["view_id"] for v in reopened["views"]], [retry["view_id"]])
+        # 关闭空槽仍不影响页面或其他视图。
         first_view = next(view for view in self.agent_runtime.workspace.list_views()
                           if str(getattr(view.view_state, "value", view.view_state)) == "empty")
         closed = self.agent_runtime.execute_tool("manage_view", {"action": "close", "view_id": first_view.view_id})

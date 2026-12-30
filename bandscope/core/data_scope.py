@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Optional, Sequence, Tuple
 
@@ -7,6 +9,23 @@ import numpy as np
 
 
 Bounds6 = Tuple[int, int, int, int, int, int]
+
+
+_page_input = ContextVar("bandscope_page_input", default=None)
+
+
+@contextmanager
+def page_input_scope(page_id):
+    """页型计算自己的显示模型时，读取同页的输入帧。跨页读取仍取目标页结果。"""
+    token = _page_input.set(page_id)
+    try:
+        yield
+    finally:
+        _page_input.reset(token)
+
+
+def is_page_input(page_id):
+    return bool(page_id) and page_id == _page_input.get()
 
 
 @dataclass(frozen=True)

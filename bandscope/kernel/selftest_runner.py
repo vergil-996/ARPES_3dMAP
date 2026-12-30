@@ -213,6 +213,11 @@ def _prepare_isolated_env(temp_root: Path) -> Dict[str, str]:
     env["LOCALAPPDATA"] = str(localappdata)
     env["TEMP"] = str(tmp)
     env["TMP"] = str(tmp)
+    env["TMPDIR"] = str(tmp)
+    env["BANDSCOPE_AGENT_HOME"] = str(localappdata / "BandScope" / "agent")
+    env["BANDSCOPE_EXTENSION_ROOT"] = str(localappdata / "BandScope" / "extensions")
+    env["BANDSCOPE_PROJECT_ROOT"] = str(localappdata / "BandScope" / "projects")
+    env.pop("BANDSCOPE_BLENDER_INDEX_PATH", None)
     env["BANDSCOPE_SELFTEST"] = "1"
     existing_pythonpath = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = str(REPO_ROOT) + (os.pathsep + existing_pythonpath if existing_pythonpath else "")
@@ -585,55 +590,56 @@ class SelftestDriver:
         self._calls.append(f"find_slot_widgets:{slot_id}")
         return matches
 
-    def click_widget(self, object_name_or_text: str) -> bool:
+    def _find_control(self, target: str, methods: Tuple[str, ...], *, match_text: bool = False) -> Any:
+        """Prefer a unique visible control. Offscreen tests may construct a single unshown copy."""
+        if not target.strip():
+            return None
         app = self._ensure_app()
         if app is None:
-            return False
-        target = str(object_name_or_text)
+            return None
+        matches = []
         for widget in app.allWidgets():
-            texts = {
-                widget.objectName(),
-                getattr(widget, "text", lambda: "")(),
-                getattr(widget, "windowTitle", lambda: "")(),
-                getattr(widget, "toolTip", lambda: "")(),
-                getattr(widget, "accessibleName", lambda: "")(),
-            }
-            if target not in texts:
+            if not any(callable(getattr(widget, name, None)) for name in methods):
                 continue
-            click = getattr(widget, "click", None)
-            if callable(click):
-                click()
-                self._calls.append(f"click_widget:{target}")
-                return True
-            trigger = getattr(widget, "trigger", None)
-            if callable(trigger):
-                trigger()
-                self._calls.append(f"click_widget:{target}")
-                return True
-        return False
+            exact = widget.objectName() == target
+            if not exact:
+                if not match_text:
+                    continue
+                texts = (getattr(widget, "text", lambda: "")(), widget.windowTitle(),
+                         widget.toolTip(), widget.accessibleName())
+                if target not in texts:
+                    continue
+            matches.append((widget, exact))
+        # A disabled visible button must not cause a click on a hidden copy.
+        visible = [item for item in matches if item[0].isVisible()]
+        choices = visible or matches
+        named = [item for item in choices if item[1]]
+        enabled = [widget for widget, _ in named or choices if widget.isEnabled()]
+        return enabled[0] if len(enabled) == 1 else None
+
+    def click_widget(self, object_name_or_text: str) -> bool:
+        target = str(object_name_or_text)
+        widget = self._find_control(target, ("click", "trigger"), match_text=True)
+        if widget is None:
+            return False
+        click = getattr(widget, "click", None)
+        if callable(click):
+            click()
+        else:
+            widget.trigger()
+        self._calls.append(f"click_widget:{target}")
+        return True
 
     def set_control_value(self, object_name: str, value: Any) -> bool:
-        app = self._ensure_app()
-        if app is None:
-            return False
         target = str(object_name)
-        for widget in app.allWidgets():
-            if widget.objectName() != target:
-                continue
-            if callable(getattr(widget, "setValue", None)):
-                widget.setValue(value)
-                self._calls.append(f"set_control_value:{target}")
-                return True
-            if callable(getattr(widget, "setCurrentText", None)):
-                widget.setCurrentText(str(value))
-                self._calls.append(f"set_control_value:{target}")
-                return True
-            if callable(getattr(widget, "setText", None)):
-                widget.setText(str(value))
-                self._calls.append(f"set_control_value:{target}")
-                return True
-            if callable(getattr(widget, "setChecked", None)):
-                widget.setChecked(bool(value))
+        methods = ("setValue", "setCurrentText", "setText", "setChecked")
+        widget = self._find_control(target, methods)
+        if widget is None:
+            return False
+        for name, convert in zip(methods, (lambda x: x, str, str, bool)):
+            setter = getattr(widget, name, None)
+            if callable(setter):
+                setter(convert(value))
                 self._calls.append(f"set_control_value:{target}")
                 return True
         return False

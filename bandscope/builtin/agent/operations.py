@@ -19,12 +19,13 @@ import hashlib
 import json
 import time
 import uuid
+import weakref
+from copy import deepcopy
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
-from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
 from scipy.ndimage import rotate as _ndimage_rotate
 
@@ -36,11 +37,13 @@ from bandscope.core.crop_model import (
 )
 from bandscope.core.rotation_geometry import xy_canvas_mask
 
+from .jobs import JobCancelled, cancel_requested
 from .plot import (
     Panel,
     PLANE_NORMAL,
     SPATIAL_KEYS,
     kind_value,
+    render_figure_png,
     render_snapshot_plot,
     snapshot_coords,
 )
@@ -79,6 +82,55 @@ def _page_params(page: Any) -> Dict[str, Any]:
     return {}
 
 
+_SCENE_OWNER = "builtin.display_controls"
+
+
+def page_provider(runtime: Any, requested: Any) -> Any:
+    """Resolve the first registration, as workspace.create_page does."""
+    from bandscope.contracts.services import EXT_PAGE_TYPES
+
+    ctx = getattr(runtime, "ctx", None)
+    providers = ctx.contributions(EXT_PAGE_TYPES) if ctx is not None else ()
+    return next((p for p in providers or () if getattr(p, "page_kind", None) == requested), None)
+
+
+def scene_provider(runtime: Any, page_kind: Any) -> Any:
+    """A declared capability alone cannot waive authorization. Check the provider identity."""
+    if not isinstance(page_kind, str) or not page_kind:
+        return None
+    try:
+        provider = page_provider(runtime, page_kind)
+        if (getattr(provider, "declarative_scene_3d", False) is not True
+                or getattr(provider, "requires_source", True) is not False):
+            return None
+        service = runtime.ctx.get_service("builtin.display_controls.state", required=False)
+        owns = getattr(service, "owns_scene_provider", None)
+        return provider if callable(owns) and owns(provider) is True else None
+    except Exception:
+        # Missing or unloaded providers can never waive the active-source check.
+        return None
+
+
+def is_scene(runtime: Any, page: Any) -> bool:
+    return (getattr(page, "owner_plugin_id", None) == _SCENE_OWNER
+            and scene_provider(runtime, getattr(page, "page_kind", None)) is not None)
+
+
+def scene_summary(page: Any) -> Dict[str, Any]:
+    """Describe the saved scene without sending mesh buffers back to the model."""
+    scene = _page_params(page).get("scene") or {}
+    objects = scene.get("objects", ())
+    counts: Dict[str, int] = {}
+    for item in objects:
+        kind = item["type"]
+        count = (item.get("repeat") or {}).get("count", 1)
+        counts[kind] = counts.get(kind, 0) + count
+    return {
+        "object_count": len(objects), "instance_count": sum(counts.values()),
+        "types": counts, "camera": scene.get("camera") or "auto",
+    }
+
+
 def _current_display(runtime: Any) -> Optional[Dict[str, Any]]:
     workspace = runtime.workspace
     if workspace is None:
@@ -96,22 +148,32 @@ def _target(runtime: Any, session: Any, args: Mapping[str, Any]) -> Tuple[Any, s
     workspace = runtime.workspace
     if workspace is None:
         raise Rejected("input_unavailable", message="工作区服务不可用。")
-    page_id = str(args.get("page_id") or "").strip()
-    if not page_id and session is not None and isinstance(getattr(session, "target", None), Mapping):
-        page_id = str(session.target.get("page_id") or "").strip()
-    if not page_id:
-        display = _current_display(runtime)
-        if display:
-            page_id = str(display.get("page_id") or "")
+    resolve = getattr(runtime, "target_page_id", None)
+    if callable(resolve):
+        page_id = resolve(args, session)
+    else:
+        page_id = str(args.get("page_id") or "").strip()
+        if not page_id and session is not None and isinstance(getattr(session, "target", None), Mapping):
+            page_id = str(session.target.get("page_id") or "").strip()
+        if not page_id:
+            page_id = (_current_display(runtime) or {}).get("page_id")
     if not page_id:
         raise Rejected("page_not_found", message="当前没有可操作的页面。")
+    allowed = getattr(runtime, "can_access_page", None)
+    call = tool_dispatch.current_call_context()
+    if allowed and not allowed(session, page_id, caller=call.caller if call else "agent",
+                               task_id=call.task_id if call else ""):
+        raise Rejected("not_authorized", field="page_id", executed=False,
+                       reason="page_not_granted" if args.get("page_id") else "implicit_target_not_granted",
+                       next_action="请用 get_workspace 核对可用页面，明确传入已授权的 page_id。")
     page = workspace.get_page(page_id)
     if page is None:
         raise Rejected("page_not_found", message=f"找不到页面 {page_id}。")
     source_id = str(getattr(page, "source_id", None) or "")
     requested_source = str(args.get("source_id") or "").strip()
     if requested_source and requested_source != source_id:
-        raise Rejected("page_not_found", message="目标页面不属于指定数据源。")
+        raise Rejected("stale_target", field="source_id", reason="source_page_mismatch", executed=False,
+                       next_action="请在 get_workspace 核对同一页面的 source_id 和 page_id，不要切换当前焦点。")
     if source_id:
         try:
             source_ids = {str(getattr(item, "source_id", "")) for item in (workspace.list_sources() or ())}
@@ -139,10 +201,50 @@ def _check_revision(expected: Any, actual: str) -> None:
         )
 
 
+def _rank_matches(snapshot: Any) -> bool:
+    array = getattr(snapshot, "array", None)
+    rank = {"1d": 1, "2d": 2, "3d": 3, "4d": 4}.get(kind_value(snapshot))
+    return rank is not None and np.ndim(array) == rank
+
+
+def page_snapshot_compatible(page: Any, snapshot: Any) -> bool:
+    """A render model is not necessarily a page snapshot. Never borrow another page's data."""
+    if page is None or snapshot is None or not _rank_matches(snapshot):
+        return False
+    pid = getattr(snapshot, "page_id", None)
+    sid = getattr(snapshot, "source_id", None)
+    return ((not pid or pid == getattr(page, "page_id", None))
+            and (not sid or sid == getattr(page, "source_id", None)))
+
+
+def _validate_snapshot(page: Any, snapshot: Any) -> None:
+    if not page_snapshot_compatible(page, snapshot):
+        if snapshot is not None and not _rank_matches(snapshot):
+            raise Rejected("input_unavailable", reason="rank_mismatch", field="page_id", executed=False,
+                           message="目标页未提供与页型一致的单个数值快照。",
+                           next_action="请用 describe_page 核对同页的快照类型与维数。多曲线可按页导出，"
+                                       "单条曲线或二维结果可用对应 page_id 观察，不要切换到其他活动页。")
+        raise Rejected("stale_target", reason="snapshot_target_mismatch", field="page_id", executed=False,
+                       next_action="快照与目标不一致，请用 describe_page 重新核对同一 page_id。")
+
+
 def _snapshot(runtime: Any, page_id: str) -> Any:
     snapshot, _view_id = runtime._snapshot_for_page(page_id)
     if snapshot is None:
-        raise Rejected("input_unavailable", message="无法取得页面数据快照（页面可能尚未渲染）。")
+        raise Rejected("input_unavailable", reason="page_snapshot_unavailable", field="page_id", executed=False,
+                       next_action="请用 describe_page 检查该页的 snapshot.available 和页型。无单个数值快照的页面"
+                                   "可用对应页型的导出工具，勿套用其他页面的版本或视图。")
+    page = runtime.workspace.get_page(page_id)
+    if not page_snapshot_compatible(page, snapshot):
+        # A provider may have returned Curve/Map2D or a cached, stale canvas snapshot.
+        # Only core.data can turn these into a correctly ordered page-scoped snapshot.
+        try:
+            current = runtime.data.capture_view_data(page_id=page_id, scope="displayed_current")
+        except Exception:
+            current = None
+        if getattr(current, "page_id", None) == page_id and page_snapshot_compatible(page, current):
+            return current
+        _validate_snapshot(page, snapshot)
     return snapshot
 
 
@@ -159,32 +261,134 @@ def _find_view_id(runtime: Any, page_id: str) -> Optional[str]:
     return None
 
 
-def _idempotent(runtime: Any, request_id: Any, args: Mapping[str, Any], fn: Any) -> Dict[str, Any]:
-    key = str(request_id or "").strip()
-    if not key:
-        return fn()
-    try:
-        digest = fingerprint(dict(args))
-    except Exception:
-        digest = str(args)
-    cache = getattr(runtime, "_request_cache", None)
-    if cache is None:
-        cache = {}
-        runtime._request_cache = cache
-    cached = cache.get(key)
-    if cached is not None:
-        if cached[0] != digest:
-            return failure(
-                "request_conflict",
-                message="request_id 已用于参数不同的另一次操作；请换用新的 request_id。",
-                executed=False,
-            )
-        return dict(cached[1])
-    result = fn()
-    if result.get("ok"):
-        cache[key] = (digest, dict(result))
-    return result
+def _receipt_scope(runtime, call, identity):
+    session = runtime._sessions.get(call.session_id) if call and call.caller == "agent" else None
+    task_id = call.task_id if call else ""
+    if session is not None and not task_id:
+        grant_key = runtime._task_grant_key(session)
+        task_id = grant_key[1] if grant_key else ""
+    export_scope = None
+    if session is not None and identity.get("tool") in ("export_1d", "export_map"):
+        page = runtime.workspace.get_page(identity["params"]["page_id"])
+        source = getattr(page, "source_id", None)
+        export_scope = (runtime.auth_generation, source, runtime._source_revocations.get((session.id, source), 0),
+                        getattr(runtime, "export_generation", 0))
+    return task_id, getattr(session, "recipient_key", ""), export_scope
 
+
+def finished_export_receipt(runtime, session, call, name, args):
+    """Look up an exact successful export only. No dispatch, authorization dialog, or reservation."""
+    from bandscope.contracts.agent import AuthorizationClass
+
+    if (name not in ("export_1d", "export_map") or not isinstance(args, Mapping)
+            or call.caller != "agent" or call.mcp_grant is not None or not call.task_id
+            or session.id != call.session_id or runtime._sessions.get(session.id) is not session
+            or runtime._closed or runtime.export_dir is None or getattr(runtime.config, "chat_only", False)
+            or cancel_requested(call.cancel_token) or not args.get("page_id") or not args.get("request_id")):
+        return None
+    try:
+        if not runtime.auth.decide(AuthorizationClass.EXPORT).allowed:
+            return None
+        runtime._check_tool_sources(session, name, args, caller=call.caller, task_id=call.task_id)
+        if runtime.workspace.get_page(args["page_id"]) is None:
+            return None
+        identity = {"tool": name, "params": dict(args), "directory": str(runtime.export_dir)}
+        scope = _receipt_scope(runtime, call, identity)
+        digest = fingerprint(identity)
+        access = runtime._action_access()
+        revision = access.revision() if access is not None else None
+        key = ("operation", call.caller, session.id, str(args["request_id"]).strip())
+        with runtime._request_lock:
+            entry = runtime._request_cache.get(key)
+            if entry is None:
+                return None
+            old_digest, owner, provider, old_revision, old_scope, result = entry
+            if (provider is not None or old_digest != digest or owner != call.caller_id
+                    or old_revision != revision or old_scope != scope
+                    or not result.get("ok") or not result.get("executed") or result.get("partial")):
+                return None
+            receipt = dict(result)
+        if receipt.get("export_digest"):
+            return runtime._reuse_export(receipt)
+        return dict(receipt, reused=True, executed=False, message="已核对历史导出回执，本次未重新导出。")
+    except Exception:
+        # An unavailable permission check or incomplete identity cannot revive a stopped task.
+        return None
+
+
+def _idempotent(runtime: Any, request_id: Any, args: Mapping[str, Any], fn: Any,
+                *, instance: Any = None) -> Dict[str, Any]:
+    """Keep a per-session write receipt. Never replay a prior connection's result."""
+    rid = str(request_id or "").strip()
+    if not rid:
+        return fn()
+    call = tool_dispatch.current_call_context()
+    sid = call.session_id if call else ""
+    channel = call.caller if call else "agent"
+    caller = call.caller_id if call else channel
+    # Keep the key stable across tasks. A task-local key would execute the same
+    # side effect twice. Scope the receipt so a new task cannot report an old value.
+    scope = _receipt_scope(runtime, call, args)
+    key = ("operation", channel, sid, rid)
+    digest = fingerprint(dict(args))
+    cache = runtime._request_cache
+    guard = runtime._request_lock
+    access = runtime._action_access()
+    # The top-level tool can remain visible while an algorithm used below it is
+    # revoked or replaced. Never hand out a task reference across that boundary.
+    revision = access.revision() if access is not None else None
+    # Avoid keeping an unloaded provider and its widgets alive via a bound handler.
+    try:
+        reference = weakref.ref(instance) if instance is not None else None
+    except TypeError:
+        reference = lambda: instance
+    unknown = failure("write_unknown", message="写入可能已执行，请先回读目标核对，不要自动重试。",
+                      retryable=False)
+    with guard:
+        previous = cache.get(key)
+        if previous is not None:
+            old_digest, owner, provider, old_revision, old_scope, result = previous
+            if owner != caller or old_revision != revision or (provider() if provider else None) is not instance:
+                return unknown
+            if old_scope != scope:
+                if result.get("error_code") == "write_unknown":
+                    return unknown
+                return failure("request_conflict", reason="request_scope_changed", field="request_id",
+                               executed=False, retryable=False,
+                               message="该请求号的任务、接收方或导出授权已变化，本次未重新执行。",
+                               next_action="请先回读当前目标，核对历史操作是否已完成。不要自动换号重试。")
+            if old_digest != digest:
+                return failure("request_conflict", message="request_id 已用于不同参数。", executed=False)
+            if (not result.get("ok") or not result.get("export_digest")
+                    or not args.get("directory") or channel != "agent"):
+                return dict(result)
+            historical = dict(result)
+        else:
+            # Reserve before invoking Qt or plugin code, which may re-enter the dispatcher.
+            cache[key] = (digest, caller, reference, revision, scope, unknown)
+    if previous is not None:
+        # Reading a large export must not hold up other sessions' receipt lookups.
+        verified = runtime._reuse_export(historical)
+        # A direct client re-sending a request number expects the original
+        # receipt. A new chat tool call also needs its own execution status.
+        if verified.get("ok") and not getattr(call, "call_id", ""):
+            return historical
+        return verified
+    try:
+        result = fn()
+    except Rejected:
+        with guard:
+            cache.pop(key, None)
+        raise
+    except Exception:
+        return unknown
+    with guard:
+        if (result.get("ok") or result.get("partial") or result.get("saved_files")
+                or result.get("page_registered") or result.get("executed") is True):
+            cache[key] = (digest, caller, reference, revision, scope, dict(result))
+        elif result.get("error_code") != "write_unknown":
+            cache.pop(key, None)
+    return result
 
 def _finite(value: np.ndarray) -> np.ndarray:
     arr = np.asarray(value, dtype=np.float64)
@@ -361,15 +565,62 @@ def _snapshot_frame_info(snapshot: Any) -> Tuple[Optional[int], Optional[List[fl
     return frame_index, time_interval
 
 
+def array_axis_order(snapshot: Any, ndim: int) -> Tuple[int, ...]:
+    """Map each storage dimension to its axis. Legacy image snapshots use row, column."""
+    meta = getattr(snapshot, "metadata", None)
+    order = meta.get("array_axis_order") if isinstance(meta, Mapping) else None
+    if order is None:
+        return (1, 0) if ndim == 2 and kind_value(snapshot) == "2d" else tuple(range(ndim))
+    if isinstance(order, (list, tuple)):
+        order = tuple(order)
+        if ndim == 4 and len(order) == 3:
+            order += (3,)
+        if (all(type(i) is int for i in order) and sorted(order) == list(range(ndim))
+                and (ndim != 4 or order[-1] == 3)):
+            return order
+    raise Rejected("input_unavailable", reason="invalid_array_axis_order")
+
+
+def arrays_in_axis_order(snapshot: Any) -> Tuple[np.ndarray, Optional[np.ndarray]]:
+    """Keep data and quality mask together, including a shared 3D mask on a scan."""
+    data = np.asarray(snapshot.array)
+    raw = getattr(snapshot, "mask", None)
+    mask = None if raw is None else np.asarray(raw, dtype=bool)
+    if mask is not None and mask.shape != data.shape:
+        if data.ndim == 4 and mask.shape == data.shape[:3]:
+            mask = np.broadcast_to(mask[..., None], data.shape)
+        else:
+            raise Rejected("input_unavailable", reason="mask_shape_mismatch")
+    order = array_axis_order(snapshot, data.ndim)
+    if order != tuple(range(data.ndim)):
+        dims = np.argsort(order)
+        data = data.transpose(dims)
+        if mask is not None:
+            mask = mask.transpose(dims)
+    return data, mask
+
+
 def _canonical(snapshot: Any) -> Tuple[np.ndarray, List[Tuple[str, np.ndarray]], Dict[str, Any]]:
     """Return (data canonical, ordered (role, values) by array dim, axis metadata)."""
-    arr = np.asarray(getattr(snapshot, "array", np.asarray([])), dtype=np.float64)
+    if not _rank_matches(snapshot):
+        raise Rejected("input_unavailable", reason="rank_mismatch", executed=False,
+                       next_action="请用 describe_page 核对同页的快照类型与维数，避免把多维数组展平为曲线。")
+    raw, valid = arrays_in_axis_order(snapshot)
+    arr = np.asarray(raw, dtype=np.float64)
     kind = kind_value(snapshot)
+    if arr.ndim == 4:
+        frame = getattr(snapshot, "frame_index", None)
+        frame = 0 if frame is None else frame
+        if not isinstance(frame, (int, np.integer)) or not 0 <= frame < arr.shape[-1]:
+            raise Rejected("input_unavailable", reason="invalid_frame_index")
+        arr = arr[..., frame]
+        if valid is not None:
+            valid = valid[..., frame]
+    if valid is not None:
+        arr = np.where(valid, arr, np.nan)
     axes = list(getattr(snapshot, "axes", ()) or ())
     meta: Dict[str, Any] = {}
     if kind == "1d":
-        if arr.ndim != 1:
-            arr = arr.reshape(-1)
         axis = axes[0] if axes else None
         role = _axis_role(axis, "E")
         raw_vals = (np.asarray(getattr(axis, "values", np.arange(arr.size)), dtype=np.float64).reshape(-1)
@@ -381,8 +632,6 @@ def _canonical(snapshot: Any) -> Tuple[np.ndarray, List[Tuple[str, np.ndarray]],
             meta.setdefault("E", fallback_meta)
         return arr, [(role, values)], meta
     if kind == "2d":
-        if arr.ndim != 2:
-            raise Rejected("input_unavailable", reason="rank_mismatch")
         x_axis = axes[0] if len(axes) > 0 else None
         y_axis = axes[1] if len(axes) > 1 else None
         x_role = _axis_role(x_axis, "X")
@@ -390,11 +639,9 @@ def _canonical(snapshot: Any) -> Tuple[np.ndarray, List[Tuple[str, np.ndarray]],
         if x_role == y_role:
             x_role, y_role = "X", "Y"
         roles = [x_role, y_role]
-        x_raw = (np.asarray(getattr(x_axis, "values", np.arange(arr.shape[1])), dtype=np.float64).reshape(-1)
-                 if x_axis is not None else np.arange(arr.shape[1], dtype=np.float64))
-        y_raw = (np.asarray(getattr(y_axis, "values", np.arange(arr.shape[0])), dtype=np.float64).reshape(-1)
-                 if y_axis is not None else np.arange(arr.shape[0], dtype=np.float64))
-        data = np.ascontiguousarray(arr.T, dtype=np.float64)
+        x_raw = np.asarray(getattr(x_axis, "values", np.arange(arr.shape[0])), dtype=np.float64).reshape(-1)
+        y_raw = np.asarray(getattr(y_axis, "values", np.arange(arr.shape[1])), dtype=np.float64).reshape(-1)
+        data = np.ascontiguousarray(arr, dtype=np.float64)
         x_values, x_meta = _build_axis_meta(x_axis, roles[0], x_raw, int(data.shape[0]))
         y_values, y_meta = _build_axis_meta(y_axis, roles[1], y_raw, int(data.shape[1]))
         ordered: List[Tuple[str, np.ndarray]] = [(roles[0], x_values), (roles[1], y_values)]
@@ -406,12 +653,6 @@ def _canonical(snapshot: Any) -> Tuple[np.ndarray, List[Tuple[str, np.ndarray]],
         for role, _values in ordered:
             meta[role] = meta_pair[role]
         return data, ordered, meta
-    if arr.ndim == 4:
-        frame_index = getattr(snapshot, "frame_index", None)
-        index = int(frame_index) if isinstance(frame_index, int) and 0 <= frame_index < arr.shape[3] else 0
-        arr = arr[..., index]
-    if arr.ndim != 3:
-        raise Rejected("input_unavailable", reason="rank_mismatch")
     by_role: Dict[str, Tuple[int, np.ndarray, Any]] = {}
     for index, axis in enumerate(axes[:3]):
         role = str(getattr(axis, "role", "") or "").strip().upper()
@@ -472,18 +713,31 @@ def _parse_crop_regions(params: Mapping[str, Any]) -> List[CropSelection]:
     return boxes
 
 
+def _crop_valid_values(context: Mapping[str, Any]) -> np.ndarray:
+    data = np.asarray(context["data"], dtype=np.float64)
+    for key in ("spatial_valid_mask", "canvas_mask"):
+        if context.get(key) is not None:
+            keep = np.asarray(context[key], dtype=bool)
+            if keep.ndim == 2 and data.ndim == 3:
+                keep = keep[..., None]
+            data = np.where(keep, data, np.nan)
+    return data
+
+
 def _replay_page_view(snapshot: Any, page: Any) -> Tuple[Any, List[Tuple[str, np.ndarray]], Dict[str, Any], float]:
     """Replay page crop_regions and rotation_deg on the captured snapshot.
 
     Returns (effective snapshot for plot/measure, ordered axis values, axis metadata,
-    applied rotation). When the page has neither crop regions nor a nonzero rotation,
-    the original snapshot is returned untouched so existing behaviour is unchanged.
+    applied rotation). Rebuild storage when a plot needs canonical image layout
+    or invalid samples must be excluded before interpolation.
     """
     data, ordered, meta = _canonical(snapshot)
     params = dict(page) if isinstance(page, Mapping) else _page_params(page)
     rotation = _authoritative_rotation(snapshot, params)
     roles = [role for role, _values in ordered]
-    changed = False
+    storage = array_axis_order(snapshot, np.ndim(snapshot.array))
+    changed = (getattr(snapshot, "mask", None) is not None
+               or storage != ((1, 0) if data.ndim == 2 else tuple(range(data.ndim))))
     metadata = getattr(snapshot, "metadata", None)
     rotation_applied = bool(isinstance(metadata, Mapping) and metadata.get("rotation_applied"))
 
@@ -511,7 +765,7 @@ def _replay_page_view(snapshot: Any, page: Any) -> Tuple[Any, List[Tuple[str, np
                            message="页面旋转条件无法重放：" + str(exc)[:160])
 
     boxes = _parse_crop_regions(params)
-    if boxes:
+    if boxes and not (isinstance(metadata, Mapping) and metadata.get("crop_applied")):
         values = {role: vals for role, vals in ordered}
         try:
             if data.ndim == 3 and roles == list(SPATIAL_KEYS):
@@ -525,7 +779,7 @@ def _replay_page_view(snapshot: Any, page: Any) -> Tuple[Any, List[Tuple[str, np
                 result = apply_crop_regions(context, boxes, rotation_angle=rotation)
                 if result.get("crop_empty") or result.get("view") != "3d":
                     raise Rejected("empty_source", message="页面裁剪后没有可测量的三维数据。")
-                data = np.asarray(result.get("data"), dtype=np.float64)
+                data = _crop_valid_values(result)
                 bounds = result.get("data_bounds")
                 if not isinstance(bounds, (list, tuple)) or len(bounds) != 6:
                     bounds = tuple(v for size in data.shape for v in (0, size - 1))
@@ -567,7 +821,7 @@ def _replay_page_view(snapshot: Any, page: Any) -> Tuple[Any, List[Tuple[str, np
                     raise Rejected("empty_source", message="页面裁剪后没有可测量的二维数据。")
                 rect = result.get("plot_logical_bounds") or context["plot_logical_bounds"]
                 keys = result.get("plot_axes") or context["plot_axes"]
-                data = np.asarray(result.get("data"), dtype=np.float64)
+                data = _crop_valid_values(result)
                 bounds_by_key = {
                     keys.get("x_key"): (int(rect.get("x_low", 0)), int(rect.get("x_up", data.shape[0] - 1))),
                     keys.get("y_key"): (int(rect.get("y_low", 0)), int(rect.get("y_up", data.shape[1] - 1))),
@@ -632,8 +886,9 @@ def _replay_page_view(snapshot: Any, page: Any) -> Tuple[Any, List[Tuple[str, np
         rotation_deg=float(rotation),
         e_flipped=bool(getattr(snapshot, "e_flipped", False)),
         z_rotated=bool(getattr(snapshot, "z_rotated", False)),
-        mask=None,
-        metadata=dict(original_metadata) if isinstance(original_metadata, Mapping) else {},
+        mask=np.isfinite(synthetic_array),
+        metadata={**(dict(original_metadata) if isinstance(original_metadata, Mapping) else {}),
+                  "array_axis_order": (1, 0) if data.ndim == 2 else tuple(range(data.ndim))},
         block_source=getattr(snapshot, "block_source", None),
     )
     return synthetic, ordered, meta, rotation
@@ -809,7 +1064,7 @@ def _build_axes_evidence(meta: Mapping[str, Any], roles: Sequence[str], *, integ
 
 def _verify_visual_alignment(pointing: Optional[Mapping[str, Any]],
                              actual_index_ranges: Mapping[str, Sequence[int]],
-                             roles: Sequence[str]) -> Tuple[str, Dict[str, Any]]:
+                             roles: Sequence[str], valid: np.ndarray) -> Tuple[str, Dict[str, Any]]:
     if not pointing:
         return "not_used", {"status": "not_used"}
     p_axes = list(pointing.get("axes") or ())
@@ -829,11 +1084,16 @@ def _verify_visual_alignment(pointing: Optional[Mapping[str, Any]],
             break
     layer_ok = True
     normal_actual = actual_index_ranges.get(p_normal) if p_normal else None
-    if p_normal and p_normal in roles and p_layer is not None:
-        if not normal_actual or len(normal_actual) != 2:
-            layer_ok = False
-        elif not (int(normal_actual[0]) <= int(p_layer) <= int(normal_actual[1])):
-            layer_ok = False
+    valid_layers = []
+    if p_normal and p_normal in roles:
+        dim = roles.index(p_normal)
+        occupied = np.any(valid, axis=tuple(i for i in range(valid.ndim) if i != dim))
+        valid_layers = np.flatnonzero(occupied).tolist()
+        if p_layer is not None:
+            layer_ok = int(p_layer) in valid_layers
+        elif pointing.get("layers"):
+            low, high = pointing["layers"]
+            layer_ok = bool(0 <= low <= high < occupied.size and occupied[low:high + 1].all())
     status = "aligned" if (inplane_ok and layer_ok) else "mismatch"
     info: Dict[str, Any] = {
         "status": status,
@@ -845,6 +1105,7 @@ def _verify_visual_alignment(pointing: Optional[Mapping[str, Any]],
         "pointing_normal": p_normal or None,
         "pointing_layer": int(p_layer) if p_layer is not None else None,
         "normal_range": list(normal_actual) if normal_actual else None,
+        "valid_layers": valid_layers,
     }
     if not inplane_ok:
         info["reason"] = "inplane_mismatch"
@@ -892,6 +1153,30 @@ def _plot_reference(runtime: Any, image_id: str, page_id: str, revision: str,
 def observe_plot(runtime: Any, session: Any, args: Mapping[str, Any]) -> Dict[str, Any]:
     page, source_id, page_id, revision = _target(runtime, session, args)
     _check_revision(args.get("revision"), revision)
+    provider = (scene_provider(runtime, page.page_kind)
+                if getattr(page, "owner_plugin_id", None) == _SCENE_OWNER else None)
+    if provider is not None:
+        extra = set(args) - {"source_id", "page_id", "revision"}
+        if extra:
+            raise invalid(sorted(extra)[0], "三维场景只支持整图预览，传 page_id 和可选 revision。")
+        from PyQt5.QtCore import QCoreApplication, QThread
+
+        from bandscope.rendering.scene3d import scene_png
+
+        app = QCoreApplication.instance()
+        # Serialization can access a live QtInteractor. Worker calls may only
+        # re-render the declarative snapshot, never read a widget's camera.
+        live = app is not None and QThread.currentThread() == app.thread() and bool(runtime._page_views(page_id))
+        scene = provider.serialize_page(page)["scene"] if live else _page_params(page)["scene"]
+        png = scene_png(scene, width=1024, height=768)
+        image_id = "img-" + uuid.uuid4().hex[:16]
+        runtime._images[image_id] = png
+        ref = {"image_id": image_id, "page_id": page_id, "source_id": source_id, "revision": revision}
+        runtime._plot_refs[image_id] = dict(
+            ref, caller_id=_caller_id(runtime), session_id=_session_id(session), panels=(), created=time.time(),
+        )
+        return dict(ref, ok=True, bytes=len(png), kind=page.page_kind, camera="view" if live else "saved",
+                    message="按场景视角重新渲染的整图，不能用作测量快照。")
     snapshot = _snapshot(runtime, page_id)
     snap_gen = _snapshot_data_generation(snapshot)
     snap_frame, snap_interval = _snapshot_frame_info(snapshot)
@@ -1037,7 +1322,7 @@ def _grouped_peaks(data, roles, values, axis, args, mask):
     rows, locations = [], {}
     dim = roles.index(axis)
     for number, box in enumerate(boxes, 1):
-        region = mask if box is None else _selection_mask(data, roles, values, dict(args, boxes=[box]))
+        region = mask if box is None else mask & _selection_mask(data, roles, values, dict(args, boxes=[box]))
         for layer in layers:
             selection = [slice(None)] * data.ndim
             if layer is not None:
@@ -1119,6 +1404,7 @@ def prepare_numeric_view(
     page, source_id, page_id, revision = _target(runtime, session, args)
     _check_revision(args.get("revision"), revision)
     snapshot = captured if captured is not None else _snapshot(runtime, page_id)
+    _validate_snapshot(page, snapshot)
     raw_source = getattr(snapshot, "array", None)
     snap_scope_val = str(getattr(getattr(snapshot, "scope", ""), "value", getattr(snapshot, "scope", "")) or "")
     snap_gen = _snapshot_data_generation(snapshot)
@@ -1132,12 +1418,8 @@ def prepare_numeric_view(
         v_arr = np.asarray(vals, dtype=np.float64)
         v_arr = _readonly_snapshot_array(v_arr, raw_source)
         ordered_frozen.append((role, v_arr))
-    raw_mask = getattr(replayed, "mask", None)
-    snap_mask: Optional[np.ndarray] = None
-    if raw_mask is not None:
-        m_arr = np.asarray(raw_mask, dtype=bool)
-        if m_arr.shape == data.shape:
-            snap_mask = _readonly_snapshot_array(m_arr, getattr(snapshot, "mask", None))
+    snap_mask = (_readonly_snapshot_array(np.isfinite(data))
+                 if getattr(replayed, "mask", None) is not None else None)
     shared_bytes = int(data.nbytes) + (int(snap_mask.nbytes) if snap_mask is not None else 0)
     shared_bytes += sum(int(v.nbytes) for _, v in ordered_frozen)
     return PreparedMeasurement(
@@ -1179,7 +1461,6 @@ def _check_cancel(cancel_token: Any) -> None:
     if callable(raiser):
         raiser()
     elif callable(getattr(cancel_token, "is_set", None)) and cancel_token.is_set():
-        from .jobs import JobCancelled
         raise JobCancelled("measurement cancelled")
 
 
@@ -1244,9 +1525,10 @@ def compute_numeric_measurement(
     _check_cancel(cancel_token)
     if callable(progress):
         progress(0.4, f"计算 {operation}")
-    masked = np.where(effective_mask, data, np.nan)
+    valid = effective_mask & np.isfinite(data)
+    masked = np.where(valid, data, np.nan)
     selected_voxels = int(np.count_nonzero(effective_mask))
-    valid_voxels = int(np.count_nonzero(np.isfinite(masked)))
+    valid_voxels = int(np.count_nonzero(valid))
     if valid_voxels == 0:
         raise Rejected("input_unavailable", reason="empty_range",
                        message="所选范围内没有有效有限值。")
@@ -1346,6 +1628,8 @@ def compute_numeric_measurement(
         axis_values = values[axis]
         peak_index = int(np.nanargmax(trace))
         peak_value = float(trace[peak_index])
+        nonzero = np.flatnonzero(finite & (trace != 0))
+        valid_points = int(np.count_nonzero(finite))
         half = peak_value / 2.0 if peak_value != 0 else 0.0
         above = np.nonzero(finite & (trace >= half))[0]
         low_index, high_index = (int(above.min()), int(above.max())) if above.size else (peak_index, peak_index)
@@ -1359,7 +1643,16 @@ def compute_numeric_measurement(
                 "indices": [low_index, high_index],
                 "coordinates": [float(axis_values[low_index]), float(axis_values[high_index])],
             },
-            "trace": {"size": int(trace.size), "minimum": float(np.nanmin(trace)), "maximum": peak_value},
+            "trace": {
+                "size": int(trace.size), "minimum": float(np.nanmin(trace)), "maximum": peak_value,
+                "valid_points": valid_points,
+                "maximum_points": int(np.count_nonzero(finite & (trace == peak_value))),
+                "nonzero_points": int(nonzero.size),
+                "first_nonzero_coordinate": float(axis_values[nonzero[0]]) if nonzero.size else None,
+                "last_nonzero_coordinate": float(axis_values[nonzero[-1]]) if nonzero.size else None,
+                "scope": "仅指当前范围内的积分谱，首末按轴采样顺序。非零含负值，中间可有间断。"
+                         "peak 只给出一个最大值位置，最大值点数不等于峰个数或非零点数。",
+            },
         })
         curve = {"x": axis_values.tolist(), "y": [float(v) if np.isfinite(v) else None for v in trace],
                  "xlabel": meta.get(axis, {}).get("label", axis), "x_axis_key": axis}
@@ -1367,7 +1660,7 @@ def compute_numeric_measurement(
         samples_info = {
             "count_kind": "curve_points",
             "point_count": int(trace.size),
-            "valid_points": int(np.count_nonzero(finite)),
+            "valid_points": valid_points,
             "selected_count": selected_voxels,
             "valid_count": valid_voxels,
             "excluded_count": int(selected_voxels - valid_voxels),
@@ -1377,7 +1670,7 @@ def compute_numeric_measurement(
         retained_axes = [r for r in roles if r != axis]
         measured.update({"axis": axis, "extrema": args.get("extrema") or "max"})
         if args.get("grouped"):
-            groups = _grouped_peaks(data, roles, values, axis, args, effective_mask)
+            groups = _grouped_peaks(data, roles, values, axis, args, valid)
             measured.update(groups=groups, count=sum(len(row["peaks"]) for row in groups))
         else:
             peaks_out = _projection_peaks(masked, roles, values, axis, args)
@@ -1446,7 +1739,7 @@ def compute_numeric_measurement(
         elif info.get("order") == "non_monotonic":
             warnings.append(f"轴 {role} 坐标非单调，不支持基于图上位置的唯一反算。")
     visual_status, visual_info = _verify_visual_alignment(
-        prepared.pointing_info, sel_evidence["actual_index_ranges"], roles
+        prepared.pointing_info, sel_evidence["actual_index_ranges"], roles, valid
     )
     if visual_status == "mismatch":
         warnings.append("图上定位区域或法向层与实际数值取样范围不一致。")
@@ -1512,21 +1805,48 @@ def compute_numeric_measurement(
     }
 
 
+@dataclass(frozen=True)
+class _PreparedScan:
+    source_id: str
+    page_id: str
+    page_title: str
+    revision: str
+    data_generation: str
+    snapshot: Any
+    rotation_deg: float
+    boxes: Tuple[CropSelection, ...]
+    pointing_info: Optional[Mapping[str, Any]]
+
+
+@dataclass(frozen=True)
+class DeferredMeasurement:
+    """A single pinned read. No live page, session, or Qt objects reach the worker."""
+    view: PreparedMeasurement | _PreparedScan
+    args: Mapping[str, Any]
+    session_id: str
+    caller_id: str
+    source_revocation: int
+    auth_generation: int
+
+
 def register_numeric_measurement(
     runtime: Any,
     session: Any,
-    prepared: PreparedMeasurement,
+    prepared: PreparedMeasurement | _PreparedScan,
     computed: Mapping[str, Any],
     *,
     caller_id: Optional[str] = None,
     reverify: bool = True,
+    approved_once: bool = False,
 ) -> Dict[str, Any]:
     """UI thread: re-verify authorization/target/generation, allocate ``result_id``, register once."""
     if reverify:
-        from bandscope.contracts.agent import AuthorizationClass
+        from bandscope.contracts.agent import AuthorizationClass, AuthorizationDecision
         auth = getattr(runtime, "auth", None)
-        if auth is not None and not auth.decide(AuthorizationClass.READ).allowed:
-            raise Rejected("not_authorized", message="读取权限已撤销，丢弃未交付的测量结果。", executed=False)
+        if auth is not None:
+            decision = auth.decide(AuthorizationClass.READ)
+            if not decision.allowed and not (approved_once and decision.decision == AuthorizationDecision.ASK):
+                raise Rejected("not_authorized", message="读取权限已撤销，丢弃未交付的测量结果。", executed=False)
         checker = getattr(runtime, "_check_tool_sources", None)
         if callable(checker):
             checker(session, "measure", {"source_id": prepared.source_id, "page_id": prepared.page_id})
@@ -1536,11 +1856,8 @@ def register_numeric_measurement(
         if str(live_source_id) != prepared.source_id or str(live_page_id) != prepared.page_id:
             raise Rejected("stale_target", message="目标页面已变化，测量结果已作废。", executed=False)
         _check_revision(prepared.revision, live_revision)
-        try:
-            live_gen = _live_data_generation(runtime, live_page_id)
-        except Exception:
-            live_gen = ""
-        if prepared.data_generation and live_gen and str(live_gen) != prepared.data_generation:
+        live_gen = _live_data_generation(runtime, live_page_id)
+        if prepared.data_generation and str(live_gen) != prepared.data_generation:
             raise Rejected("stale_target", reason="data_generation_changed",
                            message="底层数据或定标/帧状态已变化，测量结果已作废。", executed=False)
 
@@ -1566,6 +1883,8 @@ def register_numeric_measurement(
         "units": computed["units"],
         "_internal": computed["_internal"],
     }
+    if "scan_curves" in computed:
+        runtime._measure_results[result_id]["scan_curves"] = computed["scan_curves"]
     receipt: Dict[str, Any] = {
         "ok": True,
         "result_id": result_id,
@@ -1575,8 +1894,49 @@ def register_numeric_measurement(
         "operation": computed["operation"],
         "measured": measured,
         "evidence": computed["evidence"],
+        "committable_artifacts": _committable_artifacts(computed),
+        "lineage_hint": "此测量未创建可见选区。单页派生用 create_result 时沿用 source_id，parent_page_id 填本回执 page_id。",
     }
-    for key in ("total", "mean", "count", "minimum", "maximum", "peak", "half_max", "axis", "peaks", "shape", "border"):
+    if computed["operation"] in ("scan", "profile") and computed.get("curve"):
+        receipt["lineage_hint"] += (
+            "同页实测多线合图用 builtin:generic_curves，params.curves.series 每项只给 result_id 与 label，"
+            "由宿主核对引用和取数，勿抄录坐标。单线可用 commit_result 登记。")
+    elif "scan_curve" in receipt["committable_artifacts"]:
+        count = len(computed["scan_curves"]["series"])
+        receipt["lineage_hint"] = (
+            f"本次测量包含 {count} 条曲线。先核对是否覆盖用户要放在同一图上的全部区域。"
+            "若缺区域，先在一次 measure 的 regions 中列全并取得整组结果。"
+            "仅对完整一组的 result_id 执行一次 commit_result，artifact 选 scan_curve，填写 criterion，"
+            "即可在同一页绘制本次测量的曲线并保留单位、断点和来源。"
+            "勿逐条提交或用 create_result 重组。引用失效后按原条件重测。")
+    elif receipt["committable_artifacts"]:
+        receipt["lineage_hint"] += "直接登记请优先用 commit_result，引用过期须重测。"
+    if computed["operation"] == "scan_peaks":
+        target = (computed.get("evidence") or {}).get("target", {})
+        if target.get("scan_type") != "time" or target.get("scan_unit") not in ("fs", "ps"):
+            receipt["comparison_hint"] = "没有可核对的 fs 或 ps 延迟轴。仅逐帧报告，不能纳入泵浦时间对齐或基准比较。"
+        elif measured.get("peak_unit") == "index":
+            receipt["comparison_hint"] = "仅有峰位索引，不能比较物理能量的大小或方向。"
+        else:
+            receipt["comparison_hint"] = "只在双方都有有效测量的相同时间点比较，先核对单位。不能用帧号代替时间对齐。"
+    if computed["operation"] == "scan_peaks" and measured.get("drift"):
+        drift = measured["drift"]
+        names = list(drift["baseline"])
+        if len(names) * len(drift["rows"]) <= 32:
+            receipt["drift_table"] = {
+                "title": prepared.page_title, "time_unit": drift["time_unit"], "unit": measured["peak_unit"],
+                "baseline": drift["baseline"], "baseline_unique_times": drift["baseline_count"],
+                "reporting": ("按样品逐行列出统一单位的时间、漂移 change 和有效帧数。"
+                              "只有时间点、有效性与数值逐点相同才可共用整列。"
+                              "同一延迟的重复帧不等于独立重复实验。"
+                              "表后仅补充不可比的直接原因，不重复数列，不推断噪声、显著性或标定错误。"),
+                "columns": ["region", "time", "peak", "change", "valid", "sampled"],
+                "rows": [[name, point["coordinate"], point["peaks"][name], point["changes"][name],
+                          point["valid_frames"][name], len(point["frame_indices"])]
+                         for name in names for point in drift["rows"]],
+            }
+    for key in ("total", "mean", "count", "minimum", "maximum", "peak", "half_max", "axis", "peaks", "shape",
+                "border", "frame_count"):
         if key in measured:
             receipt[key] = measured[key]
     return receipt
@@ -1589,16 +1949,323 @@ def unregister_measurement(runtime: Any, result_id: str) -> None:
         store.pop(result_id, None)
 
 
-def measure(runtime: Any, session: Any, args: Mapping[str, Any], *, captured=None) -> Dict[str, Any]:
+def raw_scan_snapshot(runtime: Any, page_id: str) -> Any:
+    """An unprocessed source request must never fall back to displayed data."""
+    try:
+        snapshot = runtime.data.capture_view_data(
+            page_id=page_id, scope="source_raw", include_source_transforms=False)
+    except Exception as exc:
+        raise Rejected("input_unavailable", reason="source_raw_unavailable", executed=False) from exc
+    if getattr(snapshot, "scope", None) != "source_raw" or getattr(snapshot, "page_id", None) != page_id:
+        raise Rejected("input_unavailable", reason="source_raw_unavailable", executed=False)
+    return snapshot
+
+
+def _profile_maximum(frame, quality, axis, coordinates):
+    """A unique maximum of the mean over valid points; no interpolation or gap filling."""
+    keep = np.isfinite(frame)
+    if quality is not None:
+        keep &= quality
+    other = tuple(i for i in range(frame.ndim) if i != axis)
+    counts = keep.sum(axis=other)
+    sums = np.sum(frame, axis=other, dtype=np.float64, where=keep)
+    means = np.divide(sums, counts, out=np.full_like(sums, np.nan), where=counts > 0)
+    finite = means[np.isfinite(means)]
+    if not finite.size:
+        return None, "missing", 0
+    if finite.size < 2:
+        return None, "insufficient", 0
+    if finite.max() == finite.min():
+        return None, "flat", 0
+    maxima = np.flatnonzero(means == finite.max())
+    if maxima.size > 1:
+        return None, "tied", 0
+    pos = int(maxima[0])
+    return float(coordinates[pos]), "ok", int(counts[pos])
+
+
+def _peak_drift(rows, names, conditions, scan_type, scan_unit):
+    """Average repeated effective delays before estimating a per-region reference."""
+    scales = {"fs": 1, "ps": 1000}
+    if scan_type != "time" or scan_unit not in scales:
+        raise Rejected("input_unavailable", reason="unknown_time_axis", executed=False,
+                       message="当前扫描轴没有可核对的延迟单位或时间定标，不能计算相对时间基准。",
+                       next_action="请确认延迟轴和零点。可先去掉 drift 只读逐帧峰位。")
+    output_unit = conditions.get("time_unit", scan_unit)
+    factor = scales[scan_unit] / scales[output_unit]
+    by_time = {}
+    for row in rows:
+        coordinate = row["coordinate"] * factor
+        by_time.setdefault(coordinate, []).append(row)
+    aligned = []
+    for coordinate, frames in sorted(by_time.items()):
+        item = {"coordinate": coordinate, "frame_indices": [f["frame_index"] for f in frames],
+                "peaks": {}, "valid_frames": {}, "changes": {}}
+        for name in names:
+            peaks = [f["peaks"][name] for f in frames if f["peaks"][name] is not None]
+            item["valid_frames"][name] = len(peaks)
+            item["peaks"][name] = float(np.mean(peaks)) if peaks else None
+        aligned.append(item)
+    baselines, counts = {}, {}
+    estimator = np.median if conditions["statistic"] == "median" else np.mean
+    for name in names:
+        reference = [r["peaks"][name] for r in aligned
+                     if r["coordinate"] < conditions["baseline_before"] and r["peaks"][name] is not None]
+        counts[name] = len(reference)
+        baseline = baselines[name] = float(estimator(reference)) if reference else None
+        for row in aligned:
+            value = row["peaks"][name]
+            row["changes"][name] = value - baseline if value is not None and baseline is not None else None
+    if not any(counts.values()):
+        raise Rejected("input_unavailable", reason="no_valid_baseline", executed=False,
+                       message="所选基准之前没有有效峰位，无法计算漂移。",
+                       next_action="核实时间起点及基准范围，或去掉 drift 只读逐帧峰位。")
+    return {"time_unit": output_unit, "rows": aligned, "baseline": baselines,
+            "baseline_count": counts, "missing_baseline": [n for n in names if not counts[n]]}
+
+
+def _scan_quantile(view, data, quality, axes, meta, times, args, cancel_token):
+    """Quantiles of positive net spectral mass, with one full XY integration per energy."""
+    first, last = args.get("frame_range", (0, len(times)-1))
+    if first < 0 or first > last or last >= len(times):
+        raise invalid("frame_range", f"首尾原始帧索引须按升序落在 0 到 {len(times)-1} 之间")
+    quantile = float(args["quantile"])
+    regions = args["regions"]
+    names = [region["id"] for region in regions]
+    if not names or len(names) != len(set(names)):
+        raise invalid("regions", "至少一个区域，区域 id 须唯一")
+    units = args.get("units", "index")
+    if not meta["E"]["physical_selectable"]:
+        raise Rejected("input_unavailable", reason="uncalibrated_energy", executed=False,
+                       message="能量轴缺少物理坐标或单位，不能确定升序能量分位数。")
+    rows = [{"frame_index": i, "coordinate": float(times[i]), "quantiles": {}, "status": {}, "net_counts": {}}
+            for i in range(first, last+1)]
+    selected = {}
+
+    def indices(axis, *windows):
+        values = axes[axis]
+        mask = np.ones(len(values), dtype=bool)
+        for ranges in windows:
+            if axis in ranges:
+                if units == "physical":
+                    _check_physical_selectable(axis, meta, "regions")
+                mask &= _range_keep(values, ranges[axis], units)
+        result = np.flatnonzero(mask)
+        if not result.size:
+            raise Rejected("input_unavailable", reason="empty_range", axis=axis)
+        return result
+
+    for region in regions:
+        _check_cancel(cancel_token)
+        name = region["id"]
+        x, y = (indices(axis, region["ranges"]) for axis in ("X", "Y"))
+        bx, by = (indices(axis, region["background"]) for axis in ("X", "Y"))
+        overlap_x, overlap_y = np.intersect1d(x, bx), np.intersect1d(y, by)
+        overlap = int(overlap_x.size * overlap_y.size)
+        if overlap or x.size * y.size != bx.size * by.size:
+            def sampled(xx, yy):
+                return {"points": int(xx.size * yy.size),
+                        "X": [int(xx[0]), int(xx[-1])], "Y": [int(yy[0]), int(yy[-1])]}
+
+            raise Rejected(
+                "invalid_arguments", field="background", reason="invalid_value", executed=False,
+                expected="信号区域和背景不能重叠" if overlap else "背景与信号在原网格上必须包含相同数量的动量点",
+                region_id=name, signal_indices=sampled(x, y), background_indices=sampled(bx, by),
+                overlap_points=overlap,
+                next_action="返回的 X、Y 是实际采样的首末索引，从 0 开始，含两端。"
+                            "紧邻的背景框从信号边界外第一个采样点开始，不能共用边界采样点。"
+                            "保留原信号框，按原轴坐标、单位和用户确认的方向核对等采样面积的背景。")
+        energy = indices("E", args.get("ranges", {}), region["ranges"])
+        energy = energy[np.argsort(axes["E"][energy], kind="stable")]
+        coordinates = axes["E"][energy]
+        selected[name] = dict(signal_points=len(x)*len(y), background_points=len(bx)*len(by),
+                              energy_count=len(energy), energy_range=[float(coordinates[0]), float(coordinates[-1])])
+        signal_grid, background_grid = np.ix_(x, y, energy), np.ix_(bx, by, energy)
+        for row in rows:
+            _check_cancel(cancel_token)
+            i = row["frame_index"]
+            frame = data[..., i]
+            signal = frame[signal_grid]
+            background = frame[background_grid]
+            value, total, status = None, None, "missing"
+            if (np.isfinite(signal).all() and np.isfinite(background).all()
+                    and (quality is None or (quality[..., i][signal_grid].all()
+                                             and quality[..., i][background_grid].all()))):
+                mass = signal.sum(axis=(0, 1), dtype=np.float64) - background.sum(axis=(0, 1), dtype=np.float64)
+                cumulative = np.cumsum(np.maximum(mass, 0.))
+                total = float(cumulative[-1])
+                status = "zero_total"
+                if total > 0:
+                    pos = int(np.searchsorted(cumulative, quantile*total, side="left" if quantile else "right"))
+                    value = float(coordinates[pos])
+                    status = "ok"
+            row["quantiles"][name] = value
+            row["net_counts"][name] = total
+            row["status"][name] = status
+    scan = view.snapshot.scan
+    kind = str(scan.scan_type or "scan")
+    scan_unit = str(scan.unit or ("fs" if kind == "time" else ""))
+    quantity = ("累计净强度的中位能量 E50" if quantile == 0.5
+                else f"累计净强度的分位能量 (q={quantile:g})")
+    measured = dict(operation="scan_quantile", axis="E", quantile=quantile, rows=rows, frame_count=len(rows),
+                    scan_unit=scan_unit, energy_unit=meta["E"]["unit"], quantity_name=quantity,
+                    definition=("按能量升序，首个净强度为正的采样点" if quantile == 0 else
+                                "按能量升序，归一化累计净强度首次达到指定比例的采样点能量"))
+    evidence = {
+        "target": dict(source_id=view.source_id, page_id=view.page_id, revision=view.revision,
+                       data_generation=int(view.data_generation), scope="source_raw", include_source_transforms=False,
+                       scan_type=kind, scan_unit=scan_unit),
+        "conditions": dict(operation="scan_quantile", regions=regions, units=units, ranges=args.get("ranges", {}),
+                           frame_range=[first, last], quantile=quantile, direction="ascending_energy",
+                           background="equal_area_sum", negative="clip_zero", incomplete="null"),
+        "axes": _build_axes_evidence(meta, SPATIAL_KEYS, retained_axes=["E"]),
+        "selection": selected,
+    }
+    positions = [r["coordinate"] for r in rows]
+    series = [dict(label=name, x_data=positions, y_data=[row["quantiles"][name] for row in rows]) for name in names]
+    lines = dict(xlabel=str(scan.label or kind), x_unit=scan_unit, ylabel=f"Energy quantile ({quantile:g})",
+                 y_unit=meta["E"]["unit"], series=series)
+    curve = None
+    if len(series) == 1:
+        curve = dict(x=positions, y=series[0]["y_data"], xlabel=lines["xlabel"],
+                     x_axis_key="delay" if kind == "time" else kind, x_unit=scan_unit)
+    return {"operation": "scan_quantile", "measured": measured, "evidence": evidence,
+            "curve": curve, "map": None, "units": units, "scan_curves": lines,
+            "axis_info": meta, "_internal": {"is_scan": True}}
+
+
+def _scan_peaks(view, data, quality, axes, meta, times, args, cancel_token):
+    axis = args.get("axis", "E")
+    dim = SPATIAL_KEYS.index(axis)
+    units = args.get("units", "index")
+    regions = args.get("regions", [])
+    names = [item["id"] for item in regions]
+    if not names or len(set(names)) != len(names):
+        raise invalid("regions", "至少一个区域，区域 id 须唯一")
+    diff = args.get("difference")
+    drift = args.get("drift")
+    native = meta[axis]["unit"] or "index"
+    peak_unit, factor = native, 1.0
+    if diff:
+        left, right = diff["left"], diff["right"]
+        if left == right or left not in names or right not in names:
+            raise invalid("difference", "left 和 right 必须是两个不同的区域 id")
+    if diff or drift:
+        peak_unit = (diff or drift).get("unit", native)
+        if peak_unit != native and not (drift and peak_unit == "index"):
+            scales = {"eV": 1.0, "meV": 1e-3}
+            if native not in scales or peak_unit not in scales:
+                raise invalid("difference.unit" if diff else "drift.unit", "仅支持原单位或 eV 与 meV 互换，索引轴请省略 unit")
+            factor = scales[native] / scales[peak_unit]
+
+    scan = view.snapshot.scan
+    kind = str(scan.scan_type or "scan")
+    scan_unit = str(scan.unit or ("fs" if kind == "time" else ""))
+    rows = [{"frame_index": i, "coordinate": float(t), "peaks": {}, "peak_indices": {}, "status": {},
+             "peak_counts": {}, "difference": None, "change": None} for i, t in enumerate(times)]
+    selections = {}
+    for item in regions:
+        name = item["id"]
+        indices = []
+        bounds = {}
+        for role in SPATIAL_KEYS:
+            coords = axes[role]
+            mask = np.ones(coords.size, dtype=bool)
+            for ranges in (args.get("ranges", {}), item["ranges"]):
+                if role in ranges:
+                    if units == "physical":
+                        _check_physical_selectable(role, meta, "ranges")
+                    mask &= _range_keep(coords, ranges[role], units)
+            selected = np.flatnonzero(mask)
+            if not selected.size:
+                raise Rejected("input_unavailable", reason="empty_range", region=name, axis=role)
+            bounds[role] = {"index_range": [int(selected[0]), int(selected[-1])],
+                            "count": int(selected.size),
+                            "coordinates": [float(coords[selected[0]]), float(coords[selected[-1]])]}
+            indices.append(selected)
+        selections[name] = bounds
+        grid = np.ix_(*indices)
+        for i, row in enumerate(rows):
+            _check_cancel(cancel_token)
+            block = data[..., i][grid]
+            valid = quality[..., i][grid] if quality is not None else None
+            position, status, count = _profile_maximum(block, valid, dim, indices[dim])
+            index = int(position) if position is not None else None
+            row["peak_indices"][name] = index
+            row["peaks"][name] = (None if index is None else float(index) if peak_unit == "index"
+                                  else float(axes[axis][index])*factor)
+            row["status"][name] = status
+            row["peak_counts"][name] = count
+
+    baseline = None
+    if diff:
+        for row in rows:
+            a, b = row["peaks"][left], row["peaks"][right]
+            if a is not None and b is not None:
+                row["difference"] = a - b
+        before = diff.get("baseline_before")
+        if before is not None:
+            reference = [row["difference"] for row in rows
+                         if row["coordinate"] < before and row["difference"] is not None]
+            if not reference:
+                raise Rejected("input_unavailable", reason="no_valid_baseline", executed=False)
+            baseline = float(np.mean(reference))
+        for row in rows:
+            if row["difference"] is not None:
+                row["change"] = row["difference"] - (baseline or 0.)
+    measured = {"operation": "scan_peaks", "axis": axis, "scan_unit": scan_unit, "peak_unit": peak_unit,
+                "baseline": baseline, "rows": rows, "frame_count": len(rows)}
+    evidence = {
+        "target": {"source_id": view.source_id, "page_id": view.page_id, "revision": view.revision,
+                   "data_generation": int(view.data_generation), "scope": "source_raw", "include_source_transforms": False,
+                   "scan_type": kind, "scan_unit": scan_unit},
+        "conditions": {"operation": "scan_peaks", "axis": axis, "units": units, "ranges": args.get("ranges", {}),
+                       "regions": regions, "difference": diff, "aggregation": "mean_valid",
+                       "peak_rule": "unique_maximum_nonflat", "missing": "null"},
+        "axes": _build_axes_evidence(meta, SPATIAL_KEYS, retained_axes=[axis]),
+        "selection": selections,
+    }
+    series = ([{"label": f"{left} − {right}", "y_data": [row["change"] for row in rows]}] if diff else
+              [{"label": name, "y_data": [row["peaks"][name] for row in rows]} for name in names])
+    positions = times.tolist()
+    x_unit = scan_unit
+    if drift:
+        normalized = _peak_drift(rows, names, drift, kind, scan_unit)
+        measured["drift"] = normalized
+        evidence["conditions"]["drift"] = {**drift, "duplicates": "mean_valid", "interpolation": "none"}
+        x_unit = normalized["time_unit"]
+        positions = [entry["coordinate"] for entry in normalized["rows"]]
+        series = [{"label": name, "y_data": [entry["changes"][name] for entry in normalized["rows"]]}
+                  for name in names]
+    for item in series:
+        item["x_data"] = positions
+    lines = {"xlabel": str(scan.label or kind), "x_unit": x_unit,
+             "ylabel": "Peak shift" if drift or baseline is not None else "Peak difference" if diff else "Peak position",
+             "y_unit": peak_unit, "series": series}
+    curve = None
+    if len(series) == 1:
+        curve = {"x": positions, "y": series[0]["y_data"], "xlabel": lines["xlabel"],
+                 "x_axis_key": "delay" if kind == "time" else kind, "x_unit": x_unit}
+    return {"operation": "scan_peaks", "measured": measured, "evidence": evidence,
+            "curve": curve, "map": None, "units": units, "scan_curves": lines,
+            "axis_info": meta, "_internal": {"is_scan": True}}
+
+
+def prepare_deferred_measurement(runtime: Any, session: Any, args: Mapping[str, Any], *,
+                                 captured=None) -> DeferredMeasurement:
+    """Resolve image references and capture immutable inputs on the UI thread."""
+    args = deepcopy(dict(args))
     page, source_id, page_id, revision = _target(runtime, session, args)
     _check_revision(args.get("revision"), revision)
+    if captured is not None:
+        _validate_snapshot(page, captured)
     operation = str(args.get("operation") or "")
-    if operation not in ("stats", "profile", "peaks", "map", "scan"):
-        raise invalid("operation", "stats / profile / peaks / map / scan")
-    caller_id_val = _caller_id(runtime)
-    session_id_val = _session_id(session)
+    if operation not in ("stats", "profile", "peaks", "map", "scan", "scan_peaks", "scan_quantile"):
+        raise invalid("operation", "stats / profile / peaks / map / scan / scan_peaks / scan_quantile")
+    session_id = _session_id(session)
+    revocation = getattr(runtime, "_source_revocations", {}).get((session_id, source_id), 0)
+    auth_generation = getattr(runtime, "auth_generation", 0)
     pointing_info: Optional[Dict[str, Any]] = None
-    orig_args = dict(args)
     if args.get("image_id"):
         if args.get("boxes") or args.get("units", "index") != "index":
             raise invalid("image_id", "图上标记不能与物理坐标或 boxes 混用")
@@ -1638,29 +2305,55 @@ def measure(runtime: Any, session: Any, args: Mapping[str, Any], *, captured=Non
         args = dict(args, ranges=ranges, units="index")
         args.pop("boxes", None)
 
-    if operation == "scan":
-        scan_values = None
+    if operation in ("scan", "scan_peaks", "scan_quantile"):
         raw_snapshot = None
-        try:
-            if runtime.data is not None:
+        if operation in ("scan_peaks", "scan_quantile"):
+            raw_snapshot = captured if captured is not None else raw_scan_snapshot(runtime, page_id)
+            if (not source_id or raw_snapshot.source_id != source_id or raw_snapshot.page_id != page_id
+                    or raw_snapshot.scope != "source_raw"):
+                raise Rejected("stale_target", reason="raw_source_mismatch", executed=False)
+        elif runtime.data is not None:
+            try:
                 raw_snapshot = runtime.data.capture_view_data(page_id=page_id, scope="source_raw")
-        except Exception:
-            raw_snapshot = None
+            except Exception:
+                raw_snapshot = None
         snapshot = raw_snapshot if raw_snapshot is not None else _snapshot(runtime, page_id)
+        _validate_snapshot(page, snapshot)
+        params = _page_params(page)
+        view = _PreparedScan(source_id, page_id, str(getattr(page, "title", "") or ""), revision,
+                             str(_snapshot_data_generation(snapshot)), snapshot,
+                             _authoritative_rotation(snapshot, params), tuple(_parse_crop_regions(params)),
+                             pointing_info)
+    else:
+        view = prepare_numeric_view(runtime, session, dict(args, page_id=page_id, revision=revision),
+                                    captured=captured, pointing_info=pointing_info)
+    return DeferredMeasurement(view, args, session_id, _caller_id(runtime), revocation, auth_generation)
+
+
+def compute_deferred_measurement(prepared: DeferredMeasurement, *, cancel_token=None) -> Dict[str, Any]:
+    """Pure worker. A discarded job never creates a usable result reference."""
+    _check_cancel(cancel_token)
+    view, args = prepared.view, prepared.args
+    if isinstance(view, _PreparedScan):
+        source_id, page_id, revision = view.source_id, view.page_id, view.revision
+        snapshot, pointing_info = view.snapshot, view.pointing_info
+        operation = args["operation"]
+        scan_values = None
         snap_scope_val = str(getattr(getattr(snapshot, "scope", ""), "value", getattr(snapshot, "scope", "")) or "")
         snap_gen = _snapshot_data_generation(snapshot)
         scan = getattr(snapshot, "scan", None)
         if scan is not None:
             scan_values = np.asarray(getattr(scan, "values", np.asarray([])), dtype=np.float64).reshape(-1)
-        raw_array = np.asarray(getattr(snapshot, "array", np.asarray([])), dtype=np.float64)
+        raw_array, raw_mask = arrays_in_axis_order(snapshot)
         if scan_values is None or scan_values.size == 0:
             raise Rejected("no_scan", message="当前页面没有可用的扫描轴。")
         if raw_array.ndim != 4:
             raise Rejected("no_scan", message="扫描积分需要完整 4D 帧序列，不能从已求和的 3D 数据反推。")
-        if scan_values.size != raw_array.shape[3]:
+        if (scan_values.size != raw_array.shape[3] or not np.isfinite(scan_values).all()
+                or getattr(scan, "frame_count", scan_values.size) != scan_values.size):
             raise Rejected("input_unavailable", reason="scan_length_mismatch",
                            message=f"扫描轴长度 ({scan_values.size}) 与 4D 帧数 ({raw_array.shape[3]}) 不一致。")
-        if args.get("axis") is not None:
+        if operation == "scan" and args.get("axis") is not None:
             raise invalid("axis", "stats 和 scan 请省略 axis")
         if args.get("border") is not None:
             raise invalid("border", "背景对照请另用 stats 试算")
@@ -1688,19 +2381,28 @@ def measure(runtime: Any, session: Any, args: Mapping[str, Any], *, captured=Non
             scan_meta[role] = axis_meta
         if sorted(dims) == [0, 1, 2] and dims != [0, 1, 2]:
             raw_array = np.transpose(raw_array, dims + [3])
-        scan_params = _page_params(page)
-        scan_rotation = _authoritative_rotation(snapshot, scan_params)
-        scan_boxes = _parse_crop_regions(scan_params)
-        if (abs(scan_rotation) >= 1e-6 or scan_boxes) and raw_array.ndim == 4:
-            raw_array = np.asarray(raw_array, dtype=np.float64)
+            if raw_mask is not None:
+                raw_mask = np.transpose(raw_mask, dims + [3])
+        if operation == "scan_peaks":
+            return _scan_peaks(view, raw_array, raw_mask, vals, scan_meta, scan_values, args, cancel_token)
+        if operation == "scan_quantile":
+            return _scan_quantile(view, raw_array, raw_mask, vals, scan_meta, scan_values, args, cancel_token)
+        scan_rotation = view.rotation_deg
+        scan_boxes = view.boxes
+        applied = getattr(snapshot, "metadata", {}) or {}
+        crop_mask = None
+        if abs(scan_rotation) >= 1e-6 or scan_boxes:
             spatial_shape = tuple(int(size) for size in raw_array.shape[:3])
-            if abs(scan_rotation) >= 1e-6 and roles[:2] == ["X", "Y"]:
+            if abs(scan_rotation) >= 1e-6 and not applied.get("rotation_applied"):
                 try:
                     border_mask = np.asarray(xy_canvas_mask(spatial_shape[:2], scan_rotation), dtype=bool)
                     frames = []
                     for frame_index in range(raw_array.shape[3]):
+                        _check_cancel(cancel_token)
                         frame = raw_array[..., frame_index]
                         finite = np.isfinite(frame)
+                        if raw_mask is not None:
+                            finite &= raw_mask[..., frame_index]
                         filled = np.where(finite, frame, 0.0).astype(np.float32)
                         rotated = _ndimage_rotate(filled, scan_rotation, axes=(0, 1), reshape=False,
                                                   order=1, mode="constant", cval=0.0).astype(np.float64)
@@ -1713,24 +2415,32 @@ def measure(runtime: Any, session: Any, args: Mapping[str, Any], *, captured=Non
                             fmask &= rotated_finite > 0.5
                         frames.append(np.where(fmask, rotated, np.nan))
                     raw_array = np.stack(frames, axis=3)
+                    raw_mask = None  # Invalid inputs were excluded before rotation and restored as NaN.
+                except JobCancelled:
+                    raise
                 except Exception as exc:
                     raise Rejected("input_unavailable", reason="rotation_replay_failed",
                                    message="扫描旋转条件无法重放：" + str(exc)[:160])
-            if scan_boxes:
+            if scan_boxes and not applied.get("crop_applied"):
                 coords3 = {role: np.asarray(vals[role], dtype=np.float64) for role in roles}
+                # Replay geometric operations independently of any frame's missing values.
+                # Erasure and rotated selections leave holes inside the bounding box.
                 context = {
-                    "view": "3d", "data": raw_array[..., 0], "coords": coords3,
+                    "view": "3d", "data": np.ones(spatial_shape, dtype=np.float32), "coords": coords3,
                     "full_shape": spatial_shape, "rotation_angle": scan_rotation,
                 }
                 try:
                     result_ctx = apply_crop_regions(context, scan_boxes, rotation_angle=scan_rotation)
                     if result_ctx.get("crop_empty") or result_ctx.get("view") != "3d":
                         raise Rejected("empty_source", message="页面裁剪后没有可做逐帧积分的三维数据。")
+                    crop_mask = np.isfinite(_crop_valid_values(result_ctx))
                     bounds = result_ctx.get("data_bounds")
                     if isinstance(bounds, (list, tuple)) and len(bounds) == 6:
                         slices = tuple(slice(int(bounds[2 * i]), int(bounds[2 * i + 1]) + 1)
                                        for i in range(3)) + (slice(None),)
-                        raw_array = np.ascontiguousarray(raw_array[slices])
+                        raw_array = raw_array[slices]
+                        if raw_mask is not None:
+                            raw_mask = raw_mask[slices]
                         vals = {
                             role: np.asarray(coords3[role][bounds[2 * i]:bounds[2 * i + 1] + 1],
                                              dtype=np.float64)
@@ -1744,21 +2454,29 @@ def measure(runtime: Any, session: Any, args: Mapping[str, Any], *, captured=Non
                     raise Rejected("input_unavailable", reason="crop_replay_failed",
                                    message="页面选区裁剪无法重放：" + str(exc)[:160])
         # 构造仅空间的三维选取掩膜（不依赖数据值）。
-        dummy = np.zeros(tuple(int(vals[role].size) for role in roles), dtype=np.float64)
-        spatial_mask = _selection_mask(dummy, roles, vals, args, meta=scan_meta)
+        spatial_mask = _selection_mask(raw_array[..., 0], roles, vals, args, meta=scan_meta)
+        if crop_mask is not None:
+            spatial_mask &= crop_mask
         if not np.any(spatial_mask):
             raise Rejected("input_unavailable", reason="empty_range")
-        snap_mask = getattr(snapshot, "mask", None)
-        if snap_mask is not None and snap_mask.shape == raw_array.shape:
-            effective_valid = spatial_mask[..., None] & np.asarray(snap_mask, dtype=bool)
-        else:
-            effective_valid = np.broadcast_to(spatial_mask[..., None], raw_array.shape)
-        masked = np.where(effective_valid, raw_array, np.nan)
-        valid = np.isfinite(masked)
-        sums = np.nansum(masked, axis=(0, 1, 2), dtype=np.float64)
-        any_valid = np.any(valid, axis=(0, 1, 2))
-        y_values = np.where(any_valid, sums, np.nan)
-        valid_frame_count = int(np.count_nonzero(any_valid))
+        # Apply the same spatial domain to each frame, with independent quality and finite masks.
+        y_values = np.full(scan_values.size, np.nan)
+        valid = np.zeros_like(spatial_mask)
+        selected_voxels = valid_voxels = 0
+        frame_counts = []
+        for index in range(scan_values.size):
+            _check_cancel(cancel_token)
+            frame = raw_array[..., index]
+            selected = spatial_mask if raw_mask is None else spatial_mask & raw_mask[..., index]
+            selected_voxels += int(np.count_nonzero(selected))
+            keep = selected & np.isfinite(frame)
+            count = int(np.count_nonzero(keep))
+            frame_counts.append(count)
+            if count:
+                valid |= keep
+                valid_voxels += count
+                y_values[index] = np.sum(frame, where=keep, dtype=np.float64)
+        valid_frame_count = int(np.count_nonzero(np.isfinite(y_values)))
         if valid_frame_count == 0:
             raise Rejected("input_unavailable", reason="empty_range",
                            message="所选空间范围在所有扫描帧上均无有效有限值。")
@@ -1777,12 +2495,10 @@ def measure(runtime: Any, session: Any, args: Mapping[str, Any], *, captured=Non
             if scan_meta[role].get("source") == "length_mismatch":
                 warnings.append(f"轴 {role} 坐标长度与数组不符，已退回索引，不可用于物理范围选择。")
         visual_status, visual_info = _verify_visual_alignment(
-            pointing_info, sel_evidence["actual_index_ranges"], roles
+            pointing_info, sel_evidence["actual_index_ranges"], roles, valid
         )
         if visual_status == "mismatch":
             warnings.append("图上定位区域或法向层与实际扫描取样范围不一致。")
-        selected_voxels = int(np.count_nonzero(effective_valid))
-        valid_voxels = int(np.count_nonzero(valid))
         scan_evidence = {
             "target": {
                 "source_id": source_id,
@@ -1815,7 +2531,6 @@ def measure(runtime: Any, session: Any, args: Mapping[str, Any], *, captured=Non
             "visual": visual_info,
             "warnings": warnings,
         }
-        result_id = "res-" + uuid.uuid4().hex[:12]
         curve = {
             "x": scan_values.tolist(),
             "y": [float(v) if np.isfinite(v) else None for v in y_values.tolist()],
@@ -1837,18 +2552,13 @@ def measure(runtime: Any, session: Any, args: Mapping[str, Any], *, captured=Non
             "scan_unit": unit,
             "total": float(np.nansum(y_values)) if np.isfinite(y_values).any() else None,
             "trace": {"x_min": float(scan_values.min()), "x_max": float(scan_values.max())},
-            "checks": [{"total": float(value) if np.isfinite(value) else None} for value in y_values.tolist()],
+            "checks": [{"total": float(value) if np.isfinite(value) else None,
+                        "coordinate": float(coordinate), "valid_count": count}
+                       for value, coordinate, count in zip(y_values, scan_values, frame_counts)],
         }
-        runtime._measure_results[result_id] = {
-            "result_id": result_id,
-            "caller_id": caller_id_val,
-            "session_id": session_id_val,
+        return {
             "operation": "scan",
-            "source_id": source_id,
-            "page_id": page_id,
-            "revision": revision,
-            "data_generation": snap_gen,
-            "title": str(getattr(page, "title", "") or ""),
+            "units": measured["units"],
             "curve": curve,
             "map": None,
             "measured": measured,
@@ -1870,27 +2580,30 @@ def measure(runtime: Any, session: Any, args: Mapping[str, Any], *, captured=Non
                 "data_generation": snap_gen,
             },
         }
-        return {"ok": True, "result_id": result_id, "source_id": source_id, "page_id": page_id,
-                "revision": revision, "operation": "scan", "measured": measured,
-                "evidence": scan_evidence,
-                "frame_count": int(scan_values.size)}
+    return compute_numeric_measurement(view, args, cancel_token=cancel_token)
 
-    prepared = prepare_numeric_view(
-        runtime,
-        session,
-        args,
-        captured=captured,
-        pointing_info=pointing_info,
-    )
-    computed = compute_numeric_measurement(prepared, args)
-    return register_numeric_measurement(
-        runtime,
-        session,
-        prepared,
-        computed,
-        caller_id=caller_id_val,
-        reverify=False,
-    )
+
+def register_deferred_measurement(runtime: Any, session: Any, prepared: DeferredMeasurement,
+                                  computed: Mapping[str, Any], *, approved_once: bool = False) -> Dict[str, Any]:
+    """Revalidate on delivery, including a revoke followed by an immediate re-grant."""
+    key = (prepared.session_id, prepared.view.source_id)
+    if (_session_id(session) != prepared.session_id or _caller_id(runtime) != prepared.caller_id
+            or getattr(runtime, "_source_revocations", {}).get(key, 0) != prepared.source_revocation
+            or getattr(runtime, "auth_generation", 0) != prepared.auth_generation):
+        raise Rejected("not_authorized", reason="measurement_scope_changed", executed=False,
+                       next_action="测量期间授权或会话已变化，请核对当前页面权限后重新 measure。")
+    return register_numeric_measurement(runtime, session, prepared.view, computed,
+                                        caller_id=prepared.caller_id, approved_once=approved_once)
+
+
+def measure(runtime: Any, session: Any, args: Mapping[str, Any], *, captured=None) -> Dict[str, Any]:
+    prepared = prepare_deferred_measurement(runtime, session, args, captured=captured)
+    call = tool_dispatch.current_call_context()
+    token = call.cancel_token if call else None
+    computed = compute_deferred_measurement(prepared, cancel_token=token)
+    _check_cancel(token)
+    # Synchronous dispatch reaches this handler only after runtime authorization.
+    return register_deferred_measurement(runtime, session, prepared, computed, approved_once=call is not None)
 
 
 # --------------------------------------------------------------------------- preview / commit_result
@@ -1899,8 +2612,27 @@ def measure(runtime: Any, session: Any, args: Mapping[str, Any], *, captured=Non
 def _render_result_png(result: Mapping[str, Any]) -> Tuple[bytes, Dict[str, Any]]:
     curve = result.get("curve")
     map_spec = result.get("map")
+    scan = result.get("scan_curves")
     figure = Figure(figsize=(7.2, 4.6), layout="constrained")
-    if isinstance(curve, Mapping) and curve.get("x") is not None:
+    if isinstance(scan, Mapping) and scan.get("series"):
+        ax = figure.subplots()
+        for item in scan["series"]:
+            x = np.asarray(item["x_data"], dtype=np.float64)
+            y = np.asarray(item["y_data"], dtype=np.float64)
+            ax.plot(x, y, marker="o", markersize=3)
+        for key, setter in (("x", ax.set_xlabel), ("y", ax.set_ylabel)):
+            label = str(scan.get(key + "label") or key.upper())
+            unit = str(scan.get(key + "_unit") or "")
+            if unit and f"({unit})" not in label:
+                label += f" ({unit})"
+            setter(label, parse_math=False)
+        labels = [str(item["label"]) for item in scan["series"]]
+        legend = ax.legend(ax.lines, labels, loc="center left", bbox_to_anchor=(1, .5),
+                           frameon=False, fontsize="small")
+        for text in legend.get_texts():
+            text.set_parse_math(False)
+        metadata = {"curve_count": len(labels), "labels": labels}
+    elif isinstance(curve, Mapping) and curve.get("x") is not None:
         ax = figure.subplots()
         x = np.asarray(curve["x"], dtype=np.float64)
         y = np.asarray([np.nan if item is None else item for item in curve["y"]], dtype=np.float64)
@@ -1922,23 +2654,51 @@ def _render_result_png(result: Mapping[str, Any]) -> Tuple[bytes, Dict[str, Any]
         metadata = {"shape": [int(data.shape[0]), int(data.shape[1])]}
     else:
         raise Rejected("empty_plot", message="该临时结果没有可绘制图像。")
-    from io import BytesIO
+    return render_figure_png(figure), metadata
 
-    stream = BytesIO()
-    FigureCanvasAgg(figure).print_png(stream)
-    return stream.getvalue(), metadata
+
+def _committable_artifacts(result: Mapping[str, Any]) -> List[str]:
+    operation = result.get("operation")
+    if operation in ("scan_peaks", "scan_quantile") and result.get("scan_curves"):
+        return ["scan_curve"]
+    if operation in ("scan", "profile") and result.get("curve"):
+        return ["slice_dos"]
+    if operation == "map":
+        axes = frozenset((result.get("map") or {}).get("axes") or ())
+        return [kind for kind, pair in _MAP_AXES.items() if axes == pair]
+    return []
+
+
+_MAP_AXES = {"slice_xy": {"X", "Y"}, "slice_xz": {"X", "E"}, "slice_yz": {"Y", "E"}}
+
+
+def _owned_result(runtime: Any, session: Any, result_id: str, label: str) -> Dict[str, Any]:
+    result = (getattr(runtime, "_measure_results", {}) or {}).get(result_id)
+    if result is None:
+        raise Rejected("not_found", field="result_id", reason="measurement_reference_missing", executed=False,
+                       message=f"找不到{label}，本次未写入。",
+                       next_action="核对本会话 measure 成功回执的 result_id 原值，勿使用页面、图片或请求 ID。"
+                                   "曾尝试提交时先用 get_workspace 核对已登记页，确认缺失后再在同一原页重新 measure。")
+    _check_ref_owner(result, runtime, session, label)
+    return result
+
+
+def resolve_result_target(runtime: Any, session: Any, args: Mapping[str, Any]) -> Dict[str, Any]:
+    """Resolve references before runtime authorization, never infer a result from focus or recency."""
+    result = _owned_result(runtime, session, str(args.get("result_id") or ""), "临时测量结果")
+    resolved = dict(args)
+    if not str(resolved.get("page_id") or "").strip():
+        resolved["page_id"] = result["page_id"]
+    return resolved
 
 
 def _ensure_result_access(runtime: Any, session: Any, result_id: str, page_id: str, revision: str,
                           *, current_data_generation: Optional[int] = None,
                           label: str = "临时结果") -> Dict[str, Any]:
-    result = (getattr(runtime, "_measure_results", {}) or {}).get(result_id)
-    if result is None:
-        raise Rejected("not_found", message=f"找不到{label} {result_id}，请重新调用 measure。")
-    _check_ref_owner(result, runtime, session, label)
+    result = _owned_result(runtime, session, result_id, label)
     if str(result.get("page_id") or "") != page_id:
         raise Rejected("stale_target", reason="target_changed", field="page_id", executed=False,
-                       next_action=f"{label}属于其他页面：请对原页重新调用 measure 后再操作。")
+                       next_action=f"{label}属于其他页面，请原样传入同一次 measure 回执的 page_id、revision 和 result_id。")
     if result.get("revision") != revision:
         raise Rejected("stale_target", reason="revision_changed", field="revision", executed=False,
                        next_action="页面已变化：请对同一页面调用 describe_page 获取新 revision 并重新 measure。")
@@ -1949,14 +2709,97 @@ def _ensure_result_access(runtime: Any, session: Any, result_id: str, page_id: s
     return result
 
 
-def _live_data_generation(runtime: Any, page_id: str) -> Optional[int]:
-    try:
-        snapshot, _view_id = runtime._snapshot_for_page(page_id)
-    except Exception:
-        snapshot = None
-    if snapshot is None:
-        return None
-    return _snapshot_data_generation(snapshot)
+def _live_data_generation(runtime: Any, page_id: str) -> int:
+    # Missing or mismatched snapshots must never disable the generation check.
+    return _snapshot_data_generation(_snapshot(runtime, page_id))
+
+
+def bind_measured_series(runtime: Any, session: Any, args: Mapping[str, Any],
+                         params: Dict[str, Any]) -> Dict[str, Any]:
+    """Resolve an explicitly referenced group atomically. Never infer identity from values."""
+    spec = params.get("curves")
+    series = spec.get("series") if isinstance(spec, Mapping) else None
+    referenced = isinstance(series, (list, tuple)) and any(
+        isinstance(item, Mapping) and "result_id" in item for item in series)
+    if not referenced and "measured_series" not in params:
+        return params
+    consumer = page_provider(runtime, args.get("page_kind"))
+    if getattr(consumer, "accepts_measured_series", False) is not True:
+        if referenced:
+            raise invalid("page_kind", "请用 list_page_types 选择声明 accepts_measured_series 的页型",
+                          reason="measurement_input_not_supported")
+        return params
+    if "measured_series" in params:
+        raise invalid("params.measured_series", "测量来源由宿主填写，请在 curves.series 指定 result_id")
+    field = "params.curves.series"
+    if len(series) > 12 or any(
+            not isinstance(item, Mapping) or set(item) - {"result_id", "label"}
+            or not isinstance(item.get("result_id"), str) or not 0 < len(item["result_id"].strip()) <= 128
+            or ("label" in item and not isinstance(item.get("label"), str))
+            for item in series):
+        raise invalid(field, "最多 12 条引用，每条只填 result_id 和可选 label，不混填手工坐标")
+    ids = [item["result_id"] for item in series]
+    if len(set(ids)) != len(ids):
+        raise invalid(field, "每项使用不同的测量引用")
+    parent = args.get("parent_page_id")
+    if not parent:
+        raise invalid("parent_page_id", "本组 measure 回执共同的 page_id")
+    _, source_id, page_id, revision = _target(runtime, session, dict(args, page_id=parent))
+    _check_revision(args.get("revision"), revision)
+    generation = _live_data_generation(runtime, page_id)
+    valid, stale = {}, []
+    for rid in ids:
+        try:
+            result = _ensure_result_access(runtime, session, rid, page_id, revision,
+                                           current_data_generation=generation)
+        except Rejected as exc:
+            if exc.details.get("reason") not in (
+                    "measurement_reference_missing", "revision_changed", "data_generation_changed"):
+                raise
+            stale.append(rid)
+            continue
+        if result.get("source_id") != source_id:
+            raise Rejected("stale_target", reason="source_changed", field=field, executed=False)
+        if "scan_curve" in _committable_artifacts(result):
+            raise invalid(field, "同一页面的 scan 或 profile 单曲线引用",
+                          action="多区域扫描已支持同图。用包含所需区域的整组测量 result_id "
+                                 "一次 commit_result，artifact 选 scan_curve，填写 criterion。"
+                                 "若只有分散测量，先用原操作一次测完所需 regions，勿手抄数组或逐条建页。")
+        if result.get("operation") not in ("scan", "profile") or not result.get("curve"):
+            raise invalid(field, "同一页面的 scan 或 profile 单曲线引用")
+        valid[rid] = result
+    if stale:
+        raise Rejected(
+            "stale_target", field=field, reason="measurement_references_expired", executed=False,
+            expired_result_ids=stale, valid_result_ids=list(valid),
+            message="未登记曲线组。失效或缺失的引用为 " + "、".join(stale) + "。",
+            next_action="按原区域重新 measure 失效项，保留 valid_result_ids 中的有效项，"
+                        "使用更新后的整组引用和新 request_id 重试。")
+    first_result = valid[ids[0]]
+    first = first_result["curve"]
+    axis = first.get("x_axis_key")
+    unit = first.get("x_unit") or first_result["axis_info"].get(axis, {}).get("unit", "")
+    operation = first_result["operation"]
+    if spec.get("x_unit") not in (None, "", unit):
+        raise invalid("params.curves.x_unit", f"沿用原始测量单位 {unit} 或省略此字段")
+    lines, origins = [], []
+    for item in series:
+        rid = item["result_id"]
+        result = valid[rid]
+        curve = result["curve"]
+        if (result["operation"] != operation or curve.get("x_axis_key") != axis
+                or (curve.get("x_unit") or result["axis_info"].get(axis, {}).get("unit", "")) != unit):
+            raise invalid(field, "同一测量方式、坐标轴和单位的曲线")
+        lines.append({"label": item.get("label") or f"曲线 {len(lines) + 1}",
+                      "x_data": list(curve["x"]), "y_data": list(curve["y"])})
+        origins.append({"result_id": rid, "operation": operation, "evidence": result.get("evidence")})
+    curves = dict(spec, series=lines, x_axis_key=axis, x_unit=unit)
+    curves.setdefault("xlabel", first.get("xlabel") or "")
+    curves.setdefault("ylabel", "Intensity")
+    if any(line["x_data"] != lines[0]["x_data"] for line in lines[1:]):
+        curves["x_match_policy"] = "per_curve"
+    return dict(params, curves=curves, source_revision=revision, data_generation=generation,
+                measured_series=origins)
 
 
 def _active_indices_per_dim(mask: np.ndarray) -> List[Tuple[int, ...]]:
@@ -1995,9 +2838,22 @@ def _evaluate_review(runtime: Any, session: Any, target_result: Dict[str, Any],
     if control in ("region", "layer") and not control_id:
         raise invalid("review.control_id", "control=region 或 layer 时必须提供对照 stats 的 control_id")
 
+    def review_stats(rid, field, label):
+        try:
+            return _ensure_result_access(runtime, session, rid, page_id, revision,
+                                         current_data_generation=live_gen, label=label)
+        except Rejected as exc:
+            if exc.details.get("reason") != "measurement_reference_missing":
+                raise
+            raise Rejected(
+                exc.code, field=f"review.{field}", reason="measurement_reference_missing",
+                message=f"找不到{label}。{field} 需要 stats 的 result_id，不能用框号、峰号或页面 ID。",
+                next_action="先核对本页已有的统计回执，缺失时在原区域调用 measure(operation='stats')。"
+                            "原样使用成功回执的 result_id。若只需预览，可省略 review。",
+                executed=False, retryable=False) from exc
+
     target_id = str(target_result.get("result_id") or "")
-    sig_result = _ensure_result_access(runtime, session, signal_id, page_id, revision,
-                                       current_data_generation=live_gen, label="候选统计结果")
+    sig_result = review_stats(signal_id, "signal_id", "候选统计结果")
     if sig_result.get("operation") != "stats":
         raise Rejected("invalid_arguments", reason="signal_not_stats", field="review.signal_id", executed=False,
                        message="signal_id 必须引用成功的 stats 测量结果。")
@@ -2031,8 +2887,7 @@ def _evaluate_review(runtime: Any, session: Any, target_result: Dict[str, Any],
             elif isinstance(sig_mask, np.ndarray) and border_mask.shape == sig_mask.shape and np.any(sig_mask & border_mask):
                 reasons.append("overlap")
     else:
-        ctrl_result = _ensure_result_access(runtime, session, control_id, page_id, revision,
-                                            current_data_generation=live_gen, label="对照统计结果")
+        ctrl_result = review_stats(control_id, "control_id", "对照统计结果")
         if ctrl_result.get("operation") != "stats":
             raise Rejected("invalid_arguments", reason="control_not_stats", field="review.control_id", executed=False,
                            message="control_id 必须引用成功的 stats 测量结果。")
@@ -2242,16 +3097,12 @@ def _evaluate_review(runtime: Any, session: Any, target_result: Dict[str, Any],
 
 def preview(runtime: Any, session: Any, args: Mapping[str, Any]) -> Dict[str, Any]:
     result_id = str(args.get("result_id") or "")
-    # Check existence/owner first so cross-session access returns not_authorized without leaking page info.
-    raw_result = (getattr(runtime, "_measure_results", {}) or {}).get(result_id)
-    if raw_result is None:
-        raise Rejected("not_found", message=f"找不到临时结果 {result_id}，请重新调用 measure。")
-    _check_ref_owner(raw_result, runtime, session, "临时结果")
+    args = resolve_result_target(runtime, session, args)
     _page, source_id, page_id, revision = _target(runtime, session, args)
-    _check_revision(args.get("revision"), revision)
     live_gen = _live_data_generation(runtime, page_id)
     result = _ensure_result_access(runtime, session, result_id, page_id, revision,
                                    current_data_generation=live_gen, label="临时结果")
+    _check_revision(args.get("revision"), revision)
     payload: Dict[str, Any] = {
         "ok": True,
         "result_id": result_id,
@@ -2261,6 +3112,7 @@ def preview(runtime: Any, session: Any, args: Mapping[str, Any]) -> Dict[str, An
         "operation": result.get("operation"),
         "measured": result.get("measured"),
         "evidence": result.get("evidence"),
+        "committable_artifacts": _committable_artifacts(result),
     }
     if args.get("review") is not None:
         payload["review"] = _evaluate_review(
@@ -2297,6 +3149,7 @@ def _curve_snapshot_dict(curve: Mapping[str, Any], *, title: str, curve_kind: st
         "label": label or title or "Curve",
         "xlabel": str(curve.get("xlabel") or ""),
         "x_axis_key": str(curve.get("x_axis_key") or "E"),
+        "x_unit": str(curve.get("x_unit") or ""),
         "x_data": [float(v) if np.isfinite(v) else None
                    for v in np.asarray(curve.get("x"), dtype=np.float64).tolist()],
         "y_data": [float(v) if v is not None and np.isfinite(v) else None
@@ -2310,21 +3163,18 @@ def commit_result(runtime: Any, session: Any, args: Mapping[str, Any]) -> Dict[s
     criterion = str(args.get("criterion") or "").strip()
     request_id = str(args.get("request_id") or "")
     review_id = str(args.get("review_id") or "").strip()
-    if artifact not in ("slice_xy", "slice_xz", "slice_yz", "slice_dos"):
-        raise invalid("artifact", "slice_xy / slice_xz / slice_yz / slice_dos")
+    if artifact not in ("slice_xy", "slice_xz", "slice_yz", "slice_dos", "scan_curve"):
+        raise invalid("artifact", "slice_xy / slice_xz / slice_yz / slice_dos / scan_curve")
     if not criterion:
         raise invalid("criterion", "非空判据")
     if not request_id:
         raise invalid("request_id", "唯一请求 ID")
-    raw_result = (getattr(runtime, "_measure_results", {}) or {}).get(result_id)
-    if raw_result is None:
-        raise Rejected("not_found", message="找不到临时测量结果，请重新 measure。")
-    _check_ref_owner(raw_result, runtime, session, "临时测量结果")
+    args = resolve_result_target(runtime, session, args)
     page, source_id, page_id, revision = _target(runtime, session, args)
-    _check_revision(args.get("revision"), revision)
     live_gen = _live_data_generation(runtime, page_id)
     result = _ensure_result_access(runtime, session, result_id, page_id, revision,
                                    current_data_generation=live_gen, label="临时测量结果")
+    _check_revision(args.get("revision"), revision)
 
     def _commit() -> Dict[str, Any]:
         committed = getattr(runtime, "_committed_results", None)
@@ -2374,16 +3224,23 @@ def commit_result(runtime: Any, session: Any, args: Mapping[str, Any]) -> Dict[s
             verification_status = "numeric_only_with_unresolved_dispute"
             dispute_note = dict(unresolved)
 
-        if key in committed:
-            return failure(
-                "repeated_operation",
-                message="这个临时结果与产物已经提交过；请核对原回执并继续后续步骤。",
-                executed=False,
-            )
-
         evidence_summary = result.get("evidence")
         title = str(getattr(page, "title", "") or "Result")
-        if artifact == "slice_dos":
+        if result.get("operation") in ("scan_peaks", "scan_quantile") or artifact == "scan_curve":
+            if artifact != "scan_curve" or not result.get("scan_curves"):
+                raise invalid("artifact", "逐帧峰位与能量分位数只能提交为 scan_curve")
+            lines = result["scan_curves"]
+            params = {"criterion": criterion, "source_page_id": page_id, "verification_status": verification_status,
+                      "evidence": evidence_summary, "measurement": result["measured"]}
+            if len(lines["series"]) == 1:
+                page_kind = "builtin:generic_curve"
+                params["base_curve"] = {**{k: v for k, v in lines.items() if k != "series"},
+                                        **lines["series"][0], "x_axis_key": result["curve"]["x_axis_key"]}
+            else:
+                page_kind = "builtin:generic_curves"
+                params["curves"] = lines
+            page_title = f"{lines['ylabel']} · {title}"[:60]
+        elif artifact == "slice_dos":
             curve = result.get("curve")
             if not isinstance(curve, Mapping) or curve.get("x") is None:
                 raise Rejected("invalid_value", field="artifact", reason="not_a_curve",
@@ -2414,7 +3271,7 @@ def commit_result(runtime: Any, session: Any, args: Mapping[str, Any]) -> Dict[s
             page_title = f"切片积分 · {title}"[:60]
         else:
             map_spec = result.get("map")
-            expected_axes = {"slice_xy": {"X", "Y"}, "slice_xz": {"X", "E"}, "slice_yz": {"Y", "E"}}[artifact]
+            expected_axes = _MAP_AXES[artifact]
             if not isinstance(map_spec, Mapping) or map_spec.get("data") is None:
                 raise Rejected("invalid_value", field="artifact", reason="not_a_map",
                                next_action="切面结果需要 measure(operation='map') 产生的二维结果。")
@@ -2450,9 +3307,21 @@ def commit_result(runtime: Any, session: Any, args: Mapping[str, Any]) -> Dict[s
                 params["unresolved_dispute"] = dispute_note
             page_kind = "builtin:generic_map2d"
             page_title = f"二维结果 · {title}"[:60]
+        # Guard re-entrant writes with a different request_id and lost workspace replies.
+        with runtime._request_lock:
+            if key in committed:
+                if not committed[key]:
+                    return failure("write_unknown", reason="registration_pending", retryable=False,
+                                   next_action="登记可能已执行，请用 get_workspace 核对，勿自动重试。")
+                return failure(
+                    "repeated_operation", message="这个临时结果与产物已经提交过。", executed=False,
+                    retryable=False, next_action="用原回执的 result_page_id 调用 describe_page 核对已登记页。",
+                )
+            committed[key] = ""
         receipt = runtime.workspace.create_page(
             page_kind,
             source_id=source_id or None,
+            parent_page_id=page_id,
             params=params,
             title=page_title,
             open_view=False,
@@ -2460,8 +3329,15 @@ def commit_result(runtime: Any, session: Any, args: Mapping[str, Any]) -> Dict[s
         )
         payload = _receipt_dict(receipt)
         if not payload.get("ok"):
+            if receipt is None or payload.get("page_registered") or payload.get("page_id"):
+                return failure("write_unknown", retryable=False,
+                               next_action="未确认结果页登记状态，请先用 get_workspace 回读，勿重复提交。")
+            committed.pop(key, None)
             return failure(str(payload.get("code") or "action_failed"), message=str(payload.get("message") or "创建结果页失败。"))
         new_page_id = str(payload.get("page_id") or "")
+        if not new_page_id:
+            return failure("write_unknown", retryable=False,
+                           next_action="结果页回执缺少页号，请先用 get_workspace 回读，勿重复提交。")
         committed[key] = new_page_id
         out: Dict[str, Any] = {
             "ok": True,
@@ -2476,8 +3352,21 @@ def commit_result(runtime: Any, session: Any, args: Mapping[str, Any]) -> Dict[s
             "page_id": new_page_id,
             "result_page_id": new_page_id,
             "source_page_id": page_id,
-            "revision": revision,
+            "parent_page_id": page_id,
+            "source_revision": revision,
+            "page_registered": True,
+            "view_opened": False,
+            "focused": False,
         }
+        # A new page has its own revision even while it has no view.
+        try:
+            result_revision = runtime.page_revision(new_page_id)
+        except Exception:
+            result_revision = None
+        if result_revision:
+            out["revision"] = result_revision
+        else:
+            out["next_action"] = "结果页已登记，请先用 result_page_id 调用 describe_page 读取版本，勿重复提交。"
         if evidence_summary is not None:
             out["evidence"] = evidence_summary
         if review_summary is not None:
@@ -2533,17 +3422,24 @@ def _map_ui_control(key: str, value: Any, section: str = "main") -> Dict[str, An
     }
 
 
-def inspect_controls(runtime: Any, session: Any, args: Mapping[str, Any]) -> Dict[str, Any]:
-    page, source_id, page_id, revision = _target(runtime, session, args)
+def _require_view(runtime: Any, page_id: str) -> str:
     view_id = _find_view_id(runtime, page_id)
     if not view_id:
         raise Rejected(
-            "stale_target", reason="focus_changed", field="page_id", executed=False,
-            next_action="目标页未绑定任何视图：请先调用 manage_view(action='activate_page') 激活该页面后再检查控件。",
+            "view_not_found", reason="view_required", field="page_id", executed=False,
+            message="该操作需要目标页绑定的视图，当前页面仅已登记。",
+            next_action="请用 manage_view(action='open', page_id=原页号, activate=false, request_id=新请求号)"
+                        " 单独打开视图，再 inspect_controls。描述、数值测量或导出可直接指定 page_id。",
         )
+    return view_id
+
+
+def inspect_controls(runtime: Any, session: Any, args: Mapping[str, Any]) -> Dict[str, Any]:
+    page, source_id, page_id, revision = _target(runtime, session, args)
     section = str(args.get("section") or "main")
     if section not in ("main", "widgets", "canvas", "denoise"):
         raise invalid("section", "main / widgets / canvas / denoise")
+    view_id = _require_view(runtime, page_id) if section == "canvas" else _find_view_id(runtime, page_id)
     search = str(args.get("search") or "").strip().lower()
     params = _page_params(page)
     placeholder = _is_placeholder_page(runtime, page)
@@ -2553,16 +3449,23 @@ def inspect_controls(runtime: Any, session: Any, args: Mapping[str, Any]) -> Dic
             if section == "denoise" and "denoise" not in str(key).lower():
                 continue
             control = _map_ui_control(str(key), params[key], section=section)
+            if key == "scene" and is_scene(runtime, page):
+                control["description"] = "用完整场景 JSON 替换（最多 4096 字符）。只调相机请使用相机动作。"
+                if len(control["value"]) > 4096:
+                    control.pop("value")
+                    control.update(value_omitted=True, scene_summary=scene_summary(page))
             if placeholder:
                 control["editable"] = False
                 control["description"] = "缺失插件占位页只读参数，不能修改。"
             controls.append(control)
         if section == "main":
             for action_id, label in (
-                ("action:refresh", "刷新当前视图"),
-                ("action:activate", "激活当前页面"),
-                ("action:duplicate", "复制当前页面并打开"),
+                ("action:refresh", "刷新目标视图"),
+                ("action:activate", "激活目标页面"),
+                ("action:duplicate", "复制目标页面并打开"),
             ):
+                if not view_id and action_id == "action:refresh":
+                    continue
                 controls.append({
                     "id": action_id, "label": label, "section": "main",
                     "type": "action", "value": "click", "editable": True,
@@ -2597,7 +3500,7 @@ def inspect_controls(runtime: Any, session: Any, args: Mapping[str, Any]) -> Dic
         active_tool_id = str(getattr(active_tool, "tool_id", "") or "")
         for provider in contributions:
             tool_id = str(getattr(provider, "tool_id", "") or "")
-            if not tool_id:
+            if not tool_id or not runtime._allows_action(provider):
                 continue
             controls.append({
                 "id": f"canvas_tool:{tool_id}",
@@ -2621,6 +3524,7 @@ def inspect_controls(runtime: Any, session: Any, args: Mapping[str, Any]) -> Dic
         "page_id": page_id,
         "revision": revision,
         "view_id": view_id,
+        "view_bound": bool(view_id),
         "section": section,
         "readonly_placeholder": placeholder,
         "controls": controls,
@@ -2638,6 +3542,54 @@ def _parse_control_value(text: Any) -> Any:
         return raw
 
 
+def _control_params(runtime, session, contribution, value, page_id, source_id):
+    """A widget must address the inspected page, including when another session owns focus."""
+    if not isinstance(value, dict) and value != "click":
+        raise invalid("value", "插件控件需要 JSON 对象或 click")
+    params = dict(value) if isinstance(value, dict) else {}
+    schema = contribution.parameters_schema or {}
+    fields = schema.get("properties") or {}
+    required = schema.get("required") or ()
+    if (params.get("page_id", page_id) != page_id or params.get("source_id", source_id) != source_id
+            or params.get("view_id") and not any(v.view_id == params["view_id"] for v in runtime._page_views(page_id))):
+        raise Rejected("stale_target", reason="control_target_mismatch", executed=False,
+                       next_action="请用 inspect_controls 核对目标页。控件参数中的页面、来源和视图须与目标一致。")
+    if "page_id" in fields:
+        params["page_id"] = page_id
+    if "source_id" in fields and source_id and ("page_id" not in fields or "source_id" in required):
+        params["source_id"] = source_id
+    if "view_id" in fields and ("page_id" not in fields or "view_id" in required) and not params.get("view_id"):
+        params["view_id"] = _require_view(runtime, page_id)
+    if not any(params.get(k) for k in ("page_id", "view_id", "source_id")):
+        active = runtime.workspace.active_page()
+        active_view = runtime.workspace.active_view()
+        if (not runtime.can_access_page(session, getattr(active, "page_id", None))
+                or not runtime.can_access_page(session, getattr(active_view, "page_id", None))
+                or not runtime.can_access_source(session, getattr(active_view, "source_id", None))):
+            raise Rejected("not_authorized", reason="implicit_target_not_granted", executed=False,
+                           next_action="此工具只能使用当前焦点。请先核对目标页与本次授权范围。")
+        # A parameterless, page-independent command may run over the same authorized source.
+        # Do not synthesize unsupported target fields on its strictly empty schema.
+        global_command = (not fields and contribution.applicable_page_kinds is None and source_id
+                          and getattr(active, "source_id", None) == source_id)
+        if active is not None and active.page_id != page_id and not global_command:
+            raise Rejected("stale_target", reason="active_page_mismatch", executed=False,
+                           next_action="该工具不能指定目标，当前焦点与控件页不同。请先核对目标页，勿对其他页面执行。")
+    return params
+
+
+def plugin_control_request(runtime, session, args):
+    """Resolve a tool-backed widget against its actual page, before showing its permission card."""
+    _, source, page, revision = _target(runtime, session, args)
+    _check_revision(args.get("revision"), revision)
+    name = str(args["control_id"]).strip().removeprefix("tool:")
+    plugin = runtime._plugin_tools().get(name)
+    if plugin is None:
+        raise Rejected("not_authorized", reason="tool_unavailable", executed=False)
+    params = _control_params(runtime, session, plugin, _parse_control_value(args.get("value")), page, source)
+    return dict(tool_id=name, params=params, request_id=args.get("request_id")), (source, page, revision)
+
+
 def operate_control(runtime: Any, session: Any, args: Mapping[str, Any]) -> Dict[str, Any]:
     page, source_id, page_id, revision = _target(runtime, session, args)
     _check_revision(args.get("revision"), revision)
@@ -2648,6 +3600,14 @@ def operate_control(runtime: Any, session: Any, args: Mapping[str, Any]) -> Dict
         raise invalid("control_id", "先调用 inspect_controls 获取控件 id")
     if request_id and not runtime.workspace:
         raise Rejected("input_unavailable")
+    provider = None
+    if control_id.startswith("canvas_tool:"):
+        from bandscope.contracts.services import EXT_CANVAS_TOOLS
+        tool_id = control_id[len("canvas_tool:"):]
+        provider = next((p for p in runtime.ctx.contributions(EXT_CANVAS_TOOLS) or ()
+                         if p.tool_id == tool_id), None)
+        if provider is None or not runtime._allows_action(provider):
+            return failure("not_authorized", reason="tool_unavailable", executed=False)
 
     def _run() -> Dict[str, Any]:
         workspace = runtime.workspace
@@ -2660,7 +3620,19 @@ def operate_control(runtime: Any, session: Any, args: Mapping[str, Any]) -> Dict
             if key not in params:
                 raise Rejected("invalid_arguments", field="control_id",
                                next_action="控件 id 不存在于当前页面参数；请重新 inspect_controls。")
-            receipt = workspace.update_page_params(page_id, {key: value}, recompute=True)
+            patch = {key: value}
+            options = {}
+            if is_scene(runtime, page):
+                from bandscope.rendering.scene3d import normalize_scene
+
+                if key != "scene":
+                    raise invalid("control_id", "三维场景参数只接受 param:scene")
+                try:
+                    patch = {"scene": normalize_scene(value)}
+                except ValueError as exc:
+                    raise invalid("value", str(exc)) from exc
+                options["expected_params_revision"] = page.provenance.get("params_revision", 0)
+            receipt = workspace.update_page_params(page_id, patch, recompute=True, **options)
             payload = _receipt_dict(receipt)
             if not payload.get("ok"):
                 return failure(str(payload.get("code") or "action_failed"),
@@ -2674,9 +3646,9 @@ def operate_control(runtime: Any, session: Any, args: Mapping[str, Any]) -> Dict
                 "revision": _target(runtime, session, {"page_id": page_id})[3],
             }
         if control_id == "action:refresh":
-            view_id = _find_view_id(runtime, page_id)
-            if not view_id or runtime.canvas is None:
-                return failure("view_not_found", message="页面没有绑定视图。")
+            view_id = _require_view(runtime, page_id)
+            if runtime.canvas is None:
+                return failure("input_unavailable", reason="canvas_unavailable", executed=False)
             try:
                 runtime.canvas.refresh_view(view_id)
             except Exception as exc:  # noqa: BLE001
@@ -2689,13 +3661,16 @@ def operate_control(runtime: Any, session: Any, args: Mapping[str, Any]) -> Dict
             return payload
         if control_id == "action:duplicate":
             payload = _receipt_dict(workspace.duplicate_page(page_id, open_view=True, activate=True))
-            payload.update({"source_id": source_id, "page_id": page_id, "control_id": control_id})
+            payload.update({"source_id": source_id, "source_page_id": page_id, "control_id": control_id})
+            if payload.get("page_registered") and not payload.get("view_opened"):
+                payload.update(partial=True, executed=True, retryable=False,
+                               next_action="副本已登记，可直接用返回的 page_id 读取或导出。请勿重复复制。")
             return payload
         if control_id.startswith("canvas_tool:"):
             tool_id = control_id[len("canvas_tool:"):]
-            view_id = _find_view_id(runtime, page_id)
-            if not view_id or runtime.canvas is None:
-                return failure("view_not_found", message="页面没有绑定视图。")
+            view_id = _require_view(runtime, page_id)
+            if runtime.canvas is None:
+                return failure("input_unavailable", reason="canvas_unavailable", executed=False)
             try:
                 ok = bool(runtime.canvas.activate_tool(view_id, tool_id))
             except Exception as exc:  # noqa: BLE001
@@ -2706,8 +3681,19 @@ def operate_control(runtime: Any, session: Any, args: Mapping[str, Any]) -> Dict
                     "control_id": control_id, "tool_id": tool_id}
         if control_id.startswith("tool:"):
             name = control_id[len("tool:"):]
-            params_in = value if isinstance(value, dict) else {}
-            result = runtime.execute_tool(name, params_in, session_id=getattr(session, "id", None))
+            contribution = runtime._plugin_tools().get(name)
+            if contribution is None:
+                return failure("not_authorized", reason="tool_unavailable", executed=False)
+            params_in = _control_params(runtime, session, contribution, value, page_id, source_id)
+            call = tool_dispatch.current_call_context()
+            context = {} if call is None else {
+                "task_id": call.task_id, "caller": call.caller, "caller_id": call.caller_id,
+                "call_id": call.call_id, "cancel_token": call.cancel_token, "mcp_grant": call.mcp_grant,
+                "mcp_request_id": call.mcp_request_id,
+            }
+            result = runtime.execute_tool("run_plugin_action", {
+                "tool_id": name, "params": params_in, "request_id": request_id,
+            }, session_id=getattr(session, "id", None), record_call=False, **context)
             result = dict(result)
             result.setdefault("source_id", source_id)
             result.setdefault("page_id", page_id)
@@ -2716,7 +3702,10 @@ def operate_control(runtime: Any, session: Any, args: Mapping[str, Any]) -> Dict
         raise Rejected("invalid_arguments", field="control_id",
                        next_action="未知控件 id；请重新 inspect_controls。")
 
-    return _idempotent(runtime, request_id, args, _run)
+    # Contribution dispatch owns its request identity and must check live access on retries.
+    if control_id.startswith("tool:"):
+        return _run()
+    return _idempotent(runtime, request_id, dict(args, page_id=page_id), _run, instance=provider)
 
 
 # --------------------------------------------------------------------------- run_selection_edc
@@ -2730,11 +3719,12 @@ def _selection_entries(runtime: Any, page_id: str, params: Mapping[str, Any]) ->
             view_id = _find_view_id(runtime, page_id)
             receipt = shell.execute_command(
                 "builtin.crop_selection:list_selections",
+                page_id=page_id,
                 **({"view_id": view_id} if view_id else {}),
             )
             if getattr(receipt, "ok", False):
                 body = _receipt_dict(getattr(receipt, "result", None))
-                raw = body.get("entries")
+                raw = body.get("entries") if body.get("page_id", page_id) == page_id else None
                 if isinstance(raw, list) and raw:
                     for item in raw:
                         if not isinstance(item, Mapping):
@@ -2924,22 +3914,20 @@ def run_selection_edc(runtime: Any, session: Any, args: Mapping[str, Any]) -> Di
     page_rotation = 0.0
     if axis_page:
         source_page_id = str(source_frozen.get("source_page_id") or params.get("source_page_id") or "")
+        if not source_page_id:
+            raise Rejected("source_unavailable", message="轴积分页缺少明确的三维来源页。", executed=False)
+        parent, _, _, _ = _target(runtime, session, {"source_id": source_id, "page_id": source_page_id})
         source_snapshot = None
-        source_view_id = None
-        if getattr(runtime, "data", None) is not None and source_page_id:
+        if getattr(runtime, "data", None) is not None:
             try:
                 source_snapshot = runtime.data.capture_view_data(
                     page_id=source_page_id, scope="displayed_current"
                 )
             except Exception:
                 source_snapshot = None
-        if source_snapshot is None and source_page_id:
-            try:
-                source_snapshot, source_view_id = runtime._snapshot_for_page(source_page_id)
-            except Exception:
-                source_snapshot = None
         if source_snapshot is None:
-            raise Rejected("source_unavailable", message="轴积分页的三维来源数据不可用。")
+            source_snapshot = _snapshot(runtime, source_page_id)
+        _validate_snapshot(parent, source_snapshot)
         source_params = {key: source_frozen[key]
                          for key in ("crop_regions", "rotation_deg") if key in source_frozen}
         source_snapshot, _ordered_src, _meta_src, source_rotation = _replay_page_view(

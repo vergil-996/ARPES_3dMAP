@@ -18,7 +18,9 @@ import numpy as np
 from PyQt5.QtCore import QCoreApplication, QEvent
 from PyQt5.QtWidgets import QApplication
 
-from bandscope.contracts.errors import ErrorCode
+from bandscope.contracts.data import DataScope
+from bandscope.contracts.errors import BandScopeError, ErrorCode
+from bandscope.contracts.plugin import BandScopePlugin
 from bandscope.contracts.services import CORE_CANVAS, CORE_DATA, CORE_EXPORT, CORE_SHELL, CORE_WORKSPACE
 from bandscope.core.axis_interval import AxisInterval
 from bandscope.core.crop_model import CropSelection
@@ -47,6 +49,12 @@ def _curve(curve_id, label, x, y, *, x_axis_key="E", curve_kind="builtin:edc_cur
         "x_data": [float(v) for v in np.asarray(x, dtype=np.float64)],
         "y_data": [float(v) for v in np.asarray(y, dtype=np.float64)],
     }
+
+
+class _PageReader(BandScopePlugin):
+    def activate(self, ctx):
+        self.data = ctx.get_service(CORE_DATA)
+        self.export = ctx.get_service(CORE_EXPORT)
 
 
 class _LiveLensCamera:
@@ -185,6 +193,113 @@ class Phase5ExportTests(unittest.TestCase):
         return workspace.get_page(receipt.page_id)
 
     # ---------------------------------------------------------------- G5-028
+    def test_page_scopes_use_the_result_including_unbound_and_closed_pages(self):
+        ws, data, _, _, _, runtime = self.boot()
+        client = _PageReader()
+        runtime.activate_plugin_object(client, plugin_id="lab_data_client", version="1.0.0")
+        curve = ws.create_page(
+            "builtin:generic_curve", params={"base_curve": _curve(
+                "three", "Three", [0, 1, 2], [33, 22, 11], curve_kind="builtin:generic_curve"
+            )}, open_view=False, activate=False,
+        )
+        self.assertTrue(curve.ok, curve)
+        self.assertIsNone(ws.get_page(curve.page_id).source_id)
+        first = client.data.capture_view_data(page_id=curve.page_id, scope="page_raw")
+        np.testing.assert_array_equal(first.array, [33, 22, 11])
+        self.assertEqual(first.source_id, "")
+        fixture, source_id = self.load_4d(data)
+        home = self.make_home(ws, source_id)
+        edc = self.make_edc_page(ws, fixture, source_id, home)
+        xy = np.array([[7, 8], [9, 10], [11, 12]], dtype=float)
+        x, y = [1.0, 2.0, 4.0], [0.1, -1.0]
+        image = ws.create_page(
+            "builtin:generic_map2d", source_id=source_id,
+            params={"map": {
+                "x": x, "y": y, "data": xy.tolist(), "xlabel": "k", "ylabel": "E",
+                "x_unit": "Å⁻¹", "y_unit": "eV", "value_label": "Width", "value_unit": "meV",
+            }}, open_view=True, activate=False,
+        )
+        self.assertTrue(image.ok, image)
+        live = client.data.capture_view_data(view_id=image.view_id)
+        np.testing.assert_array_equal(live.array, xy.T)
+        self.assertEqual(live.view_id, image.view_id)
+        self.assertTrue(ws.close_view(image.view_id).ok)
+        other = self.tmp_root / "other.npz"
+        np.savez(other, data=np.full((4, 3, 5, 4), 99.0))
+        switched = data.load_source(str(other), activate=True)
+        self.assertTrue(switched.ok, switched)
+        self.assertNotEqual(source_id, switched.source_id)
+        with self.assertRaises(BandScopeError):
+            client.data.capture_view_data(view_id=image.view_id)
+        with self.assertRaises(BandScopeError):
+            client.data.capture_view_data(page_id=curve.page_id, scope="source_raw")
+        for page, values, coords, source in (
+            (curve, [33, 22, 11], ([0, 1, 2],), ""),
+            (edc, [1, 2, 3, 4, 5], (fixture["E"],), source_id),
+            (image, xy, (x, y), source_id),
+        ):
+            for scope in (None, "page_raw", "displayed_current"):
+                with self.subTest(page=page.page_id, scope=scope):
+                    snap = client.data.capture_view_data(page_id=page.page_id, scope=scope or "displayed_current")
+                    self.assertEqual(snap.scope, DataScope(scope or "displayed_current"))
+                    self.assertEqual(snap.page_id, page.page_id)
+                    self.assertEqual(snap.source_id, source)
+                    self.assertEqual(bool(snap.data_generation), bool(source))
+                    self.assertTrue(snap.is_read_only)
+                    self.assertEqual(snap.metadata["array_axis_order"], (1, 0) if page is image else (0,))
+                    np.testing.assert_array_equal(snap.array, np.asarray(values).T)
+                    for axis, expected in zip(snap.axes, coords):
+                        np.testing.assert_array_equal(axis.values, expected)
+                    path = self.tmp_root / f"{page.page_id}_{scope}.npz"
+                    receipt = client.export.export_page(page.page_id, "npz", str(path), scope=scope)
+                    self.assertTrue(receipt.ok, receipt)
+                    with np.load(path, allow_pickle=False) as saved:
+                        np.testing.assert_array_equal(saved["intensity"], values)
+                        self.assertEqual(saved["source_id"].item(), source)
+                        self.assertEqual(saved["page_id"].item(), page.page_id)
+                        if page is curve:
+                            self.assertNotIn("time", saved.files)
+                            self.assertNotIn("source_t_index", saved.files)
+                        if page is image:
+                            np.testing.assert_array_equal(saved["k"], x)
+                            np.testing.assert_array_equal(saved["E"], y)
+                            self.assertEqual(saved["x_unit"].item(), "Å⁻¹")
+                            self.assertEqual(saved["y_unit"].item(), "eV")
+                            self.assertEqual(saved["value_label"].item(), "Width")
+                            self.assertEqual(saved["value_unit"].item(), "meV")
+                        else:
+                            np.testing.assert_array_equal(saved["E"], coords[0])
+        denied = self.tmp_root / "borrowed.npz"
+        self.assertFalse(client.export.export_page(curve.page_id, "npz", str(denied), scope="source_raw").ok)
+        self.assertFalse(denied.exists())
+        whole = self.tmp_root / "source.npz"
+        self.assertTrue(client.export.export_page(image.page_id, "npz", str(whole), scope="source_raw").ok)
+        with np.load(whole, allow_pickle=False) as saved:
+            np.testing.assert_array_equal(saved["intensity"], fixture["data"])
+            np.testing.assert_array_equal(saved["time"], fixture["scan"])
+        self.assertEqual(data.active_source_id(), switched.source_id)
+
+    def test_scoped_volume_keeps_crops_mask_and_current_frame(self):
+        workspace, data, _, _, service, _ = self.boot()
+        fixture, source_id = self.load_4d(data)
+        mask = np.ones(fixture["data"].shape[:3], dtype=bool)
+        mask[0, 1, 2] = False
+        page = self.make_home(workspace, source_id, {
+            "frame_index": 2, "mask": mask.tolist(), "crop_regions": [{
+                "view": "3d", "axes": ["X", "Y", "E"],
+                "bounds": [fixture["kx"][0], fixture["kx"][1], fixture["ky"][0], fixture["ky"][1],
+                           fixture["E"][1], fixture["E"][3]],
+            }],
+        })
+        for scope in ("page_raw", "displayed_current"):
+            path = self.tmp_root / f"{scope}.npz"
+            receipt = service.export_page(page.page_id, "npz", str(path), scope=scope)
+            self.assertTrue(receipt.ok, receipt)
+            with np.load(path, allow_pickle=False) as saved:
+                np.testing.assert_array_equal(saved["intensity"], fixture["data"][:2, :2, 1:4, 2])
+                np.testing.assert_array_equal(saved["mask"], mask[:2, :2, 1:4])
+                np.testing.assert_array_equal(saved["E"], fixture["E"][1:4])
+
     def test_g5_028_publication_snapshot_freezes_home_state_and_recipe(self):
         workspace, data, _shell, _ctx, service, runtime = self.boot()
         fixture, source_id = self.load_4d(data)
@@ -218,7 +333,7 @@ class Phase5ExportTests(unittest.TestCase):
         home = self.make_home(workspace, source_id, params)
         canvas_state = runtime.services.lookup("builtin.canvas.state")
         self.assertTrue(callable(getattr(canvas_state, "apply_three_d_axis_title_texts", None)))
-        canvas_state.apply_three_d_axis_title_texts({"X": "Kx Custom"}, page_id=home.page_id)
+        canvas_state.apply_three_d_axis_title_texts({"X": "Kx Custom", "E": ""}, page_id=home.page_id)
         core_canvas = runtime.services.lookup(CORE_CANVAS)
         self.assertIsNotNone(core_canvas)
         core_canvas.set_show_3d_axes(False)
@@ -247,6 +362,7 @@ class Phase5ExportTests(unittest.TestCase):
         self.assertEqual(snapshot.payload["render_quality"], quality)
         self.assertEqual(snapshot.payload["axis_titles"][0], "Kx Custom")
         self.assertIn("ky", snapshot.payload["axis_titles"][1].lower())
+        self.assertEqual(snapshot.payload["axis_titles"][2], "")
         self.assertFalse(snapshot.payload["show_axes"])
         enhancement = snapshot.payload["enhancement"]
         self.assertIsNotNone(enhancement)
@@ -769,6 +885,92 @@ class Phase5ExportTests(unittest.TestCase):
         self.assertIn("*.txt", args[3])
 
     # ------------------------------------------------- G5-026/027/013/016/018
+    def test_auto_curve_names_are_localized_only_for_display(self):
+        from bandscope.core import i18n
+        from bandscope.exporting.publication_text import figure_snapshot
+
+        workspace, _, _, _, export, _ = self.boot()
+        made = workspace.create_page(
+            "builtin:generic_curves", title="原始标题", open_view=False, activate=False,
+            params={"curves": {"xlabel": "Energy (eV)", "ylabel": "Intensity (a.u.)", "series": [
+                {"x_data": [0, 1], "y_data": [1, 2]},
+                {"label": "曲线 2", "x_data": [0, 1], "y_data": [2, 3]},
+            ]}},
+        )
+        self.assertTrue(made.ok, made.message)
+        self.addCleanup(i18n.set_publication_language, i18n.publication_language())
+        i18n.set_publication_language("de")
+        snapshot = export.capture_publication_snapshot(made.page_id)
+        original = snapshot.payload["curves"]
+        for language, automatic in (("zh", "曲线 1"), ("en", "Curve 1"), ("de", "Kurve 1")):
+            localized = figure_snapshot(snapshot, language)
+            self.assertEqual([c["label"] for c in localized.payload["curves"]], [automatic, "曲线 2"])
+            self.assertIs(localized.payload["curves"][0]["x"], original[0]["x"])
+        self.assertEqual(original[0]["label"], "曲线 1")
+        path = self.tmp_root / "curves.svg"
+        self.assertTrue(export.export_page(made.page_id, "svg", str(path)).ok)
+        rendered = path.read_text(encoding="utf-8")
+        for text in ("Kurve 1", "曲线 2", "Energy (eV)", "Intensity (a.u.)"):
+            self.assertIn(text, rendered)
+        path = self.tmp_root / "curves.npz"
+        self.assertTrue(export.export_page(made.page_id, "npz", str(path)).ok)
+        with np.load(path, allow_pickle=False) as archive:
+            self.assertEqual(archive["curve_labels"].tolist(), ["曲线 1", "曲线 2"])
+
+    def test_headless_publication_language_never_changes_data_and_units(self):
+        from scipy.io import loadmat
+        from bandscope.builtin.export.direct import Result1DExportRequest, export_1d_result
+        from bandscope.core import i18n
+        from bandscope.exporting.publication_models import OutputOptions
+
+        workspace, data, _, ctx, export, runtime = self.boot()
+        fixture, source_id = self.load_4d(data)
+        page = self.make_edc_page(workspace, fixture, source_id, self.make_home(workspace, source_id))
+        self.addCleanup(i18n.set_publication_language, i18n.publication_language())
+        self.addCleanup(i18n.set_language, i18n.language_preference())
+        reference = {}
+        for ui, language, intensity in (("zh", "en", "Intensity"), ("de", "zh", "强度"), ("en", "de", "Intensität")):
+            i18n.set_language(ui)
+            i18n.set_publication_language(language)
+            for fmt in ("svg", "csv", "mat", "npz"):
+                path = self.tmp_root / f"{language}.{fmt}"
+                outcome = export.export_page(page.page_id, fmt, str(path))
+                self.assertTrue(outcome.ok, outcome.message)
+                if fmt == "svg":
+                    self.assertIn(intensity + " (a.u.)", path.read_text(encoding="utf-8"))
+                    continue
+                if fmt == "csv":
+                    self.assertEqual(path.read_bytes(), reference.setdefault(fmt, path.read_bytes()))
+                    self.assertEqual(path.read_text(encoding="utf-8").splitlines()[0], "E,intensity")
+                    continue
+                if fmt == "npz":
+                    with np.load(path, allow_pickle=False) as archive:
+                        values = dict(archive)
+                else:
+                    values = {k: v for k, v in loadmat(path).items() if not k.startswith("__")}
+                baseline = reference.setdefault(fmt, values)
+                self.assertEqual(values.keys(), baseline.keys())
+                for key, array in values.items():
+                    np.testing.assert_array_equal(array, baseline[key])
+                np.testing.assert_allclose(values["E"].ravel(), fixture["E"])
+        # A restored output setting applies to its own page for direct and
+        # provider exports. An explicit request overrides just this render.
+        persistence = runtime.services.lookup("core.persistence")
+        with patch.object(persistence, "restored_publication", return_value={"language": "zh"}):
+            for name, options, label in (
+                ("provider", None, "强度"),
+                ("styled", OutputOptions(), "强度"),
+                ("explicit", OutputOptions(language="en"), "Intensity"),
+            ):
+                path = self.tmp_root / f"{name}.svg"
+                result = export_1d_result(ctx, Result1DExportRequest(
+                    page_id=page.page_id, output_path=str(path), kind="figure", fmt="svg",
+                    output_options=options,
+                ))
+                self.assertTrue(result.ok, result.error_message)
+                self.assertIn(label + " (a.u.)", path.read_text(encoding="utf-8"))
+        self.assertEqual(i18n.publication_language(), "de")
+
     def test_g5_026_027_1d_metadata_and_tabular_export(self):
         workspace, data, _shell, _ctx, service, runtime = self.boot()
         fixture, source_id = self.load_4d(data)

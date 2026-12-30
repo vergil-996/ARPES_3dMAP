@@ -31,7 +31,7 @@ from .edc import (
 
 PAGE_KIND = "edc_waterfall:waterfall"
 DISPLAY_NAME = "EDC 瀑布图"
-PLUGIN_VERSION = "2.0.2"
+PLUGIN_VERSION = "2.0.4"
 PAGE_SCHEMA_VERSION = 1
 EXPORT_FORMATS = ("npz", "json")
 RESERVED_PREFIX = "__bandscope_"
@@ -111,6 +111,7 @@ class _WaterfallViewController:
 
         parent = parent_widget if isinstance(parent_widget, QWidget) else None
         widget = QWidget(parent)
+        widget.setProperty("i18nScope", "edc_waterfall")
         widget.setObjectName(UI_PAGE_WIDGET_OBJECT_NAME)
         layout = QVBoxLayout(widget)
         layout.setContentsMargins(8, 8, 8, 8)
@@ -118,6 +119,7 @@ class _WaterfallViewController:
         top = QHBoxLayout()
         top.setSpacing(8)
         title = QLabel(str(getattr(self._page, "title", "") or DISPLAY_NAME), widget)
+        title.setProperty("i18nSkip", True)
         title.setObjectName("edc_waterfall_title_label")
         top.addWidget(title, 1)
         button = QPushButton("切换偏移", widget)
@@ -174,7 +176,7 @@ class _WaterfallViewController:
                 if self._canvas is not None:
                     self._canvas.draw_idle()
                 return
-            stale_error = "当前参数无法计算，显示上次成功结果"
+            stale_error = "Invalid parameters. Showing the last valid result."
         try:
             from bandscope.ui import theme
 

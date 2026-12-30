@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""``core.workspace`` 的随附默认实现：多数据源会话、页面树、6 格视图网格与两级空白视图。
+"""``core.workspace`` 的随附默认实现：多数据源会话、页面树、动态视图网格与两级空白视图。
 
 状态归属
 --------
@@ -31,10 +31,11 @@ from __future__ import annotations
 
 import copy
 import os
+import threading
 import time
 import uuid
-from dataclasses import dataclass
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from dataclasses import dataclass, replace
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from bandscope.contracts.errors import ErrorCode, StalePluginInstanceError
 from bandscope.contracts.services import (
@@ -53,7 +54,7 @@ from bandscope.contracts.services import (
     EVENT_WORKSPACE_VIEW_CLOSED,
     EVENT_WORKSPACE_VIEW_OPENED,
     EXT_PAGE_TYPES,
-    MAX_VIEWS,
+    MAX_VIEWS,  # 保留旧导入路径的参考值，不作为工作区容量。
     PageRecord,
     SourceRecord,
     ViewRecord,
@@ -61,14 +62,16 @@ from bandscope.contracts.services import (
     WorkspaceReceipt,
 )
 
+from .admission import admit_view
+
 #: 空视图槽的占位标题（与控件标题条一致）。
 EMPTY_VIEW_TITLE = "空白视图"
 
-#: 1.x 视图上限提示常量（拖入与新建结果页共用）。
-MAX_VIEWS_MESSAGE = "最多 6 个视图"
+#: 拖入与新建结果页共用的资源不足提示。
+VIEW_RESOURCE_MESSAGE = "可用内存不足或画布渲染负载过高"
 LIMIT_TITLE = "无法新增视图"
 LIMIT_SUGGESTION = (
-    "请先关闭一个视图（× 只关视图、不删页面），再从左侧页面树把它拖入右侧。"
+    "请先关闭一个视图（× 只关视图、不删页面）或释放内存后重试。"
 )
 
 #: 画布渲染完成主题（canvas 发布；工程内同名常量，避免跨插件导入）。
@@ -96,6 +99,18 @@ def _unique_among(existing: Sequence[str], base: str, fallback: str) -> str:
     return f"{text}_{suffix}"
 
 
+@dataclass(frozen=True)
+class _SavedSlot:
+    """源切走时只保留布局和控制器导出的状态，不持有画布或控件。"""
+
+    view_id: str
+    page_id: Optional[str]
+    focused: bool = False
+    zoomed: bool = False
+    state: Any = None
+    revision: Optional[Tuple[int, int]] = None
+
+
 @dataclass
 class _SourceState:
     source_id: str
@@ -109,6 +124,8 @@ class _SourceState:
     current_page_id: Optional[str] = None
     #: 源级页面树导航状态：搜索、展开、滚动、多选、分组展开（切换源时保存/恢复）。
     navigation: Optional[Dict[str, Any]] = None
+    #: None 表示还没有布局，空元组表示用户已关掉最后一格。
+    layout: Optional[Tuple[_SavedSlot, ...]] = None
     #: 数据服务随 data.source_loaded 载荷提供的摘要卡字段（后端/轴分配/待确认/告警）。
     summary: Optional[Dict[str, Any]] = None
 
@@ -119,6 +136,13 @@ class _ViewState:
     page_id: Optional[str] = None
     source_id: Optional[str] = None
     is_zoomed: bool = False
+
+
+@dataclass
+class _MountFailure:
+    code: ErrorCode = ErrorCode.SURFACE_UNAVAILABLE
+    detail: str = ""
+    restore_failed: bool = False
 
 
 @dataclass
@@ -146,13 +170,17 @@ class PageGroup:
 class WorkspaceService:
     """``IWorkspaceService`` 的随附实现（由 ``builtin.workspace`` 注册为 ``core.workspace``）。"""
 
-    def __init__(self, ctx: Any) -> None:
+    def __init__(
+        self, ctx: Any, *, view_admission: Optional[Callable[[Mapping[str, Any]], bool]] = None,
+    ) -> None:
         self._ctx = ctx
+        self._view_admission = admit_view if view_admission is None else view_admission
         self._disposed = False
         self._sources: Dict[str, _SourceState] = {}
         self._source_order: List[str] = []
         self._active_source_id: Optional[str] = None
         self._pages: Dict[str, PageRecord] = {}
+        self._params_lock = threading.RLock()
         self._page_order: List[str] = []
         self._groups: List[PageGroup] = []
         self._page_group: Dict[str, str] = {}
@@ -173,7 +201,7 @@ class WorkspaceService:
         self._last_rendered: Dict[str, str] = {}
         self._pending_timer: Any = None
         self._pending_fallback_ms = PENDING_RENDER_FALLBACK_MS
-        # 最近一次视图上限提示（供离屏测试核对文案）。
+        # 最近一次视图资源不足提示（供离屏测试核对文案）。
         self._last_limit_notice: Optional[Dict[str, Any]] = None
         # 异步弹出的模态提示框引用（避免显示期间被回收）。
         self._message_boxes: List[Any] = []
@@ -185,6 +213,7 @@ class WorkspaceService:
         self._left_panel: Any = None
         self._view_grid: Any = None
         self._syncing = False
+        self._switching_layout = False
         self._last_canvas: Any = None
         # plugin_id -> 停用/重载时卸载的视图（页面记录保留，等待激活/重载重挂）
         self._pending_views: Dict[str, List[_DetachedView]] = {}
@@ -285,15 +314,7 @@ class WorkspaceService:
             view = self._views.get(vid)
             if view is None or view.page_id is None:
                 continue
-            controller = self._controllers.get(vid)
-            state = None
-            if controller is not None:
-                exporter = getattr(controller, "export_view_state", None)
-                if callable(exporter):
-                    try:
-                        state = exporter()
-                    except Exception as exc:
-                        self._log_warning(f"导出视图状态失败 {vid}: {exc}")
+            state = self._export_view_state(vid)
             slot_index = self._view_order.index(vid) if vid in self._view_order else len(self._view_order)
             was_focused = vid == self._active_view_id
             pending_list.append(
@@ -348,7 +369,23 @@ class WorkspaceService:
             if self._provider_for(page.page_kind) is None:
                 # 页型提供者已不存在：不重挂该视图，页面记录原样保留。
                 continue
-            if desc.view_id in self._views:
+            source = self._sources.get(desc.source_id)
+            if source is not None and source.layout is not None and source.source_id != self._active_source_id:
+                # 插件停用期间已经换源，不能把待恢复的旧页挂到前台网格。
+                slots = list(source.layout)
+                if not any(slot.page_id == desc.page_id for slot in slots):
+                    slots.insert(desc.slot_index, _SavedSlot(
+                        desc.view_id, desc.page_id,
+                        desc.was_focused and not any(slot.focused for slot in slots),
+                        desc.is_zoomed and not any(slot.zoomed for slot in slots),
+                        desc.state, self._view_revision(page),
+                    ))
+                    source.layout = tuple(slots)
+                continue
+            if desc.view_id in self._views or self._view_for_page(desc.page_id) is not None:
+                continue
+            if not self._can_mount(page):
+                remaining.append(desc)
                 continue
             view = _ViewState(
                 view_id=desc.view_id,
@@ -368,7 +405,11 @@ class WorkspaceService:
                     except Exception as exc:
                         self._log_warning(f"恢复视图状态失败，干净重建 {desc.view_id}: {exc}")
                         self._unmount_view(desc.view_id, reason="state_restore_failed")
-                        self._mount_view(desc.view_id, page)
+                        controller = self._mount_view(desc.view_id, page)
+            if controller is None:
+                self._forget_view(view)
+                remaining.append(desc)
+                continue
             restored.append(desc)
             if desc.was_focused and focused_view_id is None:
                 focused_view_id = desc.view_id
@@ -440,7 +481,8 @@ class WorkspaceService:
                 continue
             if self._provider_for(page.page_kind) is None:
                 continue
-            self._mount_view(view_id, page)
+            if self._can_mount(page, view_id):
+                self._mount_view(view_id, page)
 
     def _remount_bound_views(self) -> None:
         """画布提供者（重新）激活后，清理旧绑定并把已绑定视图重新挂到新画布上。"""
@@ -849,6 +891,7 @@ class WorkspaceService:
         data_generation: int = 0,
         activate: bool = True,
         summary: Optional[Mapping[str, Any]] = None,
+        separate_views: bool = True,
     ) -> WorkspaceReceipt:
         """登记一份数据源会话（随附实现扩展方法，供数据服务与测试使用）。"""
         if self._disposed:
@@ -888,8 +931,19 @@ class WorkspaceService:
             if previous_source is not None and previous_source != sid:
                 self._remember_source_navigation(previous_source)
                 self._mark_navigation_restore(sid)
-            if self._set_active_source(sid, previous_page_id=None):
-                self._current_page_id = state.current_page_id
+                # 自动主页会在 source_changed 或 data.source_loaded 回调里立刻创建。
+                # 必须先收起旧网格，避免主页落到旧源焦点格。
+                if separate_views:
+                    previous = self._snapshot_focus()
+                    self._switching_layout = True
+                    try:
+                        self._suspend_grid(self._sources[previous_source])
+                        self._apply_zoom_target(None)
+                    finally:
+                        self._switching_layout = False
+                    self._apply_focus(previous, None)
+            self._current_page_id = state.current_page_id
+            self._set_active_source(sid, previous_page_id=None)
         self._sync_widgets()
         return self._ok("数据源已登记。", source_id=sid)
 
@@ -923,12 +977,15 @@ class WorkspaceService:
         ]
         page_set = set(page_ids)
         removal_order = self._removal_order(page_ids)
+        active_changed = self._active_source_id == sid
+        new_active = next((key for key in reversed(self._source_order) if key != sid), None)
+        restore_layout = active_changed and new_active is not None and self._sources[new_active].layout is not None
         closed_view_events: List[Dict[str, Any]] = []
         for view_id in list(self._view_order):
             view = self._views.get(view_id)
             if view is None:
                 continue
-            if view.source_id == sid or (view.page_id is not None and view.page_id in page_set):
+            if restore_layout or view.source_id == sid or (view.page_id is not None and view.page_id in page_set):
                 closed_view_events.append(
                     {
                         "view_id": view_id,
@@ -937,11 +994,9 @@ class WorkspaceService:
                         "reason": "source_unloaded",
                     }
                 )
+                self._forget_view(view)
                 self._unmount_view(view_id, reason="source_unloaded")
                 self._remove_guide(view_id)
-                self._views.pop(view_id, None)
-                self._view_order.remove(view_id)
-                self._remove_grid_surface(view_id)
         # 先摘除全部页面记录（事件回调里查询被删页得到 None）。
         removed_pages: List[PageRecord] = []
         for page_id in removal_order:
@@ -960,9 +1015,7 @@ class WorkspaceService:
             self._source_order.remove(sid)
         if self._restore_navigation_source_id == sid:
             self._restore_navigation_source_id = None
-        active_changed = self._active_source_id == sid
         if active_changed:
-            new_active = self._source_order[-1] if self._source_order else None
             self._active_source_id = new_active
             if new_active is not None:
                 self._mark_navigation_restore(new_active)
@@ -987,13 +1040,20 @@ class WorkspaceService:
         if len(self._view_order) < 2:
             self._apply_zoom_target(None)
         desired: Optional[str]
-        if active_changed and self._active_source_id is not None:
+        if restore_layout:
+            restored = self._restore_grid(self._sources[new_active], None)
+            desired = restored.view_id
+            if not restored.ok:
+                self._show_toast("warning", restored.message)
+        elif previous[0] is None and self._active_view_id is None:
+            # 回滚临时来源时不要为原本未聚焦的工作区新建或激活视图。
+            desired = None
+        elif active_changed and self._active_source_id is not None:
             next_page_id = self._default_page_for_source(self._active_source_id)
             if next_page_id is not None:
                 page = self._pages.get(next_page_id)
                 if page is not None:
-                    view_id, _opened = self._prepare_display_page(page)
-                    desired = view_id
+                    desired = self._prepare_display_page(page).view_id
                 else:
                     desired = None
             else:
@@ -1066,6 +1126,8 @@ class WorkspaceService:
             data_generation=generation,
             activate=bool(is_active) if is_active is not None else True,
             summary=summary_fields or None,
+            # 禁用自动主页的导入由调用方显式安排视图（例如复现文件的多源布局）。
+            separate_views=bool(payload.get("auto_open", True)),
         )
 
     def _on_data_source_unloaded(self, payload: Mapping[str, Any]) -> None:
@@ -1127,13 +1189,145 @@ class WorkspaceService:
                 return page_id
         return None
 
+    def _export_view_state(self, view_id: str) -> Any:
+        exporter = getattr(self._controllers.get(view_id), "export_view_state", None)
+        if callable(exporter):
+            try:
+                return exporter()
+            except Exception as exc:
+                self._log_warning(f"导出视图状态失败 {view_id}: {exc}")
+        return None
+
+    def _view_revision(self, page: PageRecord) -> Tuple[int, int]:
+        source = self._sources.get(page.source_id)
+        return (source.data_generation if source else 0, page.provenance.get("params_revision", 0))
+
+    def _suspend_grid(self, source: _SourceState, view_ids: Optional[Sequence[str]] = None) -> None:
+        """整组摘下旧源视图，保留其页面、空槽和排列，期间不逐格回退焦点。"""
+        ids = self._view_order if view_ids is None else view_ids
+        views = [self._views[vid] for vid in ids if vid in self._views]
+        focused = self._active_view_id
+        self._active_view_id = None
+        layout = []
+        for view in views:
+            state = self._export_view_state(view.view_id)
+            self._forget_view(view)
+            self._unmount_view(view.view_id, reason="source_switched")
+            self._remove_guide(view.view_id)
+            # 卸载时画布可能把最终相机写回页面，取写回后的修订。
+            page = self._pages.get(view.page_id)
+            layout.append(_SavedSlot(
+                view.view_id, view.page_id, view.view_id == focused, view.is_zoomed,
+                state, self._view_revision(page) if page is not None else None,
+            ))
+        if layout or (source.current_page_id is not None and source.layout is None):
+            source.layout = tuple(layout)
+        for view in views:
+            self._publish(EVENT_WORKSPACE_VIEW_CLOSED, {
+                "view_id": view.view_id, "page_id": view.page_id,
+                "source_id": view.source_id, "reason": "source_switched",
+            })
+
+    def _source_slots(self, source: _SourceState) -> Tuple[_SavedSlot, ...]:
+        if source.layout == ():
+            return ()
+        # 在后台删除页面后不要复活原槽。原焦点页已删除时，选中第一张存活页面。
+        slots = tuple(
+            slot for slot in source.layout or ()
+            if slot.page_id is None or slot.page_id in self._pages
+        )
+        if slots:
+            if any(slot.focused for slot in source.layout) and not any(slot.focused for slot in slots):
+                first = next((slot for slot in slots if slot.page_id), slots[0])
+                slots = tuple(replace(slot, focused=True) if slot is first else slot for slot in slots)
+            return slots
+        page_id = self._default_page_for_source(source.source_id)
+        return (_SavedSlot(self._new_id(self._views), page_id, focused=True),) if page_id else ()
+
+    def _focus_slot(self, slots: Tuple[_SavedSlot, ...], page_id: str) -> Tuple[_SavedSlot, ...]:
+        """从分组等入口点选另一源的页时，在目标源自己的网格中执行切页。"""
+        index = next((i for i, slot in enumerate(slots) if slot.page_id == page_id), None)
+        if index is None:
+            index = next((i for i, slot in enumerate(slots) if slot.focused), len(slots))
+            if index == len(slots):
+                return (*slots, _SavedSlot(self._new_id(self._views), page_id, focused=True))
+            target = _SavedSlot(slots[index].view_id, page_id, zoomed=slots[index].zoomed)
+            slots = (*slots[:index], target, *slots[index + 1:])
+        return tuple(replace(slot, focused=i == index) for i, slot in enumerate(slots))
+
+    def _restore_grid(
+        self, source: _SourceState, outgoing: Optional[_SourceState], *, page_id: Optional[str] = None,
+    ) -> WorkspaceReceipt:
+        """先验证并挂好目标布局。任一格失败时撤回本次挂载，原网格和焦点保持不变。"""
+        old_ids = tuple(self._view_order)
+        slots = self._source_slots(source)
+        if page_id is not None:
+            slots = self._focus_slot(slots, page_id)
+        staged: List[_ViewState] = []
+        failure = _MountFailure()
+        self._switching_layout = True
+        try:
+            for slot in slots:
+                page = self._pages.get(slot.page_id) if slot.page_id else None
+                if slot.page_id and page is None:
+                    failure.detail = "目标页面已删除。"
+                    break
+                if not self._can_mount(page, slot.view_id):
+                    failure.code = ErrorCode.VIEW_LIMIT
+                    break
+                view_id = self._create_view_record(page, failure=failure, view_id=slot.view_id, publish=False)
+                if view_id is None:
+                    break
+                staged.append(self._views[view_id])
+                # 后台编辑过的页按最新参数绘制，旧的帧、旋转等不得盖回去。
+                if slot.state is not None and page is not None and slot.revision == self._view_revision(page):
+                    try:
+                        self._controllers[view_id].restore_view_state(slot.state)
+                    except Exception as exc:
+                        failure.detail = f"恢复视图状态失败：{exc}"
+                        break
+            if failure.detail or len(staged) != len(slots) or any(self._views.get(v.view_id) is not v for v in staged):
+                for view in staged:
+                    if self._views.get(view.view_id) is view:
+                        self._unmount_view(view.view_id, reason="mount_failed")
+                        self._forget_view(view)
+                if failure.code == ErrorCode.VIEW_LIMIT:
+                    self._notify_view_limit()
+                    message = self._view_limit_message()
+                else:
+                    message = "无法恢复数据源视图。" + failure.detail
+                return self._fail(failure.code, message, source_id=source.source_id)
+
+            if outgoing is not None:
+                self._suspend_grid(outgoing, old_ids)
+            source.layout = None
+            self._active_source_id = source.source_id
+            self._current_page_id = source.current_page_id
+            self._mark_navigation_restore(source.source_id)
+            for view in staged:
+                if self._views.get(view.view_id) is view:
+                    self._publish_view_opened(view)
+            zoom = next((s.view_id for s in slots if s.zoomed), None)
+            self._apply_zoom_target(zoom if len(slots) >= 2 else None)
+            focus = next((s for s in slots if s.focused), None)
+            return self._ok("已切换数据源。", source_id=source.source_id,
+                            page_id=focus.page_id if focus else None,
+                            view_id=focus.view_id if focus else None, view_opened=bool(staged))
+        finally:
+            self._switching_layout = False
+
     def switch_source(self, source_id: str) -> WorkspaceReceipt:
+        return self._switch_source(str(source_id))
+
+    def _switch_source(self, sid: str, *, page_id: Optional[str] = None) -> WorkspaceReceipt:
         if self._disposed:
             return self._stale()
-        sid = str(source_id)
+        if self._switching_layout:
+            return self._fail(ErrorCode.REVISION_CONFLICT, "正在切换数据源。")
         if sid not in self._sources:
             return self._fail(ErrorCode.SOURCE_NOT_FOUND, f"数据源不存在：{sid}", source_id=sid)
-        if self._active_source_id == sid:
+        # 关闭前台源后自动恢复可能因资源不足失败，保留原布局以便重试。
+        if self._active_source_id == sid and (self._sources[sid].layout is None or self._view_order):
             return self._ok(
                 "已处于该数据源。",
                 source_id=sid,
@@ -1141,36 +1335,18 @@ class WorkspaceService:
                 view_id=self._active_view_id,
             )
         previous = self._snapshot_focus()
+        target_page_id = page_id or self._default_page_for_source(sid)
+        # 显式跨源并排时，切到同一网格内已有的页面只移交焦点。
+        if target_page_id and self._view_for_page(target_page_id) is not None:
+            return self.activate_page(target_page_id)
         self._remember_source_navigation(self._active_source_id)
-        self._mark_navigation_restore(sid)
-        self._active_source_id = sid
-        target_state = self._sources.get(sid)
-        self._current_page_id = target_state.current_page_id if target_state is not None else None
-        target_page_id = self._default_page_for_source(sid)
-        if target_page_id is None:
-            self._publish(
-                EVENT_WORKSPACE_SOURCE_CHANGED,
-                {"source_id": sid, "previous_source_id": previous[2], "page_id": None},
-            )
+        prepared = self._restore_grid(self._sources[sid], self._sources.get(previous[2]), page_id=page_id)
+        if not prepared.ok:
             self._sync_widgets()
-            return self._ok(
-                "已切换数据源。",
-                source_id=sid,
-                view_id=self._active_view_id,
-                focused=False,
-            )
-        page = self._pages[target_page_id]
-        view_id, view_opened = self._prepare_display_page(page)
-        changed = self._apply_focus(previous, view_id)
+            return prepared
+        changed = self._apply_focus(previous, prepared.view_id)
         self._sync_widgets()
-        return self._ok(
-            "已切换数据源。",
-            source_id=sid,
-            page_id=target_page_id,
-            view_id=view_id,
-            view_opened=view_opened,
-            focused=bool(changed),
-        )
+        return replace(prepared, message="已切换数据源。", focused=bool(changed))
 
     # ================================================================== 页面
     def list_pages(self, source_id: Optional[str] = None) -> Sequence[PageRecord]:
@@ -1236,10 +1412,21 @@ class WorkspaceService:
                 f"页面类型未注册：{page_kind}",
             )
         requires_source = bool(getattr(provider, "requires_source", True))
+        parent_page: Optional[PageRecord] = None
+        if parent_page_id is not None:
+            parent_page = self._pages.get(str(parent_page_id))
+            if parent_page is None:
+                return self._fail(
+                    ErrorCode.PAGE_NOT_FOUND,
+                    f"父页面不存在：{parent_page_id}",
+                    page_id=str(parent_page_id),
+                )
         resolved_source = source_id
+        if parent_page is not None and source_id is None:
+            resolved_source = parent_page.source_id
         if resolved_source is None:
             if requires_source:
-                resolved_source = self._active_source_id
+                resolved_source = self._active_source_id if parent_page is None else None
                 if resolved_source is None:
                     return self._fail(
                         ErrorCode.SOURCE_NOT_FOUND,
@@ -1253,15 +1440,7 @@ class WorkspaceService:
                     f"数据源不存在：{resolved_source}",
                     source_id=resolved_source,
                 )
-        parent_page: Optional[PageRecord] = None
-        if parent_page_id is not None:
-            parent_page = self._pages.get(str(parent_page_id))
-            if parent_page is None:
-                return self._fail(
-                    ErrorCode.PAGE_NOT_FOUND,
-                    f"父页面不存在：{parent_page_id}",
-                    page_id=str(parent_page_id),
-                )
+        if parent_page is not None:
             if parent_page.source_id != resolved_source:
                 return self._fail(
                     ErrorCode.INVALID_PARAMS,
@@ -1275,6 +1454,7 @@ class WorkspaceService:
                 f"目标视图不存在：{target_id}",
                 view_id=target_id,
             )
+        target_view = self._views.get(target_id)
 
         new_page_id = self._new_id(self._pages)
         base_title = str(title).strip() or str(getattr(provider, "display_name", "") or "").strip() or str(page_kind)
@@ -1305,6 +1485,17 @@ class WorkspaceService:
                 source_id=resolved_source,
             )
 
+        # 页型初始化可以同步调用工作区。初始化期间删除、改参或换绑不得留下孤儿页。
+        if resolved_source is not None and resolved_source not in self._sources:
+            return self._fail(ErrorCode.SOURCE_NOT_FOUND, "初始化期间来源已卸载。", source_id=resolved_source)
+        if parent_page is not None:
+            current = self._pages.get(parent_page.page_id)
+            if current is None or current.provenance.get("params_revision", 0) != parent_page.provenance.get("params_revision", 0):
+                return self._fail(ErrorCode.REVISION_CONFLICT, "初始化期间父页已变化。", page_id=parent_page.page_id)
+        if target_id is not None:
+            current_view = self._views.get(target_id)
+            if current_view is None or current_view.page_id != target_view.page_id:
+                return self._fail(ErrorCode.REVISION_CONFLICT, "初始化期间目标视图已变化。", view_id=target_id)
         source_state = self._sources.get(resolved_source) if resolved_source is not None else None
         if parent_page is not None and "display_smoothing" not in initial_params:
             parent_params = parent_page.provenance.get("params") if isinstance(parent_page.provenance, Mapping) else None
@@ -1349,69 +1540,16 @@ class WorkspaceService:
             },
         )
 
-        previous = self._snapshot_focus()
-        if target_id is not None:
-            self._assign_page_to_view(target_id, page)
-            if activate:
-                changed = self._apply_focus(previous, target_id)
-                focused = bool(changed)
+        if target_id is not None or open_view or activate:
+            if target_id is not None:
+                message = "已创建页面并绑定到目标视图。"
+            elif open_view:
+                message = "已创建页面并打开新视图。"
             else:
-                self._apply_focus(previous, previous[0])
-                focused = False
-            self._sync_widgets()
-            return self._ok(
-                "已创建页面并绑定到目标视图。",
-                source_id=resolved_source,
-                page_id=new_page_id,
-                view_id=target_id,
-                page_registered=True,
-                view_opened=False,
-                focused=focused,
-            )
-        if open_view:
-            if len(self._view_order) >= MAX_VIEWS:
-                self._notify_view_limit(new_page_id, final_title)
-                self._apply_focus(previous, previous[0])
-                self._sync_widgets()
-                return WorkspaceReceipt(
-                    ok=False,
-                    code=ErrorCode.VIEW_LIMIT.value,
-                    message=self._view_limit_message(final_title),
-                    source_id=resolved_source,
-                    page_id=new_page_id,
-                    page_registered=True,
-                    view_opened=False,
-                    focused=False,
-                )
-            view_id = self._create_view_record(page)
-            if activate:
-                changed = self._apply_focus(previous, view_id)
-                focused = bool(changed)
-            else:
-                self._apply_focus(previous, previous[0])
-                focused = False
-            self._sync_widgets()
-            return self._ok(
-                "已创建页面并打开新视图。",
-                source_id=resolved_source,
-                page_id=new_page_id,
-                view_id=view_id,
-                page_registered=True,
-                view_opened=True,
-                focused=focused,
-            )
-        if activate:
-            view_id, view_opened = self._prepare_display_page(page)
-            changed = self._apply_focus(previous, view_id)
-            self._sync_widgets()
-            return self._ok(
-                "已创建页面并激活。",
-                source_id=resolved_source,
-                page_id=new_page_id,
-                view_id=view_id,
-                page_registered=True,
-                view_opened=view_opened,
-                focused=bool(changed),
+                message = "已创建页面并激活。"
+            return self._display_page(
+                page, message, target_id=target_id, new_view=open_view,
+                activate=activate, registered=True,
             )
         self._sync_widgets()
         return self._ok(
@@ -1469,11 +1607,11 @@ class WorkspaceService:
                 source_id=source_page.source_id,
                 page_id=source_page.page_id,
             )
-        if open_view and fail_on_view_limit and len(self._view_order) >= MAX_VIEWS:
+        target_id = self._active_view_id if activate and not open_view else None
+        precheck = fail_on_view_limit and (open_view or target_id is not None)
+        if precheck and not self._can_mount(source_page, target_id):
             return self._fail(
-                ErrorCode.VIEW_LIMIT,
-                "当前已有 6 个视图，无法复制页面到新视图。",
-                source_id=source_page.source_id,
+                ErrorCode.VIEW_LIMIT, self._view_limit_message(), source_id=source_page.source_id,
             )
 
         original_params = source_page.provenance.get("params")
@@ -1503,12 +1641,15 @@ class WorkspaceService:
                 page_id=source_page.page_id,
             )
 
+        if self._pages.get(source_page.page_id) is not source_page:
+            return self._fail(ErrorCode.REVISION_CONFLICT, "复制期间原页面已变化。", page_id=source_page.page_id)
         new_page_id = self._new_id(self._pages)
         requested_title = str(title).strip() if title is not None else ""
         base_title = requested_title or f"{source_page.title} 副本"
         final_title = self._unique_title(base_title)
         provenance: Dict[str, Any] = copy.deepcopy(dict(source_page.provenance))
         provenance.pop("root_page", None)
+        provenance.pop("params_revision", None)
         provenance["params"] = cloned_params
         provenance["duplicated_from"] = source_page.page_id
         page = PageRecord(
@@ -1539,62 +1680,15 @@ class WorkspaceService:
             },
         )
 
-        previous = self._snapshot_focus()
-        if open_view:
-            if len(self._view_order) >= MAX_VIEWS:
-                self._notify_view_limit(new_page_id, final_title)
-                self._apply_focus(previous, previous[0])
-                self._sync_widgets()
-                return WorkspaceReceipt(
-                    ok=False,
-                    code=ErrorCode.VIEW_LIMIT.value,
-                    message=self._view_limit_message(final_title),
-                    source_id=page.source_id,
-                    page_id=new_page_id,
-                    page_registered=True,
-                    view_opened=False,
-                    focused=False,
-                )
-            view_id = self._create_view_record(page)
-            if activate:
-                changed = self._apply_focus(previous, view_id)
-                focused = bool(changed)
-            else:
-                self._apply_focus(previous, previous[0])
-                focused = False
-            self._sync_widgets()
-            return self._ok(
-                "已复制页面并打开新视图。",
-                source_id=page.source_id,
-                page_id=new_page_id,
-                view_id=view_id,
-                page_registered=True,
-                view_opened=True,
-                focused=focused,
+        if open_view or target_id is not None:
+            return self._display_page(
+                page, "已复制页面并打开新视图。" if open_view else "已复制页面。",
+                target_id=target_id, new_view=open_view, activate=activate,
+                registered=True, prechecked=precheck,
             )
-
-        view_id = None
-        focused = False
-        if activate:
-            target = self._active_view_id if self._active_view_id in self._views else None
-            if target is not None:
-                self._assign_page_to_view(target, page)
-                changed = self._apply_focus(previous, target)
-                focused = bool(changed)
-                view_id = target
-            else:
-                self._apply_focus(previous, previous[0])
-        else:
-            self._apply_focus(previous, previous[0])
         self._sync_widgets()
         return self._ok(
-            "已复制页面。",
-            source_id=page.source_id,
-            page_id=new_page_id,
-            view_id=view_id,
-            page_registered=True,
-            view_opened=False,
-            focused=focused,
+            "已复制页面。", source_id=page.source_id, page_id=new_page_id, page_registered=True,
         )
 
     def rename_page(self, page_id: str, title: str) -> WorkspaceReceipt:
@@ -1684,8 +1778,9 @@ class WorkspaceService:
         params: Mapping[str, Any],
         *,
         recompute: bool = True,
+        expected_params_revision: Optional[int] = None,
     ) -> WorkspaceReceipt:
-        """键级合并页面参数并发布 ``workspace.page_updated``。"""
+        """键级合并。参数修订从 0 起计，与页型反序列化所用 state_version 独立。"""
         if self._disposed:
             return self._stale()
         pid = str(page_id)
@@ -1694,35 +1789,23 @@ class WorkspaceService:
             return self._fail(ErrorCode.PAGE_NOT_FOUND, f"页面不存在：{pid}", page_id=pid)
         if not isinstance(params, Mapping):
             return self._fail(ErrorCode.INVALID_PARAMS, "页面参数必须是映射。", page_id=pid, source_id=page.source_id)
-        provenance = page.provenance
-        if isinstance(provenance, dict):
-            target = provenance
-        else:
-            target = copy.deepcopy(dict(provenance)) if isinstance(provenance, Mapping) else {}
-        existing = target.get("params")
-        if isinstance(existing, dict):
-            merged: Dict[str, Any] = existing
-        else:
-            merged = copy.deepcopy(dict(existing)) if isinstance(existing, Mapping) else {}
-            target["params"] = merged
-        for key, value in params.items():
-            name = str(key)
-            if name in merged and merged[name] is value:
-                continue
-            merged[name] = copy.deepcopy(value)
-        updated = PageRecord(
-            page_id=page.page_id,
-            source_id=page.source_id,
-            parent_page_id=page.parent_page_id,
-            page_kind=page.page_kind,
-            owner_plugin_id=page.owner_plugin_id,
-            title=page.title,
-            is_custom_title=page.is_custom_title,
-            state_version=page.state_version,
-            provenance=target,
-            created_at=page.created_at,
-        )
-        self._pages[pid] = updated
+        patch = {str(key): copy.deepcopy(value) for key, value in params.items()}
+        with self._params_lock:
+            current = self._pages.get(pid)
+            if current is None:
+                return self._fail(ErrorCode.PAGE_NOT_FOUND, f"页面不存在：{pid}", page_id=pid)
+            revision = current.provenance.get("params_revision", 0)
+            if expected_params_revision is not None and (
+                type(expected_params_revision) is not int or expected_params_revision != revision
+            ):
+                return self._fail(ErrorCode.REVISION_CONFLICT, "目标页参数已改变，请重新读取。",
+                                  page_id=pid, source_id=current.source_id)
+            # 2.x 路径编辑器持有 params 活引用。只替换外层记录，让在途任务可比较独立修订。
+            existing = current.provenance.get("params")
+            merged = existing if isinstance(existing, dict) else dict(existing or {})
+            merged.update(patch)
+            updated = replace(current, provenance=dict(current.provenance, params=merged, params_revision=revision + 1))
+            self._pages[pid] = updated
         self._publish(
             EVENT_WORKSPACE_PAGE_UPDATED,
             {
@@ -1730,9 +1813,10 @@ class WorkspaceService:
                 "source_id": updated.source_id,
                 "title": updated.title,
                 "reason": "params",
+                "params_revision": revision + 1,
                 "recompute": bool(recompute),
                 "page": updated,
-                "params": copy.deepcopy(dict(params)),
+                "params": copy.deepcopy(patch),
             },
         )
         self._sync_widgets()
@@ -1875,10 +1959,13 @@ class WorkspaceService:
         except Exception as exc:
             self._log_warning(f"复制页面状态到分组失败：{exc}")
             return None
+        if self._pages.get(source.page_id) is not source:
+            return None
         new_page_id = self._new_id(self._pages)
         title = self._unique_title(f"{source.title} 副本")
         provenance: Dict[str, Any] = copy.deepcopy(dict(source.provenance))
         provenance.pop("root_page", None)
+        provenance.pop("params_revision", None)
         provenance["params"] = cloned_params
         provenance["duplicated_from"] = source.page_id
         page = PageRecord(
@@ -2123,8 +2210,7 @@ class WorkspaceService:
             target_fallback = fallback_id if fallback_id in self._pages else None
             if target_fallback is not None:
                 page = self._pages[target_fallback]
-                view_id, _opened = self._prepare_display_page(page)
-                desired = view_id
+                desired = self._prepare_display_page(page).view_id
                 self._current_page_id = target_fallback
                 state = self._sources.get(page.source_id) if page.source_id is not None else None
                 if state is not None:
@@ -2135,7 +2221,8 @@ class WorkspaceService:
             self._current_page_id = current_before if current_before in self._pages else None
             if self._active_view_id in self._views:
                 desired = self._active_view_id
-            else:
+            elif old_active_id is not None:
+                # 只有原焦点消失才需要回退。撤销后台登记页时保留无焦点状态。
                 existing_for_current = (
                     self._view_for_page(self._current_page_id)
                     if self._current_page_id is not None
@@ -2291,16 +2378,13 @@ class WorkspaceService:
     def open_empty_view(self, *, activate: bool = True) -> WorkspaceReceipt:
         if self._disposed:
             return self._stale()
-        if len(self._view_order) >= MAX_VIEWS:
+        if not self._can_mount(None):
             self._notify_view_limit()
-            return self._fail(
-                ErrorCode.VIEW_LIMIT,
-                "当前已有 6 个视图，无法继续新增空白视图。",
-                view_opened=False,
-                focused=False,
-            )
+            return self._fail(ErrorCode.VIEW_LIMIT, self._view_limit_message())
         previous = self._snapshot_focus()
         view_id = self._create_view_record(None)
+        if view_id is None:
+            return self._fail(ErrorCode.VIEW_NOT_FOUND, "新增的空白视图已关闭。")
         if activate:
             changed = self._apply_focus(previous, view_id)
             focused = bool(changed)
@@ -2336,45 +2420,7 @@ class WorkspaceService:
                 page_id=pid,
                 view_id=vid,
             )
-        previous = self._snapshot_focus()
-        # 不变量：同一页面最多绑定一个视图（1.x view_for_page/open_view_for_page）。
-        # 页面已在其它视图打开时只聚焦那个视图，不把同一 page_id 复制到两个视图。
-        existing_view = self._view_for_page(pid)
-        if existing_view is not None and existing_view != vid:
-            if activate:
-                changed = self._apply_focus(previous, existing_view)
-                focused = bool(changed)
-            else:
-                self._apply_focus(previous, previous[0])
-                focused = False
-            self._sync_widgets()
-            return self._ok(
-                "页面已在其它视图中打开，已聚焦该视图。",
-                source_id=page.source_id,
-                page_id=pid,
-                view_id=existing_view,
-                page_registered=False,
-                view_opened=False,
-                focused=focused,
-            )
-        if view.page_id != pid:
-            self._assign_page_to_view(vid, page)
-        if activate:
-            changed = self._apply_focus(previous, vid)
-            focused = bool(changed)
-        else:
-            self._apply_focus(previous, previous[0])
-            focused = False
-        self._sync_widgets()
-        return self._ok(
-            "页面已绑定到视图。",
-            source_id=page.source_id,
-            page_id=pid,
-            view_id=vid,
-            page_registered=False,
-            view_opened=False,
-            focused=focused,
-        )
+        return self._display_page(page, "页面已绑定到视图。", target_id=vid, activate=activate)
 
     def open_page_in_new_view(self, page_id: str, *, activate: bool = True) -> WorkspaceReceipt:
         if self._disposed:
@@ -2391,52 +2437,7 @@ class WorkspaceService:
                 source_id=page.source_id,
                 page_id=pid,
             )
-        previous = self._snapshot_focus()
-        existing = self._view_for_page(pid)
-        if existing is not None:
-            if activate:
-                changed = self._apply_focus(previous, existing)
-                focused = bool(changed)
-            else:
-                self._apply_focus(previous, previous[0])
-                focused = False
-            self._sync_widgets()
-            return self._ok(
-                "页面已在视图中打开。",
-                source_id=page.source_id,
-                page_id=pid,
-                view_id=existing,
-                page_registered=False,
-                view_opened=False,
-                focused=focused,
-            )
-        if len(self._view_order) >= MAX_VIEWS:
-            self._notify_view_limit(pid, page.title)
-            return self._fail(
-                ErrorCode.VIEW_LIMIT,
-                self._view_limit_message(page.title),
-                source_id=page.source_id,
-                page_id=pid,
-                view_opened=False,
-                focused=False,
-            )
-        view_id = self._create_view_record(page)
-        if activate:
-            changed = self._apply_focus(previous, view_id)
-            focused = bool(changed)
-        else:
-            self._apply_focus(previous, previous[0])
-            focused = False
-        self._sync_widgets()
-        return self._ok(
-            "已在新视图中打开页面。",
-            source_id=page.source_id,
-            page_id=pid,
-            view_id=view_id,
-            page_registered=False,
-            view_opened=True,
-            focused=focused,
-        )
+        return self._display_page(page, "已在新视图中打开页面。", new_view=True, activate=activate)
 
     def activate_view(self, view_id: str) -> WorkspaceReceipt:
         if self._disposed:
@@ -2445,6 +2446,11 @@ class WorkspaceService:
         view = self._views.get(vid)
         if view is None:
             return self._fail(ErrorCode.VIEW_NOT_FOUND, f"视图不存在：{vid}", view_id=vid)
+        if view.page_id is not None:
+            page = self._pages.get(view.page_id)
+            if page is None:
+                return self._fail(ErrorCode.PAGE_NOT_FOUND, "视图绑定的页面已删除。", view_id=vid)
+            return self._display_page(page, "视图已激活。", target_id=vid)
         previous = self._snapshot_focus()
         changed = self._apply_focus(previous, vid)
         self._sync_widgets()
@@ -2473,19 +2479,9 @@ class WorkspaceService:
                 source_id=page.source_id,
                 page_id=pid,
             )
-        previous = self._snapshot_focus()
-        view_id, view_opened = self._prepare_display_page(page)
-        changed = self._apply_focus(previous, view_id)
-        self._sync_widgets()
-        return self._ok(
-            "页面已激活。",
-            source_id=page.source_id,
-            page_id=pid,
-            view_id=view_id,
-            page_registered=False,
-            view_opened=view_opened,
-            focused=bool(changed),
-        )
+        if page.source_id and page.source_id != self._active_source_id and self._view_for_page(pid) is None:
+            return self._switch_source(page.source_id, page_id=pid)
+        return self._display_page(page, "页面已激活。")
 
     def swap_views(self, view_a: str, view_b: str) -> WorkspaceReceipt:
         if self._disposed:
@@ -2584,8 +2580,108 @@ class WorkspaceService:
         )
 
     # ================================================================== 内部视图/焦点
-    def _create_view_record(self, page: Optional[PageRecord]) -> str:
-        view_id = self._new_id(self._views)
+    def _can_mount(self, page: Optional[PageRecord], view_id: Optional[str] = None) -> bool:
+        source = self._sources.get(page.source_id) if page is not None else None
+        request = {
+            "operation": "open_empty" if page is None else ("bind_page" if view_id else "open_page"),
+            "view_count": len(self._view_order),
+            "controller_count": len(self._controllers),
+            "mounting_count": len(self._mounting_views),
+            "view_id": view_id,
+            "page_id": page.page_id if page else None,
+            "surface_kind": self._page_surface_kind(page) if page else "empty",
+            "source_shape": source.shape if source is not None else (),
+        }
+        try:
+            return bool(self._view_admission(request))
+        except Exception as exc:
+            self._log_warning(f"无法检查视图资源，已暂停新增挂载：{exc}")
+            return False
+
+    def _display_page(
+        self, page: PageRecord, message: str, *, activate: bool = True,
+        target_id: Optional[str] = None, new_view: bool = False,
+        registered: bool = False, prechecked: bool = False,
+    ) -> WorkspaceReceipt:
+        previous = self._snapshot_focus()
+        prepared = self._prepare_display_page(
+            page, target_id=target_id, new_view=new_view, registered=registered,
+            prechecked=prechecked, message=message,
+        )
+        if prepared.ok:
+            changed = self._apply_focus(previous, prepared.view_id if activate else previous[0])
+            prepared = replace(prepared, focused=activate and changed)
+        self._sync_widgets()
+        return prepared
+
+    def _prepare_display_page(
+        self, page: PageRecord, *, target_id: Optional[str] = None, new_view: bool = False,
+        registered: bool = False, prechecked: bool = False, message: str = "页面已激活。",
+    ) -> WorkspaceReceipt:
+        """先取得真实挂载，再让调用方提交焦点。创建和复制失败时保留已登记页。"""
+        if self._disposed:
+            return self._stale()
+        page = self._pages.get(page.page_id)
+        if page is None:
+            return self._fail(ErrorCode.PAGE_NOT_FOUND, "准备显示时页面已删除。")
+        fields = dict(source_id=page.source_id, page_id=page.page_id, page_registered=registered)
+        # 同一页只绑定一次，聚焦已挂载的页面不消耗新的渲染资源。
+        existing = self._view_for_page(page.page_id)
+        if existing is not None:
+            if existing in self._controllers:
+                canvas = self._resolve_canvas()
+                try:
+                    if canvas is not None and existing in canvas.attached_views():
+                        return self._ok("页面已在视图中打开。", view_id=existing, **fields)
+                except Exception as exc:
+                    return self._fail(ErrorCode.SURFACE_UNAVAILABLE, f"无法核对画布挂载：{exc}", **fields)
+            target_id = existing
+        elif target_id is None and not new_view and self._active_view_id in self._views:
+            target_id = self._active_view_id
+        if target_id is not None and target_id not in self._views:
+            return self._fail(ErrorCode.VIEW_NOT_FOUND, "目标视图已关闭。", **fields)
+        if target_id in self._mounting_views:
+            return self._fail(ErrorCode.SURFACE_UNAVAILABLE, "目标视图正在挂载。", **fields)
+        if not prechecked and not self._can_mount(page, target_id):
+            self._notify_view_limit(page.page_id, page.title)
+            return self._fail(ErrorCode.VIEW_LIMIT, self._view_limit_message(page.title), **fields)
+        failure = _MountFailure()
+        if target_id is None:
+            view_id = self._create_view_record(page, failure=failure)
+        else:
+            view_id = target_id if self._assign_page_to_view(target_id, page, failure=failure) else None
+        if view_id is None:
+            if failure.code == ErrorCode.VIEW_LIMIT:
+                self._notify_view_limit(page.page_id, page.title)
+                message = self._view_limit_message(page.title)
+            else:
+                message = "画布挂载或首帧渲染失败，页面未打开。" + failure.detail
+            if failure.restore_failed:
+                message += "原页面的视图绑定已保留，画布暂时无法恢复。"
+            return self._fail(
+                failure.code, message,
+                source_id=page.source_id, page_id=page.page_id,
+                page_registered=registered and page.page_id in self._pages,
+            )
+        return self._ok(message, view_id=view_id, view_opened=target_id is None, **fields)
+
+    def _forget_view(self, view: _ViewState) -> None:
+        """移除指定槽位的记录，避免误删挂载回调中新建的绑定。"""
+        vid = view.view_id
+        if vid in self._views and self._views[vid] is not view:
+            return
+        self._views.pop(vid, None)
+        if vid in self._view_order:
+            self._view_order.remove(vid)
+        self._last_rendered.pop(vid, None)
+
+    def _create_view_record(
+        self, page: Optional[PageRecord], *, failure: Optional[_MountFailure] = None,
+        view_id: Optional[str] = None, publish: bool = True,
+    ) -> Optional[str]:
+        if view_id is not None and view_id in self._views:
+            return None
+        view_id = view_id or self._new_id(self._views)
         view = _ViewState(
             view_id=view_id,
             page_id=page.page_id if page is not None else None,
@@ -2593,48 +2689,59 @@ class WorkspaceService:
         )
         self._views[view_id] = view
         self._view_order.append(view_id)
-        if page is not None:
-            self._mount_view(view_id, page)
+        if page is not None and self._mount_view(view_id, page, failure=failure) is None:
+            self._forget_view(view)
+            return None
+        if publish:
+            self._publish_view_opened(view)
+        return view_id if self._views.get(view_id) is view else None
+
+    def _publish_view_opened(self, view: _ViewState) -> None:
+        view_id = view.view_id
         self._publish(
             EVENT_WORKSPACE_VIEW_OPENED,
             {
                 "view_id": view_id,
-                "slot_index": len(self._view_order) - 1,
-                "view_state": ViewState.BOUND.value if page is not None else ViewState.EMPTY.value,
-                "page_id": page.page_id if page is not None else None,
-                "source_id": page.source_id if page is not None else None,
+                "slot_index": self._view_order.index(view_id),
+                "view_state": ViewState.BOUND.value if view.page_id is not None else ViewState.EMPTY.value,
+                "page_id": view.page_id,
+                "source_id": view.source_id,
             },
         )
-        return view_id
 
-    def _prepare_display_page(self, page: PageRecord) -> Tuple[str, bool]:
-        existing = self._view_for_page(page.page_id)
-        if existing is not None:
-            return existing, False
-        if self._active_view_id in self._views:
-            view_id = self._active_view_id
-            self._assign_page_to_view(view_id, page)
-            return view_id, False
-        if len(self._view_order) < MAX_VIEWS or not self._view_order:
-            view_id = self._create_view_record(page)
-            return view_id, True
-        view_id = self._view_order[0]
-        self._assign_page_to_view(view_id, page)
-        return view_id, False
-
-    def _assign_page_to_view(self, view_id: str, page: PageRecord) -> None:
+    def _assign_page_to_view(
+        self, view_id: str, page: PageRecord, *, failure: _MountFailure,
+    ) -> bool:
         view = self._views.get(view_id)
         if view is None:
-            return
-        if view.page_id == page.page_id:
-            view.source_id = page.source_id
-            return
-        if view.page_id is not None:
+            return False
+        old_page = self._pages.get(view.page_id)
+        state = None
+        if view_id in self._controllers:
+            state = self._export_view_state(view_id)
             self._unmount_view(view_id, reason="page_switched")
         self._remove_guide(view_id)
         view.page_id = page.page_id
         view.source_id = page.source_id
-        self._mount_view(view_id, page)
+        if self._mount_view(view_id, page, failure=failure) is not None:
+            return True
+        if self._views.get(view_id) is not view or view.page_id != page.page_id:
+            return False
+        # 画布按槽位 ID 挂载，换页失败后用原页及其视角恢复，空槽由网格重建引导。
+        old_page = self._pages.get(old_page.page_id) if old_page is not None else None
+        view.page_id = old_page.page_id if old_page else None
+        view.source_id = old_page.source_id if old_page else None
+        if old_page is not None and old_page.page_id != page.page_id:
+            controller = self._mount_view(view_id, old_page)
+            if controller is None:
+                failure.restore_failed = True
+                self._log_warning(f"原视图暂时无法恢复画布 {view_id}")
+            elif state is not None:
+                try:
+                    controller.restore_view_state(state)
+                except Exception as exc:
+                    self._log_warning(f"恢复视图状态失败 {view_id}: {exc}")
+        return False
 
     def _apply_focus(
         self,
@@ -2699,61 +2806,63 @@ class WorkspaceService:
         except Exception as exc:
             self._log_warning(f"set_view_focused 失败 {view_id}: {exc}")
 
-    def _mount_view(self, view_id: str, page: PageRecord) -> Any:
+    def _mount_view(
+        self, view_id: str, page: PageRecord, *, failure: Optional[_MountFailure] = None,
+    ) -> Any:
         vid = str(view_id)
         if self._disposed or vid in self._mounting_views:
             return None
         if self._provider_for(page.page_kind) is None:
-            # 页型提供者已不存在（插件停用/重载中）：不重挂载该视图。
             return None
         self._mounting_views.add(vid)
+        canvas = None
+        attempted = False
         try:
-            try:
-                canvas = self._resolve_canvas()
-                if canvas is None or not hasattr(canvas, "attach_view"):
-                    return None
-                parent_widget = self._view_grid if self._view_grid is not None else None
-                # 让显示控件在首帧前补齐页面参数，包括复用空视图和后台打开。
-                self._publish(EVENT_WORKSPACE_VIEW_MOUNTING, {"view_id": vid, "page_id": page.page_id})
-                if self._disposed or self._views.get(vid) is None or self._views[vid].page_id != page.page_id:
-                    return None
-                page = self._pages[page.page_id]
-                controller = canvas.attach_view(vid, page, parent_widget)
-            except Exception as exc:
-                self._log_warning(f"attach_view 失败 {vid}: {exc}")
+            canvas = self._resolve_canvas()
+            if canvas is None:
+                raise RuntimeError("画布服务暂不可用。")
+            # 让显示控件在首帧前补齐页面参数，包括复用空视图和后台打开。
+            self._publish(EVENT_WORKSPACE_VIEW_MOUNTING, {"view_id": vid, "page_id": page.page_id})
+            view = self._views.get(vid)
+            if self._disposed or view is None or view.page_id != page.page_id:
                 return None
-            # attach_view 期间（如 compute_render_model 触发 update_page_params）视图可能已被关闭或服务已停用。
-            if self._disposed or vid not in self._views:
-                try:
-                    canvas = self._resolve_canvas(allow_cached=True)
-                    detach = getattr(canvas, "detach_view", None) if canvas is not None else None
-                    if callable(detach):
-                        detach(vid, reason="view_closed")
-                except Exception:
-                    pass
-                return None
+            page = self._pages[page.page_id]
+            attempted = True
+            controller = canvas.attach_view(vid, page, self._view_grid)
+            if self._disposed or self._views.get(vid) is not view or view.page_id != page.page_id:
+                raise RuntimeError("挂载期间视图已关闭或更换页面。")
+            if controller is None or vid not in canvas.attached_views():
+                raise RuntimeError("画布未确认视图挂载。")
+            widget = controller.widget()
+            grid = self._view_grid
+            if grid is not None:
+                if widget is None:
+                    raise RuntimeError("画布未提供可显示的控件。")
+                # 显隐交给网格，避免放大模式下强行显示非活动视图。
+                grid.attach_surface(vid, widget)
             self._controllers[vid] = controller
-            widget = None
-            getter = getattr(controller, "widget", None)
-            if callable(getter):
-                try:
-                    widget = getter()
-                except Exception as exc:
-                    self._log_warning(f"controller.widget() 失败 {vid}: {exc}")
-                    widget = None
             if widget is not None:
                 self._view_widgets[vid] = widget
-                grid = self._view_grid
-                if grid is not None:
-                    try:
-                        # 显隐统一由 ViewGrid._relayout 按当前可见视图裁决，
-                        # 避免放大模式下把非活动视图的渲染面强行 show 出来。
-                        grid.attach_surface(vid, widget)
-                    except RuntimeError:
-                        pass
             if self._active_view_id == vid:
                 self._notify_canvas_focus(vid, True)
             return controller
+        except Exception as exc:
+            # 画布可能在登记后首帧失败；替代提供者即使抛错也可能留下半挂载。
+            if attempted:
+                try:
+                    canvas.detach_view(vid, reason="view_closed" if vid not in self._views else "mount_failed")
+                except Exception as cleanup_error:
+                    self._log_warning(f"清理失败的画布挂载 {vid}: {cleanup_error}")
+            self._last_rendered.pop(vid, None)
+            self._remove_grid_surface(vid)
+            self._log_warning(f"attach_view 失败 {vid}: {exc}")
+            if failure is not None:
+                failure.detail = str(exc)
+                # 通过准入后分配仍可能失败，内置画布会把首帧异常作为 cause 透传。
+                if (isinstance(exc, MemoryError) or isinstance(exc.__cause__, MemoryError)
+                        or getattr(exc, "code", None) == ErrorCode.VIEW_LIMIT):
+                    failure.code = ErrorCode.VIEW_LIMIT
+            return None
         finally:
             self._mounting_views.discard(vid)
 
@@ -2806,6 +2915,8 @@ class WorkspaceService:
             grid.attach_surface(str(view_id), None)
         except RuntimeError:
             pass
+        except Exception as exc:
+            self._log_warning(f"移除视图控件失败 {view_id}: {exc}")
 
     def _remove_guide(self, view_id: str) -> None:
         guide = self._slot_guides.pop(str(view_id), None)
@@ -2890,7 +3001,7 @@ class WorkspaceService:
         return panel
 
     def create_center_region(self, parent: Any = None, ctx: Any = None) -> Any:
-        """``ext.shell_regions`` → ``region.center.views`` 控件工厂：6 格视图网格。"""
+        """``ext.shell_regions`` → ``region.center.views`` 控件工厂：动态视图网格。"""
         from .widgets import WorkspaceViewGrid
 
         if self._disposed:
@@ -3162,7 +3273,7 @@ class WorkspaceService:
         if self._disposed:
             return
         receipt = self.switch_source(str(source_id))
-        if not receipt.ok:
+        if not receipt.ok and receipt.code != ErrorCode.VIEW_LIMIT.value:
             self._show_toast("warning", receipt.message)
         else:
             self._sync_widgets()
@@ -3179,9 +3290,9 @@ class WorkspaceService:
         if self._disposed:
             return
         receipt = self.activate_page(str(page_id))
-        if not receipt.ok:
+        if not receipt.ok and receipt.code != ErrorCode.VIEW_LIMIT.value:
             self._show_toast("warning", receipt.message)
-        else:
+        elif receipt.ok:
             self._zoom_follow_active_user()
         self._sync_widgets()
 
@@ -3293,7 +3404,7 @@ class WorkspaceService:
         else:
             receipt = self.open_page_in_new_view(str(page_id), activate=True)
         if not receipt.ok and receipt.code != ErrorCode.VIEW_LIMIT.value:
-            # 第 7 视图已由服务弹出 1.x 级别的模态警告，不再叠加无建议的裸 toast。
+            # 资源不足已由服务给出重试建议。
             self._show_toast("warning", receipt.message)
         elif receipt.ok:
             self._zoom_follow_active_user()
@@ -3303,9 +3414,9 @@ class WorkspaceService:
         if self._disposed:
             return
         receipt = self.activate_view(str(view_id))
-        if not receipt.ok:
+        if not receipt.ok and receipt.code != ErrorCode.VIEW_LIMIT.value:
             self._show_toast("warning", receipt.message)
-        else:
+        elif receipt.ok:
             self._zoom_follow_active_user()
         self._sync_widgets()
 
@@ -3335,19 +3446,19 @@ class WorkspaceService:
         except Exception:
             pass
 
-    # ------------------------------------------------------------------ 视图上限反馈
+    # ------------------------------------------------------------------ 视图资源反馈
     @staticmethod
     def _view_limit_message(title: str = "") -> str:
         text = str(title or "").strip()
         if text:
             return (
-                f"已达到 {MAX_VIEWS_MESSAGE}上限，结果页「{text}」已生成但未打开。"
+                f"{VIEW_RESOURCE_MESSAGE}，结果页「{text}」已生成但未打开。"
                 f"{LIMIT_SUGGESTION}"
             )
-        return f"已达到 {MAX_VIEWS_MESSAGE}上限。{LIMIT_SUGGESTION}"
+        return f"{VIEW_RESOURCE_MESSAGE}。{LIMIT_SUGGESTION}"
 
     def last_limit_notice(self) -> Optional[Dict[str, Any]]:
-        """最近一次视图上限提示（标题 / 正文 / 页面），供离屏测试与验收核对。"""
+        """最近一次视图资源不足提示（标题 / 正文 / 页面），供离屏测试与验收核对。"""
         if self._last_limit_notice is None:
             return None
         return dict(self._last_limit_notice)
@@ -3452,7 +3563,7 @@ class WorkspaceService:
 
     # ================================================================== 控件同步
     def _sync_widgets(self) -> None:
-        if self._disposed or self._syncing:
+        if self._disposed or self._syncing or self._switching_layout:
             return
         self._syncing = True
         try:
@@ -3625,7 +3736,7 @@ class WorkspaceService:
 
             focused = self._views.get(self._active_view_id) if self._active_view_id else None
             try:
-                grid.set_zoomed(self._zoomed_view_id is not None)
+                grid.set_zoomed(self._zoomed_view_id is not None, view_id=self._zoomed_view_id)
             except Exception:
                 pass
             self._sync_pending_release(grid)
@@ -3638,7 +3749,7 @@ class WorkspaceService:
     def _ensure_bound_surface(self, view_id: str, page: PageRecord) -> None:
         if view_id in self._mounting_views:
             return
-        if view_id not in self._controllers and view_id not in self._view_widgets:
+        if view_id not in self._controllers and view_id not in self._view_widgets and self._can_mount(page, view_id):
             self._mount_view(view_id, page)
         widget = self._view_widgets.get(view_id)
         grid = self._view_grid
@@ -3655,8 +3766,6 @@ class WorkspaceService:
         if self._disposed:
             return False
         try:
-            if len(self._view_order) > MAX_VIEWS:
-                return False
             if len(set(self._view_order)) != len(self._view_order):
                 return False
             if set(self._view_order) != set(self._views):
@@ -3857,6 +3966,7 @@ class WorkspaceService:
         missing_axes = [role for role in declared_roles if axis_roles and role not in axis_roles]
         return {
             "page_id": page.page_id,
+            "params_revision": page.provenance.get("params_revision", 0),
             "page_kind": page.page_kind,
             "owner_plugin_id": page.owner_plugin_id,
             "title": page.title,

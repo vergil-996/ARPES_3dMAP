@@ -466,11 +466,20 @@ class SlicingPlugin(BandScopePlugin):
         for contribution in build_path_context_menu_contributions():
             ctx.contribute(EXT_UI_SLOTS, contribution)
         if shell is not None:
+            def _source(kwargs):
+                # 在建页改变焦点之前固定来源。显式 ID 解析失败不能再传 None 给运行时。
+                pid = kwargs.get("source_page_id")
+                page = runtime.page_for_reference(page_id=pid, view_id=kwargs.get("view_id"))
+                if page is None or (
+                    kwargs.get("source_id") is not None and kwargs["source_id"] != page.source_id
+                ):
+                    return None, {"ok": False, "code": "stale_target", "message": "找不到匹配的来源页和视图。"}
+                return page, None
+
             def _slice_three(**kwargs):
-                page = None
-                source_page_id = kwargs.get("source_page_id")
-                if source_page_id and runtime.workspace is not None:
-                    page = runtime.workspace.get_page(str(source_page_id))
+                page, error = _source(kwargs)
+                if error:
+                    return error
                 return runtime.create_axis_slice((2, 1, 0), source_page=page)
 
             def _slice_axis(**kwargs):
@@ -478,12 +487,11 @@ class SlicingPlugin(BandScopePlugin):
                 axis_map = {"XY": 2, "XZ": 1, "YZ": 0}
                 if axis_name not in axis_map:
                     return {"ok": False, "code": "invalid_params", "message": "axis 必须是 XY、XZ 或 YZ。"}
-                page = None
-                source_page_id = kwargs.get("source_page_id")
-                if source_page_id and runtime.workspace is not None:
-                    page = runtime.workspace.get_page(str(source_page_id))
+                page, error = _source(kwargs)
+                if error:
+                    return error
                 receipts = runtime.create_axis_slice((axis_map[axis_name],), source_page=page)
-                first = receipts[0] if isinstance(receipts, (list, tuple)) and receipts else receipts
+                first = next(iter(receipts), None) if isinstance(receipts, (list, tuple)) else receipts
                 if first is None:
                     return {"ok": False, "code": "action_failed", "message": "无法生成单轴切片。"}
                 out = first.to_dict() if hasattr(first, "to_dict") else {"ok": bool(getattr(first, "ok", False)), "page_id": getattr(first, "page_id", None)}
@@ -491,10 +499,9 @@ class SlicingPlugin(BandScopePlugin):
                 return out
 
             def _generate_path(**kwargs):
-                page = None
-                source_page_id = kwargs.get("source_page_id")
-                if source_page_id and runtime.workspace is not None:
-                    page = runtime.workspace.get_page(str(source_page_id))
+                page, error = _source(kwargs)
+                if error:
+                    return error
                 nodes = kwargs.get("nodes")
                 receipt = runtime.generate_path_slice(
                     source_page=page,
@@ -507,7 +514,6 @@ class SlicingPlugin(BandScopePlugin):
                 if receipt is None:
                     return {"ok": False, "code": "invalid_params", "message": "无法生成路径切片，请核对来源 XY 页与节点坐标。"}
                 out = receipt.to_dict() if hasattr(receipt, "to_dict") else {"ok": bool(getattr(receipt, "ok", False)), "page_id": getattr(receipt, "page_id", None)}
-                resolved_source = page if page is not None else runtime.active_page()
                 if out.get("ok") and out.get("page_id") and runtime.workspace is not None:
                     created_page = runtime.workspace.get_page(str(out["page_id"]))
                     params = dict(getattr(created_page, "provenance", {}).get("params") or {}) if created_page is not None else {}
@@ -535,7 +541,7 @@ class SlicingPlugin(BandScopePlugin):
                             "angle_deg": math.degrees(math.atan2(dy, dx)),
                         }
                     out.update({
-                        "source_page_id": str(getattr(resolved_source, "page_id", "") or source_page_id or ""),
+                        "source_page_id": page.page_id,
                         "endpoints": endpoints,
                         "direction": direction,
                         "result_axes": ["k_path", "E"],

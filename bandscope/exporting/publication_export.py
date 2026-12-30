@@ -451,6 +451,7 @@ def _freeze_3d(window, snapshot: PublicationSnapshot, render_context) -> None:
         "opacity_multiplier": opacity_multiplier,
         "show_axes": show_axes,
         "viewport_aspect": float(viewport_aspect),
+        "automatic_labels": ("intensity_label",),
         "level_info": level_info,
         "intensity_label": intensity_label_for(
             derivative=render_context.get("derivative_axis") is not None
@@ -543,6 +544,8 @@ def _freeze_2d(window, snapshot: PublicationSnapshot, render_context) -> None:
         "extent": ext,
         "aspect": aspect,
         "title": str(title),
+        "automatic_labels": (("intensity_label",) if "title_override" in slice_info
+                             else ("title", "intensity_label")),
         "xlabel": custom.get(
             "x",
             axis_label(
@@ -608,6 +611,7 @@ def _freeze_path_slice(window, snapshot: PublicationSnapshot, render_context) ->
         "xlabel": sample.calibration.label,
         "ylabel": window._axis_label_text("E"),
         "path_colorbar": colorbar_payload,
+        "automatic_labels": ("intensity_label",),
         "level_info": colorbar_payload["level_info"] if colorbar_payload else first_info,
         "intensity_label": (
             f"Intensity · {model.segment_name(model.selected[0])}"
@@ -698,6 +702,7 @@ def _freeze_waterfall(window, snapshot: PublicationSnapshot, render_context) -> 
         "palette_span": len(snapshot.coords.get(render_context.get("k_axis_key", ""), k_values)),
         "title": str(render_context.get("title") or snapshot.source_page_title),
         "xlabel": str(render_context.get("xlabel") or "Intensity (normalized, arb. u.)"),
+        "automatic_labels": () if render_context.get("xlabel") else ("xlabel",),
         "ylabel": ylabel,
         "flip_axis": "y" if bool(render_context.get("display_e_flip")) else None,
     }

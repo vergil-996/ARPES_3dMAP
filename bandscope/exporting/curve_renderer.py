@@ -11,6 +11,7 @@ from matplotlib.transforms import Bbox
 
 from bandscope.exporting.curve_presentation import Figure1DPresentation, ordered_curves
 from bandscope.exporting.publication_models import PUB_CURVE_PALETTE, PUB_LINESTYLES, resolve_axis_labels
+from bandscope.exporting.publication_text import label as figure_label
 
 
 def curve_style(curve, presentation, params, waterfall=False, count=1):
@@ -318,7 +319,7 @@ def render_presentation(snapshot, style, overrides, options, dpi, presentation):
         label = config["label"]
         explicit = p.curves.get(curve.curve_id, {})
         if curve.is_base and snapshot.view == "1d_comparison" and "label" not in explicit:
-            label = f"基准 - {label}"
+            label = f"{figure_label('Reference', options.effective_language)} - {label}"
         meaningful_single = snapshot.view != "1d" or bool(snapshot.payload["curve"].get("label"))
         meaningful_single |= "label" in explicit or explicit.get("legend", False)
         if config["legend"] and label and meaningful_single:

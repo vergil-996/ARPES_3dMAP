@@ -13,7 +13,6 @@ from bandscope.builtin.canvas.entry import CanvasPlugin
 from bandscope.builtin.canvas.service import (
     CANVAS_CONTEXT_MENU_CLOSED_TOPIC,
     CANVAS_CONTEXT_MENU_TOPIC,
-    _DEFAULT_THREE_D_AXIS_TITLES,
 )
 from bandscope.contracts.services import CORE_CANVAS, EXT_UI_SLOTS
 from tests.builtin.test_canvas_helpers import (
@@ -267,7 +266,7 @@ class CanvasContextMenuTests(unittest.TestCase):
         menu2.actions()[1].trigger()
         self.assertEqual(
             self.canvas.three_d_axis_titles(view_id="v3t"),
-            dict(zip(("X", "Y", "E"), _DEFAULT_THREE_D_AXIS_TITLES)),
+            {"X": "Kx (1/A)", "Y": "Ky (1/A)", "E": "E (eV)"},
         )
         self.assertEqual(self.canvas.three_d_axis_title_overrides(view_id="v3t"), {})
         self.canvas.close_context_menu()
